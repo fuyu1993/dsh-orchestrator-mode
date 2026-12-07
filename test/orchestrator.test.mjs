@@ -319,12 +319,24 @@ await runToolExec({ agent: nonGitAgent, name: 'bash' }, async () => {
 await runTurnStopping({ agent: nonGitAgent, turn: 1 })
 assert.equal(nonGitAgent.steered.length, 1) // fs snapshot detected file change!
 
-// 14. Standard preset plugin inventory drift check against dsh-advisor-mode
+// 14. The preset restates Standard's complete inventory, so an accidental edit to
+// that list is a behaviour change: the snapshot in test/standard-plugins.json is
+// the reference, and adding or dropping a plugin must update it deliberately.
+// (The snapshot is committed rather than read from a sibling checkout so the
+// suite stays self-contained on CI.)
 const orchPatch = readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8')
-const advPatch = readFileSync(new URL('../../dsh-advisor-mode/cordis.patch.yml', import.meta.url), 'utf8')
-const extractPluginNames = (yamlText) => [...yamlText.matchAll(/name:\s*['"]?(@deepseek-ai\/[^'"\s]+)['"]?/g)].map(m => m[1])
+const extractPluginNames = (yamlText) => [...new Set(
+  [...yamlText.matchAll(/name:\s*['"]?(@deepseek-ai\/[^'"\s]+)['"]?/g)].map(m => m[1]),
+)]
 const orchStdPlugins = extractPluginNames(orchPatch)
-const advStdPlugins = extractPluginNames(advPatch)
-assert.deepEqual(orchStdPlugins, advStdPlugins, 'Standard preset plugin inventory drifted from reference')
+const snapshot = JSON.parse(readFileSync(new URL('./standard-plugins.json', import.meta.url), 'utf8'))
+assert.deepEqual(orchStdPlugins, snapshot, 'Standard preset inventory changed; update test/standard-plugins.json if deliberate')
+
+// 15. The Orchestrator runtime is mounted inside the preset, never at Host level,
+// so no other mode gains these tools or lifecycle hooks.
+assert.ok(
+  /\n\s+- id: orchestrator\n\s+name: '@fuyu1993\/dsh-orchestrator-mode'/.test(orchPatch),
+  'the orchestrator row must sit inside the preset, not beside it',
+)
 
 console.log('orchestrator-mode tests passed')
