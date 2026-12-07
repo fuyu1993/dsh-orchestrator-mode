@@ -13,6 +13,8 @@
  *   5. `conversation.composer.dock` — live streaming progress & review status dock.
  *   6. `tool.call.toolview` — custom collapsible cards for `orchestrator_plan`,
  *      `orchestrator_decide`, and `orchestrator_review` (with PASS/FAIL badges).
+ *   7. Right-Sidebar `编排` page — planner/executor seats, plan, checklist and
+ *      step flow, registered through `sidebarRightTabs` (mirrors dsh-agy-link).
  */
 window.__ModuleLoader__.load({
   id: '@fuyu1993/dsh-orchestrator-mode',
@@ -21,6 +23,71 @@ window.__ModuleLoader__.load({
     const ReactDOM = require('react-dom')
     const h = React.createElement
     const { useEffect, useMemo, useRef, useState } = React
+
+    /** Right-Sidebar page identity, mirroring dsh-agy-link's orchestration tab. */
+    const ORCH_TAB_ID = '@fuyu1993/dsh-orchestrator-mode/orchestration'
+    const ORCH_TAB_KIND = 'orchestrator-mode/orchestration'
+    const ORCH_TAB_RETRY_MS = 200
+    const ORCH_TAB_MAX_RETRIES = 150
+    const ORCH_POLL_LIVE_MS = 2_000
+    const ORCH_POLL_IDLE_MS = 8_000
+    const ORCH_POLL_ERROR_MS = 15_000
+
+    /** Read a Cordis service without letting an absent registry throw during load. */
+    function serviceOf(target, name) {
+      try {
+        return target?.get?.(name)
+      } catch {
+        return undefined
+      }
+    }
+
+    /** Browser timers when present (the vm tests stub window.setTimeout). */
+    function setClientTimeout(callback, delay) {
+      try {
+        if (typeof window !== 'undefined' && typeof window.setTimeout === 'function') return window.setTimeout(callback, delay)
+      } catch {}
+      return setTimeout(callback, delay)
+    }
+
+    function clearClientTimeout(handle) {
+      try {
+        if (typeof window !== 'undefined' && typeof window.clearTimeout === 'function') {
+          window.clearTimeout(handle)
+          return
+        }
+      } catch {}
+      clearTimeout(handle)
+    }
+
+    function formatTokenCount(value) {
+      if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return '—'
+      if (value < 1000) return String(Math.round(value))
+      if (value < 1_000_000) return `${(value / 1000).toFixed(value < 10_000 ? 1 : 0)}k`
+      return `${(value / 1_000_000).toFixed(1)}M`
+    }
+
+    function formatStepDuration(ms) {
+      if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) return ''
+      if (ms < 1000) return `${Math.max(1, Math.round(ms))}ms`
+      const seconds = ms / 1000
+      if (seconds < 60) return `${(Math.round(seconds * 10) / 10).toFixed(seconds < 10 ? 1 : 0)}s`
+      const minutes = Math.floor(seconds / 60)
+      return `${minutes}m ${String(Math.round(seconds % 60)).padStart(2, '0')}s`
+    }
+
+    function stepStateGlyph(state) {
+      if (state === 'ACTIVE') return '◐'
+      if (state === 'ERROR') return '✕'
+      if (state === 'CANCELED') return '–'
+      return '•'
+    }
+
+    function todoStateGlyph(state) {
+      if (state === 'completed') return '✓'
+      if (state === 'in_progress') return '▶'
+      return '○'
+    }
 
     const zh = typeof navigator !== 'undefined' && /^zh/i.test(navigator.language ?? '')
     const copy = zh
@@ -89,6 +156,49 @@ window.__ModuleLoader__.load({
           verdictPass: 'PASS',
           verdictPassNotes: 'PASS WITH NOTES',
           verdictFail: 'FAIL',
+          orchOpen: '编排',
+          orchOpenTitle: '打开编排面板：规划者/执行者席位、计划、检查清单与步骤流',
+          orchTab: '编排',
+          orchGuideDesc: '查看规划者/执行者席位、计划、检查清单与步骤流',
+          orchLoading: '正在读取编排状态…',
+          orchEmpty: '本轮还没有编排数据。',
+          orchEmptyHint: '用 Orchestrator 模型发起一轮对话后，这里会显示规划者/执行者席位、计划、检查清单与步骤流。',
+          orchUnavailable: '读取编排状态失败：当前宿主没有提供编排数据接口。这通常是插件已更新但 DSH 仍运行旧版本，请重启 DSH 后重试。',
+          orchRetry: '重试',
+          orchNoSession: '没有会话上下文。',
+          seatPlanner: '规划者',
+          seatExecutor: '执行者',
+          seatUnset: '未选择',
+          seatDisabled: '未启用',
+          seatActive: '运行中',
+          seatCalls: '次调用',
+          tokenIn: '输入',
+          tokenOut: '输出',
+          seatsSection: '席位',
+          planSection: '计划',
+          planEmpty: '还没有计划。执行器调用 orchestrator_plan 后会显示在这里。',
+          planExpand: (count) => `展开完整计划（${count} 行）`,
+          planCollapse: '收起计划',
+          checklistSection: '检查清单',
+          checklistEmpty: '尚未创建检查清单（todo_write）。',
+          stepsSection: '步骤流',
+          stepsEmpty: '本轮还没有工具步骤。',
+          stepActive: '进行中',
+          stepError: '失败',
+          stepCanceled: '已取消',
+          usageSection: '本轮用量',
+          usageTask: '本任务 Orchestrator',
+          reviewPassShort: '审查通过',
+          reviewNotesShort: '通过·有备注',
+          reviewFailShort: '审查未通过',
+          reviewUnavailableShort: '审查不可用',
+          modeStandard: '标准模式',
+          modeOrchestrator: 'Orchestrator 模式',
+          turnPrefix: '第',
+          turnSuffix: '轮',
+          runningCount: (count) => `${count} 运行中`,
+          idle: '空闲',
+          openPanel: '打开编排面板',
         }
       : {
           pickOrch: 'Choose Orchestrator',
@@ -155,6 +265,49 @@ window.__ModuleLoader__.load({
           verdictPass: 'PASS',
           verdictPassNotes: 'PASS WITH NOTES',
           verdictFail: 'FAIL',
+          orchOpen: 'Orchestration',
+          orchOpenTitle: 'Open the orchestration panel: planner/executor seats, plan, checklist and step flow',
+          orchTab: 'Orchestration',
+          orchGuideDesc: 'Planner/executor seats, plan, checklist and step flow',
+          orchLoading: 'Loading orchestration…',
+          orchEmpty: 'No orchestration data this turn yet.',
+          orchEmptyHint: 'Start a turn with an Orchestrator model and this page shows the planner/executor seats, plan, checklist and step flow.',
+          orchUnavailable: 'Could not read orchestration state: this host does not serve the orchestration route. This usually means the plugin was updated while DSH is still running an older host build; restart DSH and retry.',
+          orchRetry: 'Retry',
+          orchNoSession: 'No session context.',
+          seatPlanner: 'Planner',
+          seatExecutor: 'Executor',
+          seatUnset: 'Not set',
+          seatDisabled: 'Disabled',
+          seatActive: 'Active',
+          seatCalls: 'calls',
+          tokenIn: 'in',
+          tokenOut: 'out',
+          seatsSection: 'Seats',
+          planSection: 'Plan',
+          planEmpty: 'No plan yet. It appears here after the Executor calls orchestrator_plan.',
+          planExpand: (count) => `Expand full plan (${count} lines)`,
+          planCollapse: 'Collapse plan',
+          checklistSection: 'Checklist',
+          checklistEmpty: 'No checklist yet (todo_write).',
+          stepsSection: 'Step flow',
+          stepsEmpty: 'No tool steps this turn yet.',
+          stepActive: 'running',
+          stepError: 'error',
+          stepCanceled: 'canceled',
+          usageSection: 'This turn',
+          usageTask: 'Task Orchestrator',
+          reviewPassShort: 'Review passed',
+          reviewNotesShort: 'Passed with notes',
+          reviewFailShort: 'Review failed',
+          reviewUnavailableShort: 'Review unavailable',
+          modeStandard: 'Standard mode',
+          modeOrchestrator: 'Orchestrator mode',
+          turnPrefix: 'Turn',
+          turnSuffix: '',
+          runningCount: (count) => `${count} running`,
+          idle: 'idle',
+          openPanel: 'Open orchestration panel',
         }
 
     const css = `
@@ -244,6 +397,76 @@ window.__ModuleLoader__.load({
       .dsh-orch-foot{display:flex;align-items:center;justify-content:flex-end;gap:8px;padding:10px 20px 14px;border-top:1px solid var(--dsw-alias-border-l1,rgba(127,127,127,.12))}
       .dsh-orch-btn{border:1px solid var(--dsw-alias-border-l2,rgba(127,127,127,.3));background:transparent;color:inherit;border-radius:9px;padding:6px 12px;font:inherit;font-size:12px;cursor:pointer}
       .dsh-orch-btn:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.1))}
+
+      .dsh-orch-pill-compact{height:24px;padding:0 8px;font-size:11px;gap:5px}
+      .dsh-orch-open-glyph{color:var(--dsw-alias-state-business-primary,#2ea8fb);font-size:11px;line-height:1;flex:none}
+.dsh-orch-tab-chip{display:inline-flex;align-items:center;gap:5px;font-size:12px;line-height:1;white-space:nowrap}
+
+      .dsh-orch-panel{display:flex;flex-direction:column;height:100%;overflow-y:auto;color:var(--dsw-alias-label-primary,inherit);font-size:12px;line-height:1.5}
+      .dsh-orch-panel-head{display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:9px 12px;border-bottom:1px solid var(--dsw-alias-border-l1,rgba(127,127,127,.14));background:var(--dsw-alias-bg-base,var(--dsw-alias-bg-module-platform,transparent));position:sticky;top:0;z-index:2}
+      .dsh-orch-panel-title{font-weight:600;font-size:13px}
+      .dsh-orch-panel-meta{margin-left:auto;display:flex;align-items:center;gap:8px;color:var(--dsw-alias-label-tertiary,#888);font-size:11px;white-space:nowrap}
+      .dsh-orch-live-dot{width:7px;height:7px;border-radius:50%;background:var(--dsw-alias-label-tertiary,#888);flex:none}
+      .dsh-orch-live-dot[data-live=true]{background:#10b981;box-shadow:0 0 0 3px color-mix(in srgb,#10b981 18%,transparent)}
+      .dsh-orch-chip{display:inline-flex;align-items:center;height:16px;padding:0 6px;border-radius:8px;border:1px solid var(--dsw-alias-border-l2,rgba(127,127,127,.25));color:var(--dsw-alias-label-secondary,#666);font-size:10px;font-weight:600;line-height:16px;white-space:nowrap}
+      .dsh-orch-chip[data-tone=planner]{border-color:color-mix(in srgb,var(--dsw-alias-state-business-primary,#2ea8fb) 55%,transparent);color:var(--dsw-alias-state-business-primary,#2ea8fb)}
+      .dsh-orch-chip[data-tone=pass]{border-color:color-mix(in srgb,#16a34a 55%,transparent);color:#15803d}
+      .dsh-orch-chip[data-tone=fail]{border-color:color-mix(in srgb,#dc2626 55%,transparent);color:#dc2626}
+      .dsh-orch-chip[data-tone=muted]{opacity:.8}
+
+      .dsh-orch-sec{display:flex;flex-direction:column;gap:6px;padding:10px 12px;border-bottom:1px solid var(--dsw-alias-border-l1,rgba(127,127,127,.12))}
+      .dsh-orch-sec-head{display:flex;align-items:center;gap:8px;color:var(--dsw-alias-label-tertiary,#888);font-size:11px;letter-spacing:.06em;text-transform:uppercase}
+      .dsh-orch-sec-head b{font-weight:600}
+      .dsh-orch-sec-count{margin-left:auto;color:var(--dsw-alias-label-tertiary,#888);font-size:10px;letter-spacing:0;text-transform:none}
+
+      .dsh-orch-seat{display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:6px 8px;border-radius:8px;border:1px solid var(--dsw-alias-border-l1,rgba(127,127,127,.16));background:var(--dsw-alias-bg-module-platform,rgba(127,127,127,.05));border-left:3px solid var(--dsw-alias-label-tertiary,#888)}
+      .dsh-orch-seat[data-role=planner]{border-left-color:var(--dsw-alias-state-business-primary,#2ea8fb)}
+      .dsh-orch-seat[data-role=executor]{border-left-color:#10b981}
+      .dsh-orch-seat[data-active=true]{box-shadow:0 0 0 1px color-mix(in srgb,var(--dsw-alias-state-business-primary,#2ea8fb) 35%,transparent)}
+      .dsh-orch-seat-chip{display:inline-flex;align-items:center;height:16px;padding:0 6px;border-radius:8px;color:#fff;font-size:10px;font-weight:700;line-height:16px;white-space:nowrap;flex:none}
+      .dsh-orch-seat-chip[data-role=planner]{background:var(--dsw-alias-state-business-primary,#2ea8fb)}
+      .dsh-orch-seat-chip[data-role=executor]{background:#10b981}
+      .dsh-orch-seat-model{min-width:0;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600;font-size:12px;color:var(--dsw-alias-label-primary,inherit)}
+      .dsh-orch-seat-effort{display:inline-flex;align-items:center;height:15px;padding:0 5px;border-radius:7px;background:color-mix(in srgb,var(--dsw-alias-label-tertiary,#888) 14%,transparent);color:var(--dsw-alias-label-secondary,#666);font-size:10px;line-height:15px;flex:none}
+      .dsh-orch-seat-meta{margin-left:auto;display:flex;align-items:center;gap:8px;color:var(--dsw-alias-label-tertiary,#888);font-size:11px;white-space:nowrap}
+      .dsh-orch-seat-live{color:#10b981;font-size:10px;font-weight:700;white-space:nowrap}
+
+      .dsh-orch-plan{margin:0;padding:6px 8px;border-radius:8px;border:1px solid var(--dsw-alias-border-l1,rgba(127,127,127,.16));background:var(--dsw-alias-bg-module-platform,rgba(127,127,127,.05));word-break:break-word;font-size:12px;line-height:1.55;max-height:92px;overflow:hidden}
+      .dsh-orch-plan[data-open=true]{max-height:440px;overflow:auto}
+      .dsh-orch-md-h{font-weight:600;font-size:12px;margin:4px 0 1px}
+      .dsh-orch-md-h[data-level="1"]{font-size:13px}
+      .dsh-orch-md-p{margin:1px 0}
+      .dsh-orch-md-li{display:flex;gap:5px;align-items:baseline;margin:1px 0}
+      .dsh-orch-md-marker{flex:none;min-width:12px;color:var(--dsw-alias-label-tertiary,#888);font-size:11px;text-align:right}
+      .dsh-orch-md-li-text{min-width:0}
+      .dsh-orch-md-code{padding:0 3px;border-radius:3px;background:color-mix(in srgb,var(--dsw-alias-label-tertiary,#888) 14%,transparent);font-family:ui-monospace,monospace;font-size:11px}
+      .dsh-orch-md-pre{margin:3px 0;padding:4px 6px;border-radius:6px;background:color-mix(in srgb,var(--dsw-alias-label-tertiary,#888) 9%,transparent);font-family:ui-monospace,monospace;font-size:11px;line-height:1.45;white-space:pre-wrap;overflow:auto;max-height:160px}
+      .dsh-orch-plan-link{align-self:flex-start;border:0;background:transparent;color:var(--dsw-alias-state-business-primary,#2ea8fb);font:inherit;font-size:11px;cursor:pointer;padding:0}
+      .dsh-orch-plan-link:hover{text-decoration:underline}
+
+      .dsh-orch-todo{display:flex;gap:6px;align-items:baseline;font-size:12px}
+      .dsh-orch-todo-glyph{width:12px;flex:0 0 12px;font-weight:700;text-align:center}
+      .dsh-orch-todo[data-state=completed]{color:var(--dsw-alias-label-tertiary,#888)}
+      .dsh-orch-todo[data-state=completed] .dsh-orch-todo-text{text-decoration:line-through}
+      .dsh-orch-todo[data-state=in_progress] .dsh-orch-todo-glyph{color:var(--dsw-alias-state-business-primary,#2ea8fb)}
+      .dsh-orch-todo[data-state=completed] .dsh-orch-todo-glyph{color:#10b981}
+      .dsh-orch-todo-text{min-width:0;word-break:break-word}
+
+      .dsh-orch-step{display:flex;gap:6px;align-items:baseline;padding:3px 0;border-bottom:1px dashed var(--dsw-alias-border-l1,rgba(127,127,127,.12));min-width:0}
+      .dsh-orch-step:last-child{border-bottom:0}
+      .dsh-orch-step[data-state=CANCELED]{opacity:.55}
+      .dsh-orch-step-dot{width:8px;flex:0 0 8px;text-align:center;font-weight:700}
+      .dsh-orch-step[data-seat=planner] .dsh-orch-step-dot{color:var(--dsw-alias-state-business-primary,#2ea8fb)}
+      .dsh-orch-step[data-seat=executor] .dsh-orch-step-dot{color:#10b981}
+      .dsh-orch-step-tool{font-family:ui-monospace,monospace;font-size:11px;white-space:nowrap;color:var(--dsw-alias-label-primary,inherit);flex:none;max-width:46%;overflow:hidden;text-overflow:ellipsis}
+      .dsh-orch-step[data-state=ERROR] .dsh-orch-step-tool{color:#dc2626}
+      .dsh-orch-step-brief{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--dsw-alias-label-secondary,#666);font-size:11px}
+      .dsh-orch-step-dur{flex:none;white-space:nowrap;color:var(--dsw-alias-label-tertiary,#888);font-size:11px}
+      .dsh-orch-step-dur[data-live=true]{color:var(--dsw-alias-state-business-primary,#2ea8fb)}
+
+      .dsh-orch-panel-status{padding:16px 12px;color:var(--dsw-alias-label-secondary,#666);font-size:12px;line-height:1.65}
+      .dsh-orch-panel-foot{display:flex;flex-direction:column;gap:2px;padding:10px 12px 14px;color:var(--dsw-alias-label-tertiary,#888);font-size:11px;line-height:1.6}
+      .dsh-orch-panel-foot b{font-weight:600;color:var(--dsw-alias-label-secondary,#666)}
     `
 
     function OrchestratorGlyph(props) {
@@ -377,6 +600,7 @@ window.__ModuleLoader__.load({
       let dialogReturnFocus = null
       let styleInjected = false
       let dismissedAt = 0
+      let sidebarReady = false
       const dialogHosts = []
 
       function emit() {
@@ -396,6 +620,33 @@ window.__ModuleLoader__.load({
           tag.remove()
           styleInjected = false
         }
+      }
+
+      function markSidebarReady(value) {
+        const next = value === true
+        if (next === sidebarReady) return
+        sidebarReady = next
+        emit()
+      }
+
+      function openOrchestration(sessionId) {
+        const sidebar = serviceOf(ctx, 'sidebarRight')
+        if (sidebar === undefined) return false
+        try {
+          if (typeof sidebar.openTab === 'function') {
+            sidebar.openTab(ORCH_TAB_KIND)
+            return true
+          }
+        } catch {
+          // Fall back to the explicitly-session-scoped opener below.
+        }
+        try {
+          if (typeof sidebar.openTabIn === 'function' && typeof sessionId === 'string' && sessionId.length > 0) {
+            sidebar.openTabIn(sessionId, ORCH_TAB_KIND)
+            return true
+          }
+        } catch {}
+        return false
       }
 
       function sessionSummary(sessionId) {
@@ -640,6 +891,9 @@ window.__ModuleLoader__.load({
         dismissDock,
         ensureStyle,
         emit,
+        sidebarReady: () => sidebarReady,
+        markSidebarReady,
+        openOrchestration,
       }
     }
 
@@ -981,6 +1235,18 @@ window.__ModuleLoader__.load({
                   ),
           ]),
           h('div', { className: 'dsh-orch-foot', key: 'foot' }, [
+            store.sidebarReady() && state.active
+              ? h('button', {
+                  key: 'panel',
+                  type: 'button',
+                  className: 'dsh-orch-btn',
+                  style: { marginRight: 'auto' },
+                  onClick: () => {
+                    store.openOrchestration(sessionId)
+                    store.closeDialog()
+                  },
+                }, copy.openPanel)
+              : null,
             h('button', {
               key: 'refresh',
               type: 'button',
@@ -1253,11 +1519,525 @@ window.__ModuleLoader__.load({
       ])
     }
 
+    // -------------------------------------------------------------------------
+    // Right-Sidebar orchestration page: seats, plan, checklist and step flow
+    // -------------------------------------------------------------------------
+
+    function useOrchestrationSnapshot(sessionId, visible) {
+      const [data, setData] = useState({
+        loaded: false,
+        forSession: undefined,
+        snapshot: undefined,
+        unavailable: false,
+      })
+      const [refreshToken, setRefreshToken] = useState(0)
+
+      useEffect(() => {
+        if (typeof sessionId !== 'string' || sessionId.length === 0) {
+          setData({ loaded: true, forSession: undefined, snapshot: null, unavailable: false })
+          return () => {}
+        }
+        if (visible === false) return () => {}
+        let cancelled = false
+        let timer
+        let lastLive = false
+        setData(previous => previous.forSession === sessionId && previous.loaded
+          ? { ...previous, unavailable: false }
+          : { loaded: false, forSession: sessionId, snapshot: undefined, unavailable: false })
+
+        function schedule(delay) {
+          if (cancelled) return
+          if (timer !== undefined) clearClientTimeout(timer)
+          timer = setClientTimeout(() => { void load() }, delay)
+        }
+
+        async function load() {
+          try {
+            const response = await fetch(`/api/orchestrator-mode/orchestration?sessionId=${encodeURIComponent(sessionId)}`, {
+              cache: 'no-store',
+              credentials: 'same-origin',
+            })
+            if (cancelled) return
+            if (response.status === 404) {
+              let detail
+              try { detail = await response.json() } catch {}
+              if (cancelled) return
+              if (detail?.error === 'session not found') {
+                setData({ loaded: true, forSession: sessionId, snapshot: null, unavailable: false })
+                schedule(ORCH_POLL_IDLE_MS)
+                return
+              }
+              setData({ loaded: true, forSession: sessionId, snapshot: null, unavailable: true })
+              return
+            }
+            if (!response.ok) throw new Error(`HTTP ${response.status}`)
+            const snapshot = await response.json()
+            if (cancelled) return
+            lastLive = snapshot?.live?.status === 'running' || snapshot?.turnOpen === true
+            setData({ loaded: true, forSession: sessionId, snapshot, unavailable: false })
+            schedule(lastLive ? ORCH_POLL_LIVE_MS : ORCH_POLL_IDLE_MS)
+          } catch {
+            if (cancelled) return
+            setData({ loaded: true, forSession: sessionId, snapshot: null, unavailable: true })
+            schedule(ORCH_POLL_ERROR_MS)
+          }
+        }
+
+        const onVisibility = () => {
+          if (typeof document !== 'undefined' && document.visibilityState === 'visible') schedule(0)
+        }
+        void load()
+        if (typeof document !== 'undefined') document.addEventListener?.('visibilitychange', onVisibility)
+        return () => {
+          cancelled = true
+          if (timer !== undefined) clearClientTimeout(timer)
+          if (typeof document !== 'undefined') document.removeEventListener?.('visibilitychange', onVisibility)
+        }
+      }, [sessionId, refreshToken, visible])
+
+      return {
+        ...data,
+        current: data.forSession === sessionId,
+        retry: () => setRefreshToken(token => token + 1),
+      }
+    }
+
+    function reviewTone(verdict) {
+      if (verdict === 'pass' || verdict === 'pass_with_notes') return 'pass'
+      if (verdict === 'fail') return 'fail'
+      return 'muted'
+    }
+
+    function reviewLabel(verdict) {
+      if (verdict === 'pass') return copy.reviewPassShort
+      if (verdict === 'pass_with_notes') return copy.reviewNotesShort
+      if (verdict === 'fail') return copy.reviewFailShort
+      return copy.reviewUnavailableShort
+    }
+
+    function SeatRow({ seat }) {
+      const role = seat.role === 'planner' ? 'planner' : 'executor'
+      const modelLabel = seat.disabled === true
+        ? copy.seatDisabled
+        : (seat.name ?? seat.model ?? copy.seatUnset)
+      const hasTokens = typeof seat.inputTokens === 'number' || typeof seat.outputTokens === 'number'
+      return h('div', {
+        className: 'dsh-orch-seat',
+        'data-role': role,
+        'data-active': seat.active === true,
+      }, [
+        h('span', { className: 'dsh-orch-seat-chip', 'data-role': role, key: 'chip' },
+          role === 'planner' ? copy.seatPlanner : copy.seatExecutor),
+        h('span', {
+          className: 'dsh-orch-seat-model',
+          key: 'model',
+          ...(typeof seat.model === 'string' ? { title: seat.model } : {}),
+        }, modelLabel),
+        typeof seat.reasoningEffort === 'string' && seat.reasoningEffort.length > 0
+          ? h('span', { className: 'dsh-orch-seat-effort', key: 'eff' }, seat.reasoningEffort)
+          : null,
+        seat.active === true
+          ? h('span', { className: 'dsh-orch-seat-live', key: 'live' }, copy.seatActive)
+          : null,
+        h('span', { className: 'dsh-orch-seat-meta', key: 'meta' }, [
+          typeof seat.calls === 'number'
+            ? h('span', { key: 'calls' }, `${seat.calls} ${copy.seatCalls}`)
+            : null,
+          hasTokens
+            ? h('span', {
+                key: 'tokens',
+                title: `${copy.tokenIn} / ${copy.tokenOut}`,
+              }, `↑${formatTokenCount(seat.inputTokens)} ↓${formatTokenCount(seat.outputTokens)}`)
+            : null,
+        ]),
+      ])
+    }
+
+    /** Minimal inline markdown: bold, italic and code, the three the plan uses most. */
+    function renderInlineMarkdown(text, keyPrefix) {
+      const nodes = []
+      const pattern = /(\*\*[^*]+\*\*|`[^`]+`|\*[^*]+\*)/g
+      let cursor = 0
+      let match
+      let index = 0
+      while ((match = pattern.exec(text)) !== null) {
+        if (match.index > cursor) nodes.push(text.slice(cursor, match.index))
+        const token = match[0]
+        const key = `${keyPrefix}:i${index}`
+        index += 1
+        if (token.startsWith('**') && token.endsWith('**')) {
+          nodes.push(h('strong', { key }, token.slice(2, -2)))
+        } else if (token.startsWith('`') && token.endsWith('`')) {
+          nodes.push(h('code', { className: 'dsh-orch-md-code', key }, token.slice(1, -1)))
+        } else {
+          nodes.push(h('em', { key }, token.slice(1, -1)))
+        }
+        cursor = match.index + token.length
+      }
+      if (cursor < text.length) nodes.push(text.slice(cursor))
+      return nodes
+    }
+
+    /** A compact renderer for the Orchestrator's Markdown plan (no external dependency). */
+    function renderPlanMarkdown(text) {
+      const lines = String(text).split(/\r?\n/)
+      const blocks = []
+      let fence = null
+      for (let index = 0; index < lines.length; index += 1) {
+        const line = lines[index]
+        if (fence !== null) {
+          if (/^\s*```/.test(line)) {
+            blocks.push(h('pre', { className: 'dsh-orch-md-pre', key: `code:${blocks.length}` }, fence.join('\n')))
+            fence = null
+          } else {
+            fence.push(line)
+          }
+          continue
+        }
+        if (/^\s*```/.test(line)) {
+          fence = []
+          continue
+        }
+        if (line.trim().length === 0) continue
+        const heading = /^(#{1,6})\s+(.*)$/.exec(line)
+        if (heading !== null) {
+          blocks.push(h('div', {
+            className: 'dsh-orch-md-h',
+            key: `h:${blocks.length}`,
+            'data-level': heading[1].length,
+          }, renderInlineMarkdown(heading[2], `h:${blocks.length}`)))
+          continue
+        }
+        const bullet = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/.exec(line)
+        if (bullet !== null) {
+          blocks.push(h('div', {
+            className: 'dsh-orch-md-li',
+            key: `li:${blocks.length}`,
+            style: { paddingLeft: `${Math.min(3, Math.floor(bullet[1].length / 2)) * 12}px` },
+          }, [
+            h('span', { className: 'dsh-orch-md-marker', key: 'm' },
+              /^\d/.test(bullet[2]) ? bullet[2] : '•'),
+            h('span', { className: 'dsh-orch-md-li-text', key: 't' },
+              renderInlineMarkdown(bullet[3], `li:${blocks.length}`)),
+          ]))
+          continue
+        }
+        blocks.push(h('div', {
+          className: 'dsh-orch-md-p',
+          key: `p:${blocks.length}`,
+        }, renderInlineMarkdown(line, `p:${blocks.length}`)))
+      }
+      if (fence !== null && fence.length > 0) {
+        blocks.push(h('pre', { className: 'dsh-orch-md-pre', key: `code:${blocks.length}` }, fence.join('\n')))
+      }
+      return blocks.length > 0 ? blocks : [String(text)]
+    }
+
+    function PlanBlock({ text }) {
+      const [open, setOpen] = useState(false)
+      const lines = String(text).split(/\r?\n/)
+      return h(React.Fragment, null,
+        h('div', { className: 'dsh-orch-plan', 'data-open': open }, renderPlanMarkdown(text)),
+        lines.length > 3
+          ? h('button', {
+              type: 'button',
+              className: 'dsh-orch-plan-link',
+              onClick: () => setOpen(value => !value),
+            }, open ? copy.planCollapse : copy.planExpand(lines.length))
+          : null)
+    }
+
+    function TodoRow({ todo }) {
+      const state = todo.status === 'completed'
+        ? 'completed'
+        : todo.status === 'in_progress'
+          ? 'in_progress'
+          : 'pending'
+      return h('div', { className: 'dsh-orch-todo', 'data-state': state }, [
+        h('span', { className: 'dsh-orch-todo-glyph', key: 'g' }, todoStateGlyph(state)),
+        h('span', { className: 'dsh-orch-todo-text', key: 't' }, todo.content),
+      ])
+    }
+
+    function StepRow({ step, now }) {
+      const state = step.state === 'ACTIVE' || step.state === 'ERROR' || step.state === 'CANCELED'
+        ? step.state
+        : 'DONE'
+      const endedAt = typeof step.endedAt === 'number'
+        ? step.endedAt
+        : state === 'ACTIVE'
+          ? now
+          : undefined
+      const duration = typeof step.startedAt === 'number' && typeof endedAt === 'number'
+        ? formatStepDuration(Math.max(0, endedAt - step.startedAt))
+        : ''
+      return h('div', {
+        className: 'dsh-orch-step',
+        'data-seat': step.seat === 'planner' ? 'planner' : 'executor',
+        'data-state': state,
+      }, [
+        h('span', {
+          className: 'dsh-orch-step-dot',
+          key: 'dot',
+          title: state === 'ACTIVE' ? copy.stepActive : state === 'ERROR' ? copy.stepError : state === 'CANCELED' ? copy.stepCanceled : '',
+        }, stepStateGlyph(state)),
+        h('span', { className: 'dsh-orch-step-tool', key: 'tool', title: step.tool }, step.tool),
+        h('span', { className: 'dsh-orch-step-brief', key: 'brief', title: step.brief ?? '' }, step.brief ?? ''),
+        duration.length > 0
+          ? h('span', {
+              className: 'dsh-orch-step-dur',
+              key: 'dur',
+              'data-live': state === 'ACTIVE',
+            }, duration)
+          : null,
+      ])
+    }
+
+    function OrchestrationPanelView({ snapshot, now }) {
+      const seats = Array.isArray(snapshot?.seats)
+        ? snapshot.seats.filter(seat => seat !== null && typeof seat === 'object')
+        : []
+      const steps = Array.isArray(snapshot?.steps) ? snapshot.steps : []
+      const todos = Array.isArray(snapshot?.todos) ? snapshot.todos : []
+      const plan = snapshot?.plan
+      const review = snapshot?.review ?? undefined
+      const live = snapshot?.live?.status === 'running'
+      const runningSteps = steps.filter(step => step.state === 'ACTIVE').length
+      const doneTodos = todos.filter(todo => todo.status === 'completed').length
+
+      const header = h('div', { className: 'dsh-orch-panel-head', key: 'head' }, [
+        h('span', {
+          className: 'dsh-orch-live-dot',
+          key: 'live',
+          'data-live': live,
+          'aria-hidden': true,
+        }),
+        h('span', { className: 'dsh-orch-panel-title', key: 'title' }, copy.orchTab),
+        h('span', {
+          className: 'dsh-orch-chip',
+          key: 'mode',
+          'data-tone': snapshot?.active === true ? 'planner' : 'muted',
+        }, snapshot?.active === true ? copy.modeOrchestrator : copy.modeStandard),
+        typeof snapshot?.turn === 'number'
+          ? h('span', { className: 'dsh-orch-chip', key: 'turn', 'data-tone': 'muted' },
+              `${copy.turnPrefix} ${snapshot.turn} ${copy.turnSuffix}`.trim())
+          : null,
+        review === undefined
+          ? null
+          : h('span', {
+              className: 'dsh-orch-chip',
+              key: 'review',
+              'data-tone': reviewTone(review.verdict),
+              ...(typeof review.summary === 'string' && review.summary.length > 0 ? { title: review.summary } : {}),
+            }, reviewLabel(review.verdict)),
+        h('span', { className: 'dsh-orch-panel-meta', key: 'meta' },
+          runningSteps > 0 ? copy.runningCount(runningSteps) : copy.idle),
+      ])
+
+      const seatsSection = h('section', { className: 'dsh-orch-sec', key: 'seats' }, [
+        h('div', { className: 'dsh-orch-sec-head', key: 'head' }, [
+          h('b', { key: 'b' }, copy.seatsSection),
+          h('span', { className: 'dsh-orch-sec-count', key: 'c' }, String(seats.length)),
+        ]),
+        ...seats.map(seat => h(SeatRow, { key: seat.role, seat })),
+      ])
+
+      const planSection = h('section', { className: 'dsh-orch-sec', key: 'plan' }, [
+        h('div', { className: 'dsh-orch-sec-head', key: 'head' }, [h('b', { key: 'b' }, copy.planSection)]),
+        plan?.text
+          ? h(PlanBlock, { text: plan.text })
+          : h('div', { className: 'dsh-orch-panel-status', key: 'empty', style: { padding: 0 } }, copy.planEmpty),
+      ])
+
+      const checklistSection = h('section', { className: 'dsh-orch-sec', key: 'todos' }, [
+        h('div', { className: 'dsh-orch-sec-head', key: 'head' }, [
+          h('b', { key: 'b' }, copy.checklistSection),
+          todos.length > 0
+            ? h('span', { className: 'dsh-orch-sec-count', key: 'c' }, `${doneTodos}/${todos.length}`)
+            : null,
+        ]),
+        todos.length > 0
+          ? todos.map((todo, index) => h(TodoRow, { key: `${index}:${todo.content}`, todo }))
+          : h('div', { className: 'dsh-orch-panel-status', key: 'empty', style: { padding: 0 } }, copy.checklistEmpty),
+      ])
+
+      const stepsSection = h('section', { className: 'dsh-orch-sec', key: 'steps' }, [
+        h('div', { className: 'dsh-orch-sec-head', key: 'head' }, [
+          h('b', { key: 'b' }, copy.stepsSection),
+          h('span', { className: 'dsh-orch-sec-count', key: 'c' }, String(steps.length)),
+        ]),
+        steps.length > 0
+          ? steps.map(step => h(StepRow, { key: step.id, step, now }))
+          : h('div', { className: 'dsh-orch-panel-status', key: 'empty', style: { padding: 0 } }, copy.stepsEmpty),
+      ])
+
+      const usageBits = []
+      const plannerUsage = snapshot?.usage?.planner
+      if (plannerUsage !== undefined && plannerUsage !== null && (plannerUsage.calls > 0 || plannerUsage.inputTokens > 0 || plannerUsage.outputTokens > 0)) {
+        usageBits.push(`${copy.seatPlanner} ↑${formatTokenCount(plannerUsage.inputTokens)} ↓${formatTokenCount(plannerUsage.outputTokens)}`)
+      }
+      const executorUsage = snapshot?.usage?.executor
+      if (executorUsage !== undefined && executorUsage !== null && (executorUsage.calls > 0 || executorUsage.inputTokens > 0 || executorUsage.outputTokens > 0)) {
+        usageBits.push(`${copy.seatExecutor} ↑${formatTokenCount(executorUsage.inputTokens)} ↓${formatTokenCount(executorUsage.outputTokens)}`)
+      }
+      const taskUsage = snapshot?.taskUsage
+      const taskLine = taskUsage !== undefined && taskUsage !== null && typeof taskUsage.calls === 'number' && taskUsage.calls > 0
+        ? `${copy.usageTask}: ${taskUsage.calls} ${copy.seatCalls} · ↑${formatTokenCount(taskUsage.input)} ↓${formatTokenCount(taskUsage.output)}`
+        : undefined
+      const footer = usageBits.length > 0 || taskLine !== undefined
+        ? h('div', { className: 'dsh-orch-panel-foot', key: 'foot' }, [
+            usageBits.length > 0
+              ? h('div', { key: 'turn' }, `${copy.usageSection}: ${usageBits.join(' · ')}`)
+              : null,
+            taskLine === undefined ? null : h('div', { key: 'task' }, taskLine),
+          ])
+        : null
+
+      return h('div', { className: 'dsh-orch-panel' },
+        header, seatsSection, planSection, checklistSection, stepsSection, footer)
+    }
+
+    function OrchestrationPage({ store, ctx, sessionId, visible }) {
+      const data = useOrchestrationSnapshot(sessionId, visible)
+      const snapshot = data.current ? data.snapshot : undefined
+      const live = snapshot?.live?.status === 'running'
+      const turnOpen = snapshot?.turnOpen === true
+      const activeSteps = Array.isArray(snapshot?.steps) && snapshot.steps.some(step => step.state === 'ACTIVE')
+      const [now, setNow] = useState(() => Date.now())
+
+      useEffect(() => {
+        if (!live && !turnOpen && !activeSteps) return () => {}
+        if (typeof setInterval !== 'function') return () => {}
+        const timer = setInterval(() => setNow(Date.now()), 1000)
+        return () => clearInterval(timer)
+      }, [live, turnOpen, activeSteps])
+
+      if (typeof sessionId !== 'string' || sessionId.length === 0) {
+        return h('div', { className: 'dsh-orch-panel-status' }, copy.orchNoSession)
+      }
+      if (!data.loaded || !data.current) {
+        return h('div', { className: 'dsh-orch-panel-status' }, copy.orchLoading)
+      }
+      if (data.unavailable) {
+        return h('div', { className: 'dsh-orch-panel-status' }, [
+          h('div', { key: 'msg' }, copy.orchUnavailable),
+          h('div', { key: 'retry', style: { marginTop: '10px' } },
+            h('button', { type: 'button', className: 'dsh-orch-btn', onClick: data.retry }, copy.orchRetry)),
+        ])
+      }
+      if (snapshot === null || snapshot === undefined) {
+        return h('div', { className: 'dsh-orch-panel-status' }, [
+          h('div', { key: 'title' }, copy.orchEmpty),
+          h('div', { key: 'hint', style: { marginTop: '4px' } }, copy.orchEmptyHint),
+        ])
+      }
+      return h(OrchestrationPanelView, { snapshot, now })
+    }
+
+    function OrchestrationTabTitle() {
+      return h('span', { className: 'dsh-orch-tab-chip' },
+        h('span', { className: 'dsh-orch-open-glyph' }, '◈'),
+        h('span', null, copy.orchTab))
+    }
+
+    function OrchestratorEntryButton({ store, ctx, sessionId }) {
+      const state = useOrchestratorSession(store, ctx, sessionId)
+      if (!state.active || !store.sidebarReady()) return null
+      return h('button', {
+        type: 'button',
+        className: 'dsh-orch-pill dsh-orch-pill-compact',
+        title: copy.orchOpenTitle,
+        onClick: () => store.openOrchestration(sessionId),
+      }, [
+        h('span', { className: 'dsh-orch-open-glyph', key: 'g', 'aria-hidden': true }, '◈'),
+        h('span', { key: 't' }, copy.orchOpen),
+      ])
+    }
+
+    /**
+     * Register the orchestration page in the right Sidebar.
+     *
+     * The Sidebar's services may not exist yet when this plugin's client half
+     * loads (and may not exist at all in a host without ui-sidebar-right), so
+     * registration retries briefly and degrades to a plain no-op: every other
+     * entry point keeps working without the panel.
+     */
+    function installOrchestrationTab(ctx, store) {
+      if (typeof setTimeout !== 'function' && (typeof window === 'undefined' || typeof window.setTimeout !== 'function')) return () => {}
+      let disposed = false
+      let timer
+      let retries = 0
+      let teardown = []
+
+      function install() {
+        if (disposed) return
+        const tabs = serviceOf(ctx, 'sidebarRightTabs')
+        if (tabs === undefined || typeof tabs.register !== 'function') {
+          if (retries >= ORCH_TAB_MAX_RETRIES) return
+          retries += 1
+          timer = setClientTimeout(install, ORCH_TAB_RETRY_MS)
+          return
+        }
+        try {
+          teardown = []
+          teardown.push(tabs.register({
+            id: ORCH_TAB_ID,
+            kind: ORCH_TAB_KIND,
+            title: () => copy.orchTab,
+            guide: [{
+              id: 'orchestration',
+              order: 80,
+              title: () => copy.orchTab,
+              description: () => copy.orchGuideDesc,
+            }],
+          }))
+          const Body = props => h(OrchestrationPage, {
+            store,
+            ctx,
+            sessionId: props.sessionId,
+            visible: props.tab?.visible !== false,
+          })
+          // A deterministic snapshot render for tests and debugging without a live host.
+          Body.preview = snapshot => h(OrchestrationPanelView, { snapshot, now: Date.now() })
+          const offBody = ctx.slots.inject('sidebar.right.pane.tab', () => ctx.slots.register({
+            name: 'sidebar.right.pane.tab',
+            key: ORCH_TAB_ID,
+            inject: sessionId => ({ sessionId }),
+          }, Body))
+          if (typeof offBody === 'function') teardown.push(offBody)
+          const offTitle = ctx.slots.inject('sidebar.right.pane.tab.title', () => ctx.slots.register({
+            name: 'sidebar.right.pane.tab.title',
+            key: ORCH_TAB_ID,
+          }, OrchestrationTabTitle))
+          if (typeof offTitle === 'function') teardown.push(offTitle)
+          store.markSidebarReady(true)
+        } catch {
+          for (const dispose of teardown) {
+            try { dispose() } catch {}
+          }
+          teardown = []
+        }
+      }
+
+      install()
+      return () => {
+        disposed = true
+        if (timer !== undefined) clearClientTimeout(timer)
+        timer = undefined
+        for (const dispose of teardown) {
+          try { dispose() } catch {}
+        }
+        teardown = []
+        store.markSidebarReady(false)
+      }
+    }
+
     return {
       inject: ['slots'],
       apply(ctx) {
         const store = createStore(ctx)
         ctx.effect(() => store.ensureStyle(), 'orchestrator-mode: styles')
+        ctx.effect(() => installOrchestrationTab(ctx, store), 'orchestrator-mode: orchestration tab')
 
         try {
           const remote = ctx.get?.('remote')
@@ -1301,6 +2081,7 @@ window.__ModuleLoader__.load({
           inject: sessionId => ({ sessionId }),
         }, props => h(React.Fragment, null,
           h(OrchestratorPill, { store, ctx, sessionId: props.sessionId, placement: 'header' }),
+          h(OrchestratorEntryButton, { store, ctx, sessionId: props.sessionId }),
           h(OrchestratorDialogHost, { store, ctx, hostId: `header:${props.sessionId ?? ''}` }),
         )))
 

@@ -29,6 +29,17 @@
 - **`/orchestrator` 斜杠命令**：在输入框直接搜索切换 Orchestrator 模型或打开双模型完整设置。
 - **工具兜底（TUI/无浏览器前端）**：`orchestrator_models` 与 `orchestrator_select`。
 
+## 编排面板（右侧边栏）
+
+参考 `dsh-agy-link` 的编排页，会话顶部胶囊旁新增 **`◈ 编排`** 入口（设置面板底部也有「打开编排面板」）。点击后在右侧边栏打开本会话的编排页，实时展示本轮：
+
+- **席位**：规划者（当前 Orchestrator 模型、推理强度、调用与 Token）与执行者（当前会话模型、工具步数、Token）；正在调用 Orchestrator 时规划者席位高亮。
+- **计划**：最近一次 `orchestrator_plan` 的完整计划，超过 3 行可展开/收起。
+- **检查清单**：执行器 `todo_write` 的最新清单，带 `✓` / `▶` / `○` 状态与完成数。
+- **步骤流**：本轮工具调用按时间排列，`orchestrator_*` 步标记为规划者、其余标记为执行者，显示 `进行中` / `失败` / `已取消` / 耗时。
+
+数据由宿主新增的 **`GET /api/orchestrator-mode/orchestration`** 合并：预设运行时的计划/决策/审查记录（`index.js` 写入共享注册表）与会话事件（`todo/write`、`tool/call`、`tool/result`、`assistant/message`、`model/selection`）。面板仅在打开且可见时轮询（运行中 2s、空闲 8s）；宿主重启后可从会话事件回放计划、审查与清单，不依赖内存状态。缺少右侧边栏的宿主会自动隐藏入口，不影响其余功能。
+
 ## 持久化与配置项
 
 配置保存在 `$DSH_HOME/orchestrator-mode.json`（默认 `~/.dsh/orchestrator-mode.json`）。`cordis.patch.yml` 中的 `orchestrator` 行支持：

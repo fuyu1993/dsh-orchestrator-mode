@@ -31,10 +31,12 @@ import { apply as applyOrchestratorUi } from './ui.js'
 import {
   DEFAULT_AUTO_STALL_INTERVENTION,
   DEFAULT_REQUIRE_REVIEW,
+  appendSessionOrchestrationEntry,
   emptyUsage,
   loadStore,
   normalizeBoolean,
   normalizeSelection,
+  patchSessionOrchestration,
   preferenceStamp,
   recordOrchestratorUsage,
   resolveEffectiveConfig,
@@ -997,6 +999,20 @@ function applyOrchestratorPreset(ctx, config = {}) {
       const plan = clip(res.text || '(empty plan returned)', outputMaxChars)
       state.plan = clip(plan, 4000)
       state.errorStreak = 0
+      patchSessionOrchestration(rootId, {
+        ...(typeof res.text !== 'string' || res.text.trim().length === 0
+          ? {}
+          : {
+              plan: {
+                text: clip(plan, 8000),
+                at: Date.now(),
+                provider: selection.provider,
+                model: selection.model,
+              },
+            }),
+        reviewGate: state.reviewGate,
+        usage: { ...state.usage },
+      })
       res.publishLive?.({
         status: 'done',
         summary: clip(plan.split('\n').find(l => l.trim().length > 0) ?? 'Plan ready', 120),
@@ -1120,6 +1136,16 @@ function applyOrchestratorPreset(ctx, config = {}) {
       const decision = clip(res.text || '(empty decision returned)', outputMaxChars)
       state.decisions.push(clip(`${args.question} -> ${decision}`, 1800))
       state.errorStreak = 0
+      appendSessionOrchestrationEntry(rootId, 'decisions', {
+        question: clip(args.question, 500),
+        text: clip(decision, 1600),
+        provider: selection.provider,
+        model: selection.model,
+      })
+      patchSessionOrchestration(rootId, {
+        reviewGate: state.reviewGate,
+        usage: { ...state.usage },
+      })
       res.publishLive?.({
         status: 'done',
         summary: clip(decision.split('\n').find(l => l.trim().length > 0) ?? 'Decision ready', 120),
@@ -1283,6 +1309,18 @@ function applyOrchestratorPreset(ctx, config = {}) {
       }
 
       if (res.unavailable) {
+        appendSessionOrchestrationEntry(rootId, 'reviews', {
+          verdict: 'unavailable',
+          summary: clip(res.failure ?? 'Orchestrator unavailable', 300),
+          findings: [],
+          round,
+          provider: selection.provider,
+          model: selection.model,
+        })
+        patchSessionOrchestration(rootId, {
+          reviewGate: state.reviewGate,
+          usage: { ...state.usage },
+        })
         return {
           verdict: 'unavailable',
           summary: `Orchestrator unavailable: ${res.failure}. Proceed with your own verified checks and disclose that Orchestrator review was unavailable.`,
@@ -1301,6 +1339,18 @@ function applyOrchestratorPreset(ctx, config = {}) {
         state.dirty = false
         state.nudges = 0
         state.lastFindings = [{ severity: 'major', problem: parsed.error, fix: 'Re-run orchestrator_review.' }]
+        appendSessionOrchestrationEntry(rootId, 'reviews', {
+          verdict: 'fail',
+          summary: clip(parsed.error, 300),
+          findings: state.lastFindings.map(f => clip(f.problem, 160)),
+          round,
+          provider: selection.provider,
+          model: selection.model,
+        })
+        patchSessionOrchestration(rootId, {
+          reviewGate: state.reviewGate,
+          usage: { ...state.usage },
+        })
         res.publishLive?.({ status: 'review_fail', verdict: 'fail', summary: parsed.error })
         return {
           verdict: 'fail',
@@ -1319,6 +1369,18 @@ function applyOrchestratorPreset(ctx, config = {}) {
       state.reviewRoundsInTurn = round
       state.lastFindings = parsed.findings
       state.reviewGate = parsed.verdict === 'fail' ? 'failed' : 'passed'
+      appendSessionOrchestrationEntry(rootId, 'reviews', {
+        verdict: parsed.verdict,
+        summary: clip(parsed.summary, 300),
+        findings: parsed.findings.slice(0, 5).map(f => clip(f.problem, 160)),
+        round,
+        provider: selection.provider,
+        model: selection.model,
+      })
+      patchSessionOrchestration(rootId, {
+        reviewGate: state.reviewGate,
+        usage: { ...state.usage },
+      })
 
       res.publishLive?.({
         status: parsed.verdict === 'fail' ? 'review_fail' : 'review_pass',

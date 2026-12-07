@@ -71,6 +71,8 @@ const plugin = registeredModule.factory((id) => {
 
 const slotRegistrations = []
 const commands = new Map()
+const sidebarTabRegistrations = []
+const openedTabs = []
 const sessionsMap = {
   'blank-orch': { id: 'blank-orch', blank: true, projectionValues: { agentPreset: 'orchestrator' } },
   'active-orch': { id: 'active-orch', blank: false, projectionValues: { agentPreset: 'orchestrator' } },
@@ -99,6 +101,21 @@ const ctx = {
         },
       }
     }
+    if (service === 'sidebarRightTabs') {
+      return {
+        register(definition) {
+          sidebarTabRegistrations.push(definition)
+          return () => {}
+        },
+      }
+    }
+    if (service === 'sidebarRight') {
+      return {
+        openTab(kind) {
+          openedTabs.push(kind)
+        },
+      }
+    }
     if (service === 'sessions') {
       return {
         list: {
@@ -118,6 +135,28 @@ plugin.apply(ctx)
 
 const findSlot = (name, key) => slotRegistrations.find(s => s.opts.name === name && (key === undefined || s.opts.key === key))
 
+function renderDeep(el) {
+  if (el === null || el === undefined || typeof el !== 'object') return el
+  if (el.type === ReactStub.Fragment) return (el.children ?? []).map(renderDeep)
+  if (typeof el.type === 'function') return renderDeep(el.type(el.props))
+  if (Array.isArray(el.children)) return { ...el, children: el.children.map(renderDeep) }
+  return el
+}
+
+function findByClass(el, className) {
+  if (el === null || el === undefined || typeof el !== 'object') return undefined
+  if (Array.isArray(el)) {
+    for (const child of el) {
+      const hit = findByClass(child, className)
+      if (hit !== undefined) return hit
+    }
+    return undefined
+  }
+  if (typeof el.props?.className === 'string' && el.props.className.split(/\s+/).includes(className)) return el
+  if (Array.isArray(el.children)) return findByClass(el.children, className)
+  return undefined
+}
+
 // 1. All expected slots and /orchestrator command are registered
 assert.ok(findSlot('conversation.hero.options'))
 assert.ok(findSlot('conversation.input.model.options'))
@@ -127,6 +166,65 @@ assert.ok(findSlot('tool.call.toolview', 'orchestrator_plan'))
 assert.ok(findSlot('tool.call.toolview', 'orchestrator_decide'))
 assert.ok(findSlot('tool.call.toolview', 'orchestrator_review'))
 assert.ok(commands.has('orchestrator'))
+
+// 1b. Right-Sidebar orchestration page and its header entry were registered
+const orchestrationTab = sidebarTabRegistrations.find(definition => definition.kind === 'orchestrator-mode/orchestration')
+assert.ok(orchestrationTab)
+assert.equal(orchestrationTab.id, '@fuyu1993/dsh-orchestrator-mode/orchestration')
+assert.equal(orchestrationTab.guide[0].id, 'orchestration')
+const orchestrationBody = findSlot('sidebar.right.pane.tab', '@fuyu1993/dsh-orchestrator-mode/orchestration')
+const orchestrationTitle = findSlot('sidebar.right.pane.tab.title', '@fuyu1993/dsh-orchestrator-mode/orchestration')
+assert.ok(orchestrationBody)
+assert.ok(orchestrationTitle)
+
+// 1c. The header entry button opens the orchestration tab
+const headerSlot = findSlot('conversation.session.header.actions')
+const headerTree = renderDeep(headerSlot.component({ sessionId: 'active-orch' }))
+const entryButton = findByClass(headerTree, 'dsh-orch-pill-compact')
+assert.ok(entryButton, 'header orchestration entry button renders')
+entryButton.props.onClick()
+assert.deepEqual(openedTabs, ['orchestrator-mode/orchestration'])
+
+// 1d. The panel body renders its loading state without the host route yet
+const panelTree = renderDeep(orchestrationBody.component({ sessionId: 'active-orch' }))
+assert.ok(JSON.stringify(panelTree).includes('正在读取编排状态'))
+
+// 1e. The deterministic preview renders all four sections from one snapshot
+const previewTree = renderDeep(orchestrationBody.component.preview({
+  active: true,
+  turn: 3,
+  live: { status: 'running', kind: 'plan', startedAt: Date.now() },
+  seats: [
+    {
+      role: 'planner', provider: 'mock', model: 'top-tier', name: 'TopTier',
+      reasoningEffort: 'high', calls: 2, inputTokens: 1200, outputTokens: 300, active: true,
+    },
+    {
+      role: 'executor', provider: 'mock', model: 'fast-exec', name: 'FastExec',
+      calls: 4, inputTokens: 2000, outputTokens: 500, active: false,
+    },
+  ],
+  plan: { text: '**Goal**\n1. Do A\n2. Do B' },
+  todos: [
+    { content: '实现面板', status: 'in_progress' },
+    { content: '跑测试', status: 'pending' },
+  ],
+  steps: [
+    { id: 's1', seat: 'planner', tool: 'orchestrator_plan', brief: 'plan please', state: 'DONE', startedAt: 1000, endedAt: 1500 },
+    { id: 's2', seat: 'executor', tool: 'read', brief: 'client.js', state: 'DONE', startedAt: 1600, endedAt: 1700 },
+    { id: 's3', seat: 'executor', tool: 'bash', brief: 'npm test', state: 'ACTIVE', startedAt: Date.now() - 1200 },
+  ],
+  review: { verdict: 'pass_with_notes', summary: 'Looks good' },
+  usage: {
+    planner: { calls: 2, inputTokens: 1200, outputTokens: 300 },
+    executor: { calls: 4, inputTokens: 2000, outputTokens: 500 },
+  },
+  taskUsage: { calls: 3, input: 2100, output: 420 },
+}))
+const previewText = JSON.stringify(previewTree)
+for (const text of ['规划者', '执行者', '计划', 'Goal', 'Do A', '检查清单', '实现面板', '步骤流', 'orchestrator_plan', 'read', 'bash', '通过·有备注', '本任务 Orchestrator']) {
+  assert.ok(previewText.includes(text), `panel preview shows ${text}`)
+}
 
 // 2. /orchestrator command availability respects active preset and excludes subagents
 const cmd = commands.get('orchestrator')

@@ -256,9 +256,13 @@ const LIVE_KEY = Symbol.for('dsh-orchestrator-mode.live-status')
 const LIVE_LISTENERS_KEY = Symbol.for('dsh-orchestrator-mode.live-listeners')
 const USAGE_KEY = Symbol.for('dsh-orchestrator-mode.task-usage')
 const DEFAULTS_KEY = Symbol.for('dsh-orchestrator-mode.runtime-defaults')
+const ORCHESTRATION_KEY = Symbol.for('dsh-orchestrator-mode.orchestration')
+const MAX_TRACKED_ORCHESTRATIONS = 200
+const MAX_ORCHESTRATION_ENTRIES = 12
 
 if (globalThis[LIVE_KEY] === undefined) globalThis[LIVE_KEY] = new Map()
 if (globalThis[LIVE_LISTENERS_KEY] === undefined) globalThis[LIVE_LISTENERS_KEY] = new Map()
+if (globalThis[ORCHESTRATION_KEY] === undefined) globalThis[ORCHESTRATION_KEY] = new Map()
 
 function liveMap() {
   return globalThis[LIVE_KEY]
@@ -328,6 +332,60 @@ export function setTaskUsage(sessionId, usage) {
 export function getTaskUsage(sessionId) {
   if (typeof sessionId !== 'string' || sessionId.length === 0) return undefined
   return globalThis[USAGE_KEY]?.get(sessionId)
+}
+
+// ---------------------------------------------------------------------------
+// Shared per-session orchestration record (read by the host UI's panel route)
+// ---------------------------------------------------------------------------
+//
+// `index.js` owns the authoritative Orchestrator state (plan text, decisions,
+// review verdicts, usage) but runs inside the agent preset. The host-side route
+// that serves the Sidebar panel runs in `ui.js`; both modules import this file,
+// so the record travels through the same `Symbol.for` global registry as the
+// live status and usage ledger. A restart empties it; `ui.js` then falls back
+// to deriving the same fields from the session's own event log.
+
+function orchestrationMap() {
+  return globalThis[ORCHESTRATION_KEY]
+}
+
+export function getSessionOrchestration(sessionId) {
+  if (typeof sessionId !== 'string' || sessionId.length === 0) return undefined
+  return orchestrationMap().get(sessionId)
+}
+
+/**
+ * Merge one patch into a session's orchestration record.
+ * Callers pass whole replacement values (`plan`, `usage`) or complete arrays.
+ */
+export function patchSessionOrchestration(sessionId, patch) {
+  if (typeof sessionId !== 'string' || sessionId.length === 0) return undefined
+  if (typeof patch !== 'object' || patch === null) return undefined
+  const map = orchestrationMap()
+  const previous = map.get(sessionId) ?? { sessionId }
+  const next = { ...previous, ...patch, sessionId, updatedAt: Date.now() }
+  map.set(sessionId, next)
+  if (map.size > MAX_TRACKED_ORCHESTRATIONS) {
+    const oldest = map.keys().next().value
+    if (oldest !== undefined && oldest !== sessionId) map.delete(oldest)
+  }
+  return next
+}
+
+/** Append one trail entry (decision or review), keeping only the newest entries. */
+export function appendSessionOrchestrationEntry(sessionId, key, entry) {
+  if (key !== 'decisions' && key !== 'reviews') return undefined
+  if (typeof entry !== 'object' || entry === null) return undefined
+  const previous = getSessionOrchestration(sessionId)?.[key]
+  const list = Array.isArray(previous) ? previous : []
+  return patchSessionOrchestration(sessionId, {
+    [key]: [...list.slice(-(MAX_ORCHESTRATION_ENTRIES - 1)), { ...entry, at: Date.now() }],
+  })
+}
+
+export function clearSessionOrchestration(sessionId) {
+  if (typeof sessionId !== 'string' || sessionId.length === 0) return
+  orchestrationMap().delete(sessionId)
 }
 
 export function setRuntimeDefaults(defaults) {

@@ -6,20 +6,150 @@ import { join } from 'node:path'
 process.env.DSH_HOME = mkdtempSync(join(tmpdir(), 'orch-ui-test-'))
 
 const { apply } = await import('../ui.js')
-const { setLiveStatus } = await import('../state.js')
+const {
+  clearSessionOrchestration,
+  patchSessionOrchestration,
+  setLiveStatus,
+  setTaskUsage,
+} = await import('../state.js')
 
 const routes = new Map()
 const sessions = new Map()
 sessions.set('session-blank', { header: { id: 'session-blank', agentPreset: 'orchestrator' }, snapshotEvents: () => [] })
+const activeEvents = [
+  { seq: 0, time: 1000, type: 'session/created', data: {} },
+  { seq: 1, time: 1100, type: 'model/selection', data: { provider: 'mock', model: 'fast-exec', reasoningEffort: 'low' } },
+  { seq: 2, time: 1200, type: 'user/message', data: { id: 'u1' } },
+  { seq: 3, time: 1300, type: 'turn/start', data: { turn: 1 } },
+  {
+    seq: 4,
+    time: 1400,
+    type: 'tool/call',
+    data: { turn: 1, step: 1, callId: 'c1', name: 'orchestrator_plan', arguments: JSON.stringify({ summary: 'plan please' }) },
+  },
+  {
+    seq: 5,
+    time: 1500,
+    type: 'tool/result',
+    data: {
+      turn: 1,
+      step: 1,
+      message: {
+        role: 'tool',
+        toolCallId: 'c1',
+        content: [{
+          type: 'text',
+          text: 'Orchestrator Plan · mock / top-tier\n\n**Goal**\n1. Do A\n2. Do B\n\nusage: 1200 in / 300 out\n\norchestrator so far: 1 call(s), 1.2k in, 300 out',
+        }],
+      },
+    },
+  },
+  {
+    seq: 6,
+    time: 1600,
+    type: 'tool/call',
+    data: { turn: 1, step: 1, callId: 'c2', name: 'read', arguments: JSON.stringify({ file_path: 'client.js' }) },
+  },
+  {
+    seq: 7,
+    time: 1700,
+    type: 'tool/result',
+    data: { turn: 1, step: 1, message: { role: 'tool', toolCallId: 'c2', content: [{ type: 'text', text: 'file body' }] } },
+  },
+  {
+    seq: 8,
+    time: 1800,
+    type: 'todo/write',
+    data: {
+      todos: [
+        { content: '实现编排面板', status: 'in_progress' },
+        { content: '跑测试', status: 'pending' },
+      ],
+    },
+  },
+  {
+    seq: 9,
+    time: 1900,
+    type: 'assistant/message',
+    data: { turn: 1, step: 1, message: { role: 'assistant', content: [] }, usage: { inputTokens: 2000, outputTokens: 500 } },
+  },
+  {
+    seq: 10,
+    time: 2000,
+    type: 'tool/call',
+    data: {
+      turn: 1,
+      step: 2,
+      callId: 'c3',
+      name: 'orchestrator_review',
+      arguments: JSON.stringify({ summary: 'done', verification: 'npm test' }),
+    },
+  },
+  {
+    seq: 11,
+    time: 2100,
+    type: 'tool/result',
+    data: {
+      turn: 1,
+      step: 2,
+      message: {
+        role: 'tool',
+        toolCallId: 'c3',
+        content: [{ type: 'text', text: 'Orchestrator Review · mock / top-tier · round 1 · [PASS]\n\nAll tests passed.\n\nusage: 900 in / 120 out' }],
+      },
+    },
+  },
+]
 sessions.set('session-active', {
   header: { id: 'session-active', agentPreset: 'orchestrator' },
+  snapshotEvents: () => activeEvents,
+})
+
+const seqEvents = [
+  { seq: 0, time: 3000, type: 'turn/start', data: { turn: 5 } },
+  { seq: 1, time: 3100, type: 'tool/call', data: { turn: 5, step: 1, callId: 'q1', name: 'glob', arguments: JSON.stringify({ pattern: '**/*.js' }) } },
+  { seq: 2, time: 3200, type: 'tool/result', data: { turn: 5, step: 1, message: { role: 'tool', toolCallId: 'q1', content: [{ type: 'text', text: 'a.js' }] } } },
+  { seq: 3, time: 3300, type: 'todo/write', data: { todos: [{ content: 'seq 清单', status: 'completed' }] } },
+]
+sessions.set('session-seq', {
+  header: { id: 'session-seq', agentPreset: 'orchestrator' },
+  seq: seqEvents.length,
+  eventAt: index => seqEvents[index],
+})
+
+sessions.set('session-events-only', {
+  header: { id: 'session-events-only', agentPreset: 'orchestrator' },
   snapshotEvents: () => [
-    { type: 'session/created', data: {} },
-    { type: 'model/selection', data: { provider: 'mock', model: 'fast-exec', reasoningEffort: 'low' } },
-    { type: 'user/message', data: { id: 'u1' } },
+    { type: 'turn/start', data: { turn: 2 } },
+    { type: 'tool/call', data: { turn: 2, step: 1, callId: 'p1', name: 'orchestrator_plan', arguments: '{}' } },
+    {
+      type: 'tool/result',
+      data: {
+        turn: 2,
+        step: 1,
+        message: {
+          role: 'tool',
+          toolCallId: 'p1',
+          content: [{ type: 'text', text: 'Orchestrator Plan · mock / top-tier\n\nEvent-only plan.\n\nusage: 500 in / 100 out' }],
+        },
+      },
+    },
+    { type: 'todo/write', data: { todos: [{ content: '事件清单', status: 'pending' }] } },
   ],
 })
 sessions.set('session-other', { header: { id: 'session-other', agentPreset: 'standard' }, snapshotEvents: () => [] })
+sessions.set('session-projected', {
+  header: { id: 'session-projected', agentPreset: 'orchestrator' },
+  snapshotEvents: () => [
+    { type: 'turn/start', data: { turn: 1 } },
+    { type: 'todo/write', data: { todos: [{ content: '旧清单', status: 'pending' }] } },
+  ],
+})
+sessions.set('session-projected-items', {
+  header: { id: 'session-projected-items', agentPreset: 'orchestrator' },
+  snapshotEvents: () => [],
+})
+
 sessions.set('session-switched', {
   header: { id: 'session-switched', agentPreset: 'standard' },
   snapshotEvents: () => [
@@ -37,6 +167,17 @@ const ctx = {
   get(name) {
     if (name === 'webServer') return { register: (route) => { routes.set(route.path, route); return () => {} } }
     if (name === 'sessions') return { get: (id) => sessions.get(id) }
+    if (name === 'sessionProjections') {
+      return {
+        snapshot(session) {
+          if (session.header.id === 'session-projected') return { values: { todos: null } }
+          if (session.header.id === 'session-projected-items') {
+            return { values: { todos: [{ content: '投影清单', status: 'in_progress' }] } }
+          }
+          return { values: {} }
+        },
+      }
+    }
     if (name === 'llm') {
       return {
         listProviders: () => [{ id: 'mock', name: 'Mock' }],
@@ -62,6 +203,7 @@ apply(ctx)
 assert.ok(routes.has('/api/orchestrator-mode/state'))
 assert.ok(routes.has('/api/orchestrator-mode/events'))
 assert.ok(routes.has('/api/orchestrator-mode/select'))
+assert.ok(routes.has('/api/orchestrator-mode/orchestration'))
 
 function request({ method = 'GET', url = '/', origin = 'http://127.0.0.1:51946', contentType = 'application/json', body, remote = '127.0.0.1' }) {
   return {
@@ -108,6 +250,100 @@ assert.equal(stateActive.json.providers, undefined)
 
 const stateOther = await call('/api/orchestrator-mode/state', request({ url: '/api/orchestrator-mode/state?sessionId=session-other' }))
 assert.equal(stateOther.json.active, false)
+
+// 1b. Orchestration snapshot merges the shared record with session events
+await call('/api/orchestrator-mode/select', request({
+  method: 'POST',
+  body: JSON.stringify({ role: 'orchestrator', provider: 'mock', model: 'top-tier', reasoningEffort: 'high', scope: 'global' }),
+}))
+patchSessionOrchestration('session-active', {
+  plan: { text: '**Shared plan**\n1. X', at: 999, provider: 'mock', model: 'top-tier' },
+  reviews: [{ verdict: 'pass_with_notes', summary: 'Looks good', round: 1, at: 999 }],
+})
+setTaskUsage('session-active', {
+  calls: 3, plans: 1, decisions: 0, reviews: 1, input: 2100, output: 420,
+  cached: 0, thinking: 0, durationMs: 1200, unavailable: 0, truncated: 0,
+})
+
+const orchestration = await call('/api/orchestrator-mode/orchestration', request({
+  url: '/api/orchestrator-mode/orchestration?sessionId=session-active',
+}))
+assert.equal(orchestration.status, 200)
+assert.equal(orchestration.json.active, true)
+assert.equal(orchestration.json.turn, 1)
+assert.equal(orchestration.json.seats.length, 2)
+assert.equal(orchestration.json.seats[0].role, 'planner')
+assert.equal(orchestration.json.seats[0].model, 'top-tier')
+assert.equal(orchestration.json.seats[0].active, true)
+assert.equal(orchestration.json.seats[1].role, 'executor')
+assert.equal(orchestration.json.seats[1].model, 'fast-exec')
+assert.equal(orchestration.json.plan.text, '**Shared plan**\n1. X')
+assert.equal(orchestration.json.review.verdict, 'pass_with_notes')
+assert.equal(orchestration.json.todos.length, 2)
+assert.equal(orchestration.json.todos[0].status, 'in_progress')
+assert.deepEqual(orchestration.json.steps.map(step => [step.tool, step.seat, step.state]), [
+  ['orchestrator_plan', 'planner', 'DONE'],
+  ['read', 'executor', 'DONE'],
+  ['orchestrator_review', 'planner', 'DONE'],
+])
+assert.equal(orchestration.json.steps[1].brief, 'client.js')
+assert.deepEqual(orchestration.json.usage.planner, { calls: 2, inputTokens: 2100, outputTokens: 420 })
+assert.deepEqual(orchestration.json.usage.executor, { calls: 1, inputTokens: 2000, outputTokens: 500 })
+assert.equal(orchestration.json.taskUsage.calls, 3)
+
+// 1c. Without the shared record the same snapshot is reconstructed from events
+clearSessionOrchestration('session-active')
+const fallback = await call('/api/orchestrator-mode/orchestration', request({
+  url: '/api/orchestrator-mode/orchestration?sessionId=session-active',
+}))
+assert.equal(fallback.status, 200)
+assert.ok(fallback.json.plan.text.includes('**Goal**'))
+assert.equal(fallback.json.review.verdict, 'pass')
+
+const eventsOnly = await call('/api/orchestrator-mode/orchestration', request({
+  url: '/api/orchestrator-mode/orchestration?sessionId=session-events-only',
+}))
+assert.equal(eventsOnly.status, 200)
+assert.ok(eventsOnly.json.plan.text.includes('Event-only plan.'))
+assert.equal(eventsOnly.json.todos[0].content, '事件清单')
+
+const seqSession = await call('/api/orchestrator-mode/orchestration', request({
+  url: '/api/orchestrator-mode/orchestration?sessionId=session-seq',
+}))
+assert.equal(seqSession.status, 200)
+assert.equal(seqSession.json.turn, 5)
+assert.equal(seqSession.json.turnOpen, true)
+assert.equal(seqSession.json.steps.length, 1)
+assert.equal(seqSession.json.steps[0].tool, 'glob')
+assert.equal(seqSession.json.steps[0].brief, '**/*.js')
+assert.equal(seqSession.json.todos[0].content, 'seq 清单')
+assert.equal(seqSession.json.todos[0].status, 'completed')
+
+const clearedTodos = await call('/api/orchestrator-mode/orchestration', request({
+  url: '/api/orchestrator-mode/orchestration?sessionId=session-projected',
+}))
+assert.equal(clearedTodos.status, 200)
+assert.equal(clearedTodos.json.todos, undefined)
+
+const projectedTodos = await call('/api/orchestrator-mode/orchestration', request({
+  url: '/api/orchestrator-mode/orchestration?sessionId=session-projected-items',
+}))
+assert.equal(projectedTodos.json.todos[0].content, '投影清单')
+assert.equal(projectedTodos.json.todos[0].status, 'in_progress')
+
+const missing = await call('/api/orchestrator-mode/orchestration', request({
+  url: '/api/orchestrator-mode/orchestration',
+}))
+assert.equal(missing.status, 400)
+const unknown = await call('/api/orchestrator-mode/orchestration', request({
+  url: '/api/orchestrator-mode/orchestration?sessionId=session-missing',
+}))
+assert.equal(unknown.status, 404)
+const orchestrationNonLoopback = await call('/api/orchestrator-mode/orchestration', request({
+  url: '/api/orchestrator-mode/orchestration?sessionId=session-active',
+  remote: '10.0.0.5',
+}))
+assert.equal(orchestrationNonLoopback.status, 403)
 
 const stateSwitched = await call('/api/orchestrator-mode/state', request({ url: '/api/orchestrator-mode/state?sessionId=session-switched' }))
 assert.equal(stateSwitched.json.active, true)

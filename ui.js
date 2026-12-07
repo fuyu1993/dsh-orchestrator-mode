@@ -4,6 +4,7 @@
  * Endpoints (loopback-only):
  *   GET  /api/orchestrator-mode/state?sessionId=…[&refresh=1][&providers=0]
  *   GET  /api/orchestrator-mode/events?sessionId=…
+ *   GET  /api/orchestrator-mode/orchestration?sessionId=…
  *   POST /api/orchestrator-mode/select
  *
  * @module dsh-orchestrator-mode/ui
@@ -12,6 +13,7 @@
 import {
   getLiveStatus,
   getRuntimeDefaults,
+  getSessionOrchestration,
   getTaskUsage,
   loadStore,
   normalizeBoolean,
@@ -125,6 +127,495 @@ function inspectSession(session) {
     // Fall back to header only.
   }
   return { preset, isBlank, sessionModel }
+}
+
+// ---------------------------------------------------------------------------
+// Orchestration panel snapshot: seats, plan, checklist and step flow
+// ---------------------------------------------------------------------------
+//
+// The panel mirrors dsh-agy-link's orchestration page, but the two halves of
+// this plugin record different things: `index.js` owns the authoritative plan,
+// decisions and review trail of the preset runtime, while the executor's tool
+// steps and todo checklist live in the root Session's event log. This route
+// merges both, so the browser only polls one small JSON document.
+
+const ORCH_EVENT_TAIL = 480
+const ORCH_FULL_SCAN_LIMIT = 8000
+const ORCH_STEP_LIMIT = 80
+const ORCH_PLAN_MAX_CHARS = 8000
+const ORCH_BRIEF_MAX_CHARS = 120
+const ORCH_TODO_MAX_ITEMS = 60
+const ORCH_SCAN_CACHE_LIMIT = 40
+const ORCH_MODEL_NAME_TTL_MS = 60_000
+
+const ORCH_TOOL_BRIEF_FIELDS = {
+  bash: ['command'],
+  pwsh: ['command'],
+  terminal_send: ['text'],
+  read: ['file_path'],
+  write: ['file_path'],
+  edit: ['file_path'],
+  apply_patch: ['input'],
+  grep: ['pattern', 'path'],
+  glob: ['pattern', 'path'],
+  orchestrator_plan: ['summary'],
+  orchestrator_decide: ['question'],
+  orchestrator_review: ['summary', 'verification'],
+  orchestrator_select: ['role'],
+  subagent: ['description'],
+  subagent_fork: ['description'],
+  workflow: ['description'],
+}
+
+function clipText(value, max) {
+  if (typeof value !== 'string') return ''
+  const normalized = value
+  if (normalized.length <= max) return normalized
+  return `${normalized.slice(0, Math.max(0, max - 1))}…`
+}
+
+function oneLine(value, max) {
+  return clipText(String(value ?? '').replace(/\s+/g, ' ').trim(), max)
+}
+
+function sessionKeyOf(session) {
+  return session?.header?.id ?? session?.id
+}
+
+/**
+ * A bounded tail of the session log.
+ *
+ * Production Sessions expose `seq` and `eventAt`, so the panel reads only the
+ * newest events; the fake Sessions in tests expose `snapshotEvents`, which the
+ * fallback accepts.
+ */
+function readSessionEvents(session, limit = ORCH_EVENT_TAIL) {
+  if (session === undefined || session === null) return []
+  try {
+    if (typeof session.eventAt === 'function' && typeof session.seq === 'number') {
+      const end = session.seq
+      const from = Number.isFinite(limit) ? Math.max(0, end - limit) : 0
+      const events = []
+      for (let seq = from; seq < end; seq += 1) {
+        const event = session.eventAt(seq)
+        if (event !== undefined && event !== null) events.push(event)
+      }
+      return events
+    }
+  } catch {
+    // Fall through to the snapshot reader.
+  }
+  try {
+    return typeof session.snapshotEvents === 'function' ? session.snapshotEvents() : []
+  } catch {
+    return []
+  }
+}
+
+function toolResultText(message) {
+  const content = message?.content
+  if (!Array.isArray(content)) return ''
+  const chunks = []
+  for (const part of content) {
+    if (part?.type === 'text' && typeof part.text === 'string') chunks.push(part.text)
+  }
+  return chunks.join('\n')
+}
+
+function normalizeTodoList(raw) {
+  if (!Array.isArray(raw)) return undefined
+  const todos = []
+  for (const item of raw.slice(0, ORCH_TODO_MAX_ITEMS)) {
+    const content = oneLine(item?.content, 300)
+    if (content.length === 0) continue
+    const status = item?.status === 'completed'
+      ? 'completed'
+      : item?.status === 'in_progress'
+        ? 'in_progress'
+        : 'pending'
+    todos.push({ content, status })
+  }
+  return todos
+}
+
+function latestTodoList(events) {
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    if (events[index]?.type === 'todo/write') return normalizeTodoList(events[index].data?.todos)
+  }
+  return undefined
+}
+
+function latestToolResult(events, matches) {
+  const names = new Map()
+  let latest
+  for (const event of events) {
+    if (event?.type === 'tool/call') {
+      const data = event.data
+      if (typeof data?.callId === 'string' && typeof data?.name === 'string') names.set(data.callId, data.name)
+      continue
+    }
+    if (event?.type !== 'tool/result') continue
+    const callId = event.data?.message?.toolCallId
+    const name = typeof callId === 'string' ? names.get(callId) : undefined
+    const text = toolResultText(event.data?.message)
+    if (matches(name, text)) latest = { event, name, text }
+  }
+  return latest
+}
+
+function extractPlanText(text) {
+  let body = text
+  const firstBreak = body.indexOf('\n')
+  if (firstBreak >= 0 && /^Orchestrator Plan\b/.test(body)) body = body.slice(firstBreak + 1)
+  const cut = body.search(/\n\s*\nusage:/)
+  if (cut >= 0) body = body.slice(0, cut)
+  return clipText(body.trim(), ORCH_PLAN_MAX_CHARS)
+}
+
+function latestPlanFromEvents(events) {
+  const found = latestToolResult(events, (name, text) => name === 'orchestrator_plan' || /^Orchestrator Plan\b/.test(text))
+  if (found === undefined) return undefined
+  const text = extractPlanText(found.text)
+  if (text.length === 0) return undefined
+  const header = /^Orchestrator Plan · ([^/]+?) \/ (.+)$/.exec(found.text)
+  return {
+    text,
+    ...(typeof found.event.time === 'number' ? { at: found.event.time } : {}),
+    ...(header === null
+      ? {}
+      : { provider: header[1].trim(), model: header[2].trim() }),
+  }
+}
+
+function reviewSummaryFromText(text) {
+  const lines = text.split('\n')
+  const summary = []
+  for (const line of lines.slice(1)) {
+    const trimmed = line.trim()
+    if (trimmed.length === 0) continue
+    if (/^(findings:|usage:|orchestrator so far:|note:)/i.test(trimmed)) break
+    summary.push(trimmed)
+    if (summary.length >= 4) break
+  }
+  return oneLine(summary.join(' '), 300)
+}
+
+function latestReviewFromEvents(events) {
+  const found = latestToolResult(events, (name, text) => name === 'orchestrator_review' || /^Orchestrator Review\b/.test(text))
+  if (found === undefined) return undefined
+  const verdict = /\[PASS_WITH_NOTES\]/i.test(found.text)
+    ? 'pass_with_notes'
+    : /\[PASS\]/i.test(found.text)
+      ? 'pass'
+      : /\[FAIL\]/i.test(found.text)
+        ? 'fail'
+        : 'unknown'
+  const summary = reviewSummaryFromText(found.text)
+  return {
+    verdict,
+    ...(summary.length === 0 ? {} : { summary }),
+    ...(typeof found.event.time === 'number' ? { at: found.event.time } : {}),
+  }
+}
+
+const orchestrationScanCache = new Map()
+
+/**
+ * Facts that require the whole log (the newest plan, review and todo write may
+ * sit far behind the tail). Cached per session sequence so a live poll folds
+ * only what the tail already covers.
+ */
+function fullSessionFacts(session) {
+  if (session === undefined) return undefined
+  const key = sessionKeyOf(session)
+  const seq = typeof session.seq === 'number' ? session.seq : undefined
+  if (key !== undefined) {
+    const cached = orchestrationScanCache.get(key)
+    if (cached !== undefined && (cached.seq === seq || Date.now() - cached.at < 30_000)) return cached
+  }
+  const events = readSessionEvents(session, ORCH_FULL_SCAN_LIMIT)
+  const todos = latestTodoList(events)
+  const plan = latestPlanFromEvents(events)
+  const review = latestReviewFromEvents(events)
+  const facts = {
+    ...(seq === undefined ? {} : { seq }),
+    at: Date.now(),
+    ...(todos === undefined ? {} : { todos }),
+    ...(plan === undefined ? {} : { plan }),
+    ...(review === undefined ? {} : { review }),
+  }
+  if (key !== undefined) {
+    orchestrationScanCache.set(key, facts)
+    if (orchestrationScanCache.size > ORCH_SCAN_CACHE_LIMIT) {
+      const oldest = orchestrationScanCache.keys().next().value
+      if (oldest !== undefined) orchestrationScanCache.delete(oldest)
+    }
+  }
+  return facts
+}
+
+/** The newest turn's window, and whether it is still open. */
+function latestTurnWindow(events) {
+  let startIndex = -1
+  let turn
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    if (events[index]?.type === 'turn/start') {
+      startIndex = index
+      turn = events[index].data?.turn
+      break
+    }
+  }
+  const windowEvents = startIndex >= 0 ? events.slice(startIndex) : events
+  let ended = false
+  if (startIndex >= 0) {
+    for (const event of windowEvents) {
+      if (event?.type === 'turn/end' && (turn === undefined || event.data?.turn === turn)) {
+        ended = true
+        break
+      }
+    }
+  }
+  return {
+    events: windowEvents,
+    ...(typeof turn === 'number' ? { turn } : {}),
+    open: typeof turn === 'number' && !ended,
+    ended,
+  }
+}
+
+function parseToolArguments(raw) {
+  if (typeof raw !== 'string' || raw.length === 0) return undefined
+  try {
+    const parsed = JSON.parse(raw)
+    return parsed !== null && typeof parsed === 'object' ? parsed : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function briefOfToolCall(name, rawArguments) {
+  const args = parseToolArguments(rawArguments)
+  if (args === undefined) return ''
+  const fields = ORCH_TOOL_BRIEF_FIELDS[name] ?? []
+  for (const field of fields) {
+    const value = args[field]
+    if (typeof value === 'string' && value.trim().length > 0) return oneLine(value, ORCH_BRIEF_MAX_CHARS)
+  }
+  for (const value of Object.values(args)) {
+    if (typeof value === 'string' && value.trim().length > 0) return oneLine(value, ORCH_BRIEF_MAX_CHARS)
+  }
+  return ''
+}
+
+function buildSteps(windowEvents, turnEnded) {
+  const calls = []
+  const results = new Map()
+  for (let index = 0; index < windowEvents.length; index += 1) {
+    const event = windowEvents[index]
+    if (event?.type === 'tool/call') {
+      const data = event.data
+      if (typeof data?.callId !== 'string' || typeof data?.name !== 'string') continue
+      calls.push({
+        seq: typeof event.seq === 'number' ? event.seq : index,
+        callId: data.callId,
+        tool: data.name,
+        args: data.arguments,
+        ...(typeof event.time === 'number' ? { startedAt: event.time } : {}),
+      })
+    } else if (event?.type === 'tool/result') {
+      const callId = event.data?.message?.toolCallId
+      if (typeof callId === 'string') results.set(callId, event)
+    }
+  }
+  const steps = calls.map(call => {
+    const result = results.get(call.callId)
+    const failed = result?.data?.message?.isError === true
+    const state = result === undefined
+      ? (turnEnded ? 'CANCELED' : 'ACTIVE')
+      : failed
+        ? 'ERROR'
+        : 'DONE'
+    return {
+      id: `${call.seq}:${call.callId}`,
+      seat: call.tool.startsWith('orchestrator_') ? 'planner' : 'executor',
+      tool: call.tool,
+      brief: briefOfToolCall(call.tool, call.args),
+      state,
+      ...(call.startedAt === undefined ? {} : { startedAt: call.startedAt }),
+      ...(typeof result?.time === 'number' ? { endedAt: result.time } : {}),
+    }
+  })
+  return steps.slice(-ORCH_STEP_LIMIT)
+}
+
+function turnUsage(windowEvents) {
+  const planner = { calls: 0, inputTokens: 0, outputTokens: 0 }
+  const executor = { calls: 0, inputTokens: 0, outputTokens: 0 }
+  const callNames = new Map()
+  for (const event of windowEvents) {
+    if (event?.type === 'tool/call') {
+      const data = event.data
+      if (typeof data?.callId === 'string' && typeof data?.name === 'string') {
+        callNames.set(data.callId, data.name)
+        if (data.name.startsWith('orchestrator_')) planner.calls += 1
+      }
+      continue
+    }
+    if (event?.type === 'tool/result') {
+      const callId = event.data?.message?.toolCallId
+      const name = typeof callId === 'string' ? callNames.get(callId) : undefined
+      if (typeof name !== 'string' || !name.startsWith('orchestrator_')) continue
+      const text = toolResultText(event.data?.message)
+      const usage = /usage:\s*(\d+)\s+in\s*\/\s*(\d+)\s*out/i.exec(text)
+      if (usage !== null) {
+        planner.inputTokens += Number(usage[1]) || 0
+        planner.outputTokens += Number(usage[2]) || 0
+      }
+      continue
+    }
+    if (event?.type === 'assistant/message') {
+      executor.calls += 1
+      const usage = event.data?.usage
+      if (usage !== undefined) {
+        executor.inputTokens += typeof usage.inputTokens === 'number' ? usage.inputTokens : 0
+        executor.outputTokens += typeof usage.outputTokens === 'number' ? usage.outputTokens : 0
+      }
+    }
+  }
+  return { planner, executor }
+}
+
+const sessionInspectionCache = new Map()
+
+/** A whole-log inspection, reused briefly because the panel's cold fallback is rare. */
+function fullSessionInspection(session) {
+  if (session === undefined) return undefined
+  const key = sessionKeyOf(session)
+  if (key !== undefined) {
+    const cached = sessionInspectionCache.get(key)
+    if (cached !== undefined && Date.now() - cached.at < 60_000) return cached.value
+  }
+  const value = inspectSession(session)
+  if (key !== undefined) {
+    sessionInspectionCache.set(key, { at: Date.now(), value })
+    if (sessionInspectionCache.size > ORCH_SCAN_CACHE_LIMIT) {
+      const oldest = sessionInspectionCache.keys().next().value
+      if (oldest !== undefined) sessionInspectionCache.delete(oldest)
+    }
+  }
+  return value
+}
+
+const modelNameCache = new Map()
+
+async function modelDisplayName(llm, provider, model) {
+  if (llm === undefined || typeof llm.listModels !== 'function') return undefined
+  let entry = modelNameCache.get(provider)
+  if (entry === undefined || Date.now() - entry.at > ORCH_MODEL_NAME_TTL_MS) {
+    try {
+      const models = await llm.listModels(provider)
+      entry = { at: Date.now(), models: Array.isArray(models) ? models : [] }
+    } catch {
+      entry = { at: Date.now(), models: [] }
+    }
+    modelNameCache.set(provider, entry)
+    if (modelNameCache.size > 50) {
+      const oldest = modelNameCache.keys().next().value
+      if (oldest !== undefined && oldest !== provider) modelNameCache.delete(oldest)
+    }
+  }
+  const hit = entry.models.find(item => item?.id === model)
+  return typeof hit?.name === 'string' && hit.name.length > 0 ? hit.name : undefined
+}
+
+async function buildSeats(ctx, effective, sessionModel, usage, live, turnOpen) {
+  const llm = ctx.get('llm')
+  const seats = []
+
+  const plannerSelection = effective.selection === null ? null : effective.selection
+  if (plannerSelection === null || plannerSelection === undefined) {
+    seats.push({ role: 'planner', ...(plannerSelection === null ? { disabled: true } : { unset: true }) })
+  } else {
+    const name = await modelDisplayName(llm, plannerSelection.provider, plannerSelection.model)
+    seats.push({
+      role: 'planner',
+      provider: plannerSelection.provider,
+      model: plannerSelection.model,
+      ...(name === undefined ? {} : { name }),
+      ...(plannerSelection.reasoningEffort === undefined ? {} : { reasoningEffort: plannerSelection.reasoningEffort }),
+      calls: usage.planner.calls,
+      inputTokens: usage.planner.inputTokens,
+      outputTokens: usage.planner.outputTokens,
+      active: live?.status === 'running',
+    })
+  }
+
+  const executorSelection = sessionModel
+    ?? (effective.executorSelection === null ? undefined : effective.executorSelection)
+  if (executorSelection === undefined) {
+    seats.push({ role: 'executor', unset: true })
+  } else {
+    const name = await modelDisplayName(llm, executorSelection.provider, executorSelection.model)
+    const idle = live?.status !== 'running'
+    seats.push({
+      role: 'executor',
+      provider: executorSelection.provider,
+      model: executorSelection.model,
+      ...(name === undefined ? {} : { name }),
+      ...(executorSelection.reasoningEffort === undefined ? {} : { reasoningEffort: executorSelection.reasoningEffort }),
+      calls: usage.executor.calls,
+      inputTokens: usage.executor.inputTokens,
+      outputTokens: usage.executor.outputTokens,
+      active: idle && turnOpen,
+    })
+  }
+
+  return seats
+}
+
+function planForSession(record, tailEvents, getFacts) {
+  if (record?.plan?.text) return record.plan
+  const fromTail = latestPlanFromEvents(tailEvents)
+  if (fromTail !== undefined) return fromTail
+  return getFacts()?.plan
+}
+
+function reviewForSession(record, tailEvents, getFacts) {
+  const recorded = Array.isArray(record?.reviews) && record.reviews.length > 0
+    ? record.reviews[record.reviews.length - 1]
+    : undefined
+  if (recorded !== undefined) {
+    return {
+      verdict: recorded.verdict,
+      ...(typeof recorded.summary === 'string' && recorded.summary.length > 0 ? { summary: recorded.summary } : {}),
+      ...(typeof recorded.round === 'number' ? { round: recorded.round } : {}),
+      ...(typeof recorded.at === 'number' ? { at: recorded.at } : {}),
+    }
+  }
+  const fromTail = latestReviewFromEvents(tailEvents)
+  if (fromTail !== undefined) return fromTail
+  return getFacts()?.review
+}
+
+function todosForSession(ctx, session, tailEvents, getFacts) {
+  const projections = ctx.get('sessionProjections')
+  if (projections !== undefined && typeof projections.snapshot === 'function') {
+    try {
+      const snapshot = projections.snapshot(session, ['todos'])
+      const values = snapshot?.values
+      // A registered `todos` view is authoritative: `null` means the standing
+      // list was cleared at the start of the current turn, and the previous
+      // turn's `todo/write` event must not resurrect it.
+      if (values !== undefined && values !== null && Object.prototype.hasOwnProperty.call(values, 'todos')) {
+        return Array.isArray(values.todos) ? normalizeTodoList(values.todos) : undefined
+      }
+    } catch {
+      // Fall through to the log projection.
+    }
+  }
+  const fromTail = latestTodoList(tailEvents)
+  if (fromTail !== undefined) return fromTail
+  return getFacts()?.todos
 }
 
 export function apply(ctx) {
@@ -265,6 +756,85 @@ export function apply(ctx) {
       })
     },
   }), 'orchestrator-mode: state route')
+
+  ctx.effect(() => webServer.register({
+    kind: 'exact',
+    path: '/api/orchestrator-mode/orchestration',
+    handler: async (req, res) => {
+      if (!isLoopback(req)) return json(res, 403, { error: 'forbidden: loopback only' })
+      if (req.method !== 'GET') return json(res, 405, { error: 'method not allowed' })
+
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+      const sessionId = url.searchParams.get('sessionId') ?? undefined
+      if (sessionId === undefined) return json(res, 400, { error: 'sessionId is required' })
+      const session = ctx.get('sessions')?.get(sessionId)
+      if (session === undefined) return json(res, 404, { error: 'session not found' })
+
+      const rootId = rootSessionIdOf(ctx, session) ?? sessionId
+      const rootSession = rootId === sessionId
+        ? session
+        : (ctx.get('sessions')?.get(rootId) ?? session)
+
+      const events = readSessionEvents(rootSession)
+      let preset = rootSession.header?.agentPreset
+      let sessionModel
+      for (const event of events) {
+        if (event?.type === 'agent-preset/selected') {
+          const value = event.data?.agentPreset
+          if (typeof value === 'string' && value.length > 0) preset = value
+        } else if (event?.type === 'model/selection') {
+          const value = event.data
+          if (value !== null && typeof value === 'object' && typeof value.model === 'string') {
+            sessionModel = {
+              ...(typeof value.provider === 'string' ? { provider: value.provider } : {}),
+              model: value.model,
+              ...(typeof value.reasoningEffort === 'string' && value.reasoningEffort.length > 0
+                ? { reasoningEffort: value.reasoningEffort }
+                : {}),
+            }
+          }
+        }
+      }
+      if (sessionModel === undefined) sessionModel = fullSessionInspection(rootSession)?.sessionModel
+      const active = preset === 'orchestrator' && rootSession.header?.parentSession === undefined
+
+      const store = loadStore()
+      const effective = resolveEffectiveConfig(store, rootId, getRuntimeDefaults())
+      const record = getSessionOrchestration(rootId)
+      const live = getLiveStatus(rootId)
+      const taskUsage = getTaskUsage(rootId)
+
+      const window = latestTurnWindow(events)
+      const usage = turnUsage(window.events)
+      const seats = await buildSeats(ctx, effective, sessionModel, usage, live, window.open)
+
+      let facts
+      const getFacts = () => {
+        if (facts === undefined) facts = fullSessionFacts(rootSession)
+        return facts
+      }
+
+      const plan = planForSession(record, events, getFacts)
+      const review = reviewForSession(record, events, getFacts)
+      const todos = todosForSession(ctx, rootSession, events, getFacts)
+      const steps = buildSteps(window.events, window.ended)
+
+      return json(res, 200, {
+        sessionId: rootId,
+        active,
+        ...(typeof window.turn === 'number' ? { turn: window.turn, turnOpen: window.open } : {}),
+        ...(live === undefined ? {} : { live }),
+        seats,
+        steps,
+        ...(plan === undefined ? {} : { plan }),
+        ...(todos === undefined ? {} : { todos }),
+        ...(review === undefined ? {} : { review }),
+        usage,
+        ...(taskUsage === undefined ? {} : { taskUsage }),
+        updatedAt: Date.now(),
+      })
+    },
+  }), 'orchestrator-mode: orchestration route')
 
   ctx.effect(() => webServer.register({
     kind: 'exact',
