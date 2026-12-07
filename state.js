@@ -1,0 +1,399 @@
+/*
+ * Orchestrator mode — shared durable preferences, live status, and usage ledger.
+ *
+ * Both the Host UI routes (`ui.js`) and the preset-scoped runtime (`index.js`)
+ * read and write the exact same preference file (`$DSH_HOME/orchestrator-mode.json`)
+ * and share in-memory live-status / usage registries via `Symbol.for`.
+ *
+ * Scope semantics:
+ *   - Home / blank session (before conversation): edits write the global default.
+ *   - Active conversation: edits default to that session (`sessions[sessionId]`),
+ *     for example via the "Orchestrator" row in the model menu, with an option
+ *     to also promote the choice to the global default.
+ *   - `selection: null` explicitly means "None / Orchestrator disabled",
+ *     whereas `undefined` means "not chosen yet".
+ *
+ * @module dsh-orchestrator-mode/state
+ */
+
+import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import { randomUUID } from 'node:crypto'
+
+export const DEFAULT_REQUIRE_REVIEW = true
+export const DEFAULT_AUTO_STALL_INTERVENTION = true
+const MAX_PERSISTED_SESSIONS = 200
+
+export function dshHome() {
+  return process.env.DSH_HOME ?? join(homedir(), '.dsh')
+}
+
+export function preferenceFilePath() {
+  return join(dshHome(), 'orchestrator-mode.json')
+}
+
+export function preferenceStamp() {
+  try {
+    return statSync(preferenceFilePath()).mtimeMs
+  } catch {
+    return 0
+  }
+}
+
+export function normalizeSelection(raw) {
+  if (raw === null) return null
+  if (typeof raw !== 'object' || raw === undefined) return undefined
+  if (typeof raw.provider !== 'string' || raw.provider.length === 0) return undefined
+  if (typeof raw.model !== 'string' || raw.model.length === 0) return undefined
+  return {
+    provider: raw.provider,
+    model: raw.model,
+    ...(typeof raw.reasoningEffort === 'string' && raw.reasoningEffort.length > 0
+      ? { reasoningEffort: raw.reasoningEffort }
+      : {}),
+  }
+}
+
+export function normalizeBoolean(value) {
+  return typeof value === 'boolean' ? value : undefined
+}
+
+function normalizeScopeEntry(raw) {
+  if (typeof raw !== 'object' || raw === null) return undefined
+  const selection = raw.selection === null ? null : normalizeSelection(raw.selection)
+  const executorSelection = raw.executorSelection === null ? null : normalizeSelection(raw.executorSelection)
+  const requireReview = normalizeBoolean(raw.requireReview)
+  const autoStallIntervention = normalizeBoolean(raw.autoStallIntervention)
+  if (
+    selection === undefined
+    && executorSelection === undefined
+    && requireReview === undefined
+    && autoStallIntervention === undefined
+  ) {
+    return undefined
+  }
+  return {
+    ...(selection === undefined ? {} : { selection }),
+    ...(executorSelection === undefined ? {} : { executorSelection }),
+    ...(requireReview === undefined ? {} : { requireReview }),
+    ...(autoStallIntervention === undefined ? {} : { autoStallIntervention }),
+    ...(typeof raw.updatedAt === 'number' ? { updatedAt: raw.updatedAt } : {}),
+  }
+}
+
+/**
+ * Load the durable Orchestrator configuration document.
+ */
+export function loadStore() {
+  const empty = {
+    selection: undefined,
+    executorSelection: undefined,
+    requireReview: undefined,
+    autoStallIntervention: undefined,
+    sessions: {},
+  }
+  try {
+    const parsed = JSON.parse(readFileSync(preferenceFilePath(), 'utf8'))
+    if (typeof parsed !== 'object' || parsed === null) return empty
+    const selection = parsed.selection === null ? null : normalizeSelection(parsed.selection)
+    const executorSelection = parsed.executorSelection === null ? null : normalizeSelection(parsed.executorSelection)
+    const requireReview = normalizeBoolean(parsed.requireReview)
+    const autoStallIntervention = normalizeBoolean(parsed.autoStallIntervention)
+    const sessions = {}
+    if (typeof parsed.sessions === 'object' && parsed.sessions !== null && !Array.isArray(parsed.sessions)) {
+      for (const [id, entry] of Object.entries(parsed.sessions)) {
+        if (typeof id !== 'string' || id.length === 0) continue
+        const normalized = normalizeScopeEntry(entry)
+        if (normalized !== undefined) sessions[id] = normalized
+      }
+    }
+    return { selection, executorSelection, requireReview, autoStallIntervention, sessions }
+  } catch {
+    return empty
+  }
+}
+
+/** Atomically persist the configuration document, pruning old session entries. */
+export function saveStore(doc) {
+  const dir = dshHome()
+  mkdirSync(dir, { recursive: true })
+  const entries = Object.entries(doc.sessions ?? {})
+    .sort(([, a], [, b]) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
+    .slice(0, MAX_PERSISTED_SESSIONS)
+  const payload = {
+    ...(doc.selection === undefined ? {} : { selection: doc.selection }),
+    ...(doc.executorSelection === undefined ? {} : { executorSelection: doc.executorSelection }),
+    ...(doc.requireReview === undefined ? {} : { requireReview: doc.requireReview }),
+    ...(doc.autoStallIntervention === undefined ? {} : { autoStallIntervention: doc.autoStallIntervention }),
+    ...(entries.length === 0 ? {} : { sessions: Object.fromEntries(entries) }),
+    updatedAt: Date.now(),
+  }
+  const target = preferenceFilePath()
+  const temporary = `${target}.${randomUUID()}.tmp`
+  writeFileSync(temporary, `${JSON.stringify(payload, null, 2)}\n`, 'utf8')
+  renameSync(temporary, target)
+}
+
+/**
+ * Resolve effective Orchestrator + Executor settings for a root session id.
+ * Precedence: session override > global saved preference > preset config defaults.
+ */
+export function resolveEffectiveConfig(store, sessionId, defaults = {}) {
+  const sessionEntry = sessionId !== undefined ? store.sessions?.[sessionId] : undefined
+
+  let selection
+  let selectionScope = 'unset'
+  if (sessionEntry !== undefined && 'selection' in sessionEntry) {
+    selection = sessionEntry.selection
+    selectionScope = 'session'
+  } else if ('selection' in store && store.selection !== undefined) {
+    selection = store.selection
+    selectionScope = 'global'
+  } else if (defaults.selection !== undefined) {
+    selection = defaults.selection
+    selectionScope = 'config'
+  }
+
+  let executorSelection
+  let executorScope = 'unset'
+  if (sessionEntry !== undefined && 'executorSelection' in sessionEntry) {
+    executorSelection = sessionEntry.executorSelection
+    executorScope = 'session'
+  } else if ('executorSelection' in store && store.executorSelection !== undefined) {
+    executorSelection = store.executorSelection
+    executorScope = 'global'
+  } else if (defaults.executorSelection !== undefined) {
+    executorSelection = defaults.executorSelection
+    executorScope = 'config'
+  }
+
+  const requireReview = sessionEntry?.requireReview
+    ?? store.requireReview
+    ?? normalizeBoolean(defaults.requireReview)
+    ?? DEFAULT_REQUIRE_REVIEW
+
+  const autoStallIntervention = sessionEntry?.autoStallIntervention
+    ?? store.autoStallIntervention
+    ?? normalizeBoolean(defaults.autoStallIntervention)
+    ?? DEFAULT_AUTO_STALL_INTERVENTION
+
+  return {
+    selection,
+    selectionScope,
+    globalSelection: store.selection,
+    executorSelection,
+    executorScope,
+    globalExecutorSelection: store.executorSelection,
+    requireReview,
+    autoStallIntervention,
+  }
+}
+
+/** Update global and/or session Orchestrator/Executor preferences atomically. */
+export function writeOrchestratorPreference({
+  scope = 'global',
+  sessionId,
+  alsoSetDefault = false,
+  selection,
+  hasSelection = false,
+  executorSelection,
+  hasExecutorSelection = false,
+  requireReview,
+  autoStallIntervention,
+}) {
+  const store = loadStore()
+  const applyPatch = (target) => {
+    const next = { ...(target ?? {}) }
+    if (hasSelection) next.selection = selection
+    if (hasExecutorSelection) next.executorSelection = executorSelection
+    if (requireReview !== undefined) next.requireReview = requireReview
+    if (autoStallIntervention !== undefined) next.autoStallIntervention = autoStallIntervention
+    next.updatedAt = Date.now()
+    return next
+  }
+
+  if (scope === 'session' && typeof sessionId === 'string' && sessionId.length > 0) {
+    store.sessions[sessionId] = applyPatch(store.sessions[sessionId])
+    if (alsoSetDefault) {
+      if (hasSelection) store.selection = selection
+      if (hasExecutorSelection) store.executorSelection = executorSelection
+      if (requireReview !== undefined) store.requireReview = requireReview
+      if (autoStallIntervention !== undefined) store.autoStallIntervention = autoStallIntervention
+    }
+  } else {
+    if (hasSelection) store.selection = selection
+    if (hasExecutorSelection) store.executorSelection = executorSelection
+    if (requireReview !== undefined) store.requireReview = requireReview
+    if (autoStallIntervention !== undefined) store.autoStallIntervention = autoStallIntervention
+    if (typeof sessionId === 'string' && sessionId.length > 0 && store.sessions[sessionId] !== undefined) {
+      const entry = { ...store.sessions[sessionId] }
+      if (hasSelection) delete entry.selection
+      if (hasExecutorSelection) delete entry.executorSelection
+      if (requireReview !== undefined) delete entry.requireReview
+      if (autoStallIntervention !== undefined) delete entry.autoStallIntervention
+      const hasRemaining = 'selection' in entry
+        || 'executorSelection' in entry
+        || entry.requireReview !== undefined
+        || entry.autoStallIntervention !== undefined
+      if (hasRemaining) {
+        store.sessions[sessionId] = entry
+      } else {
+        delete store.sessions[sessionId]
+      }
+    }
+  }
+
+  saveStore(store)
+  return store
+}
+
+// ---------------------------------------------------------------------------
+// Shared in-memory live orchestration status, usage ledger & runtime defaults
+// ---------------------------------------------------------------------------
+
+const LIVE_KEY = Symbol.for('dsh-orchestrator-mode.live-status')
+const LIVE_LISTENERS_KEY = Symbol.for('dsh-orchestrator-mode.live-listeners')
+const USAGE_KEY = Symbol.for('dsh-orchestrator-mode.task-usage')
+const DEFAULTS_KEY = Symbol.for('dsh-orchestrator-mode.runtime-defaults')
+
+if (globalThis[LIVE_KEY] === undefined) globalThis[LIVE_KEY] = new Map()
+if (globalThis[LIVE_LISTENERS_KEY] === undefined) globalThis[LIVE_LISTENERS_KEY] = new Map()
+
+function liveMap() {
+  return globalThis[LIVE_KEY]
+}
+
+function liveListenersMap() {
+  return globalThis[LIVE_LISTENERS_KEY]
+}
+
+export function getLiveStatus(sessionId) {
+  if (typeof sessionId !== 'string' || sessionId.length === 0) return undefined
+  return liveMap().get(sessionId)
+}
+
+export function setLiveStatus(sessionId, status) {
+  if (typeof sessionId !== 'string' || sessionId.length === 0) return
+  const next = status === undefined ? undefined : { ...status, updatedAt: Date.now() }
+  if (next === undefined) {
+    liveMap().delete(sessionId)
+  } else {
+    liveMap().set(sessionId, next)
+    if (liveMap().size > 200) {
+      const oldest = liveMap().keys().next().value
+      if (oldest !== undefined) liveMap().delete(oldest)
+    }
+  }
+  const subs = liveListenersMap().get(sessionId)
+  if (subs !== undefined) {
+    for (const listener of subs) {
+      try {
+        listener(next)
+      } catch {
+        // Ignore broken SSE listeners.
+      }
+    }
+  }
+}
+
+export function subscribeLiveStatus(sessionId, listener) {
+  if (typeof sessionId !== 'string' || sessionId.length === 0 || typeof listener !== 'function') {
+    return () => {}
+  }
+  const map = liveListenersMap()
+  let subs = map.get(sessionId)
+  if (subs === undefined) {
+    subs = new Set()
+    map.set(sessionId, subs)
+  }
+  subs.add(listener)
+  return () => {
+    subs.delete(listener)
+    if (subs.size === 0) map.delete(sessionId)
+  }
+}
+
+export function setTaskUsage(sessionId, usage) {
+  if (typeof sessionId !== 'string' || sessionId.length === 0 || usage === undefined) return
+  if (globalThis[USAGE_KEY] === undefined) globalThis[USAGE_KEY] = new Map()
+  const map = globalThis[USAGE_KEY]
+  map.set(sessionId, { ...usage })
+  if (map.size > 200) {
+    const oldest = map.keys().next().value
+    if (oldest !== undefined) map.delete(oldest)
+  }
+}
+
+export function getTaskUsage(sessionId) {
+  if (typeof sessionId !== 'string' || sessionId.length === 0) return undefined
+  return globalThis[USAGE_KEY]?.get(sessionId)
+}
+
+export function setRuntimeDefaults(defaults) {
+  globalThis[DEFAULTS_KEY] = defaults
+}
+
+export function getRuntimeDefaults() {
+  return globalThis[DEFAULTS_KEY]
+}
+
+export function routeLabel(provider, model) {
+  return `${provider} / ${model}`
+}
+
+// ---------------------------------------------------------------------------
+// Per-task Orchestrator usage ledger (numbers only: no prompts, diffs, replies)
+// ---------------------------------------------------------------------------
+
+function scaled(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return '0'
+  return value >= 1000 ? `${(value / 1000).toFixed(1)}k` : String(Math.round(value))
+}
+
+export function recordOrchestratorUsage(usage, call) {
+  if (usage === undefined || call === undefined) return usage
+  const num = value => (typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.round(value) : 0)
+  const tokens = call.usage ?? {}
+  usage.calls = (usage.calls ?? 0) + 1
+  if (call.kind === 'plan') usage.plans = (usage.plans ?? 0) + 1
+  if (call.kind === 'decide' || call.kind === 'stall') usage.decisions = (usage.decisions ?? 0) + 1
+  if (call.kind === 'review') usage.reviews = (usage.reviews ?? 0) + 1
+  usage.input += num(tokens.inputTokens)
+  usage.output += num(tokens.outputTokens)
+  usage.cached += num(tokens.cacheReadTokens)
+  usage.thinking += num(tokens.reasoningTokens)
+  usage.durationMs += num(call.durationMs)
+  if (call.unavailable === true) usage.unavailable = (usage.unavailable ?? 0) + 1
+  if (call.truncated === true) usage.truncated = (usage.truncated ?? 0) + 1
+  usage.lastAt = Date.now()
+  return usage
+}
+
+export function usageLine(usage) {
+  if (usage === undefined || typeof usage.calls !== 'number' || usage.calls === 0) return undefined
+  const cached = usage.input > 0 && typeof usage.cached === 'number' && usage.cached > 0
+    ? ` (${Math.min(100, Math.round((usage.cached / usage.input) * 100))}% cached)`
+    : ''
+  const thinking = typeof usage.thinking === 'number' && usage.thinking > 0 ? `, ${scaled(usage.thinking)} thinking` : ''
+  const elapsed = typeof usage.durationMs === 'number' && usage.durationMs > 0
+    ? `, ${(usage.durationMs / 1000).toFixed(1)}s`
+    : ''
+  return `orchestrator so far: ${usage.calls} call(s), ${scaled(usage.input)} in${cached}, ${scaled(usage.output)} out${thinking}${elapsed}`
+}
+
+export function emptyUsage() {
+  return {
+    calls: 0,
+    plans: 0,
+    decisions: 0,
+    reviews: 0,
+    input: 0,
+    output: 0,
+    cached: 0,
+    thinking: 0,
+    durationMs: 0,
+    unavailable: 0,
+    truncated: 0,
+  }
+}

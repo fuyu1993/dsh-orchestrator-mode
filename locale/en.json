@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Orchestrator mode",
+    "description": "Inspired by Antigravity's Orchestrator setting: pair a smarter Orchestrator model (task planning, design decisions, final review — configurable per conversation from the Orchestrator row in the model menu) with a faster, lower-cost Executor model (retrieval, editing, building, and testing) for high quality with fewer tokens.",
+    "detail": "docs/DETAIL.md"
+  }
+}

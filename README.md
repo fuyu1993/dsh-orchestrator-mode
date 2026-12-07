@@ -1,0 +1,56 @@
+# @fuyu1993/dsh-orchestrator-mode · Orchestrator 模式
+
+参考 **Antigravity 的 Orchestrator 设置** 为 DeepSeek Harness（DSH）打造的**双模型协同模式**：以更强、更聪明的 **Orchestrator 模型**搭配更快、更实惠的**执行器模型（Executor）**，在消耗更少 Token 的同时获得高质量输出。
+
+## 两个核心角色
+
+1. **Orchestrator 模型（规划 · 设计决策 · 最终审查）**
+   - 负责**规划任务**（`orchestrator_plan`）、**做出设计决策**（`orchestrator_decide`）并**审查最终结果**（`orchestrator_review`），建议选择顶尖模型。
+   - **支持在模型菜单的 `Orchestrator` 行中为单次对话单独指定**，也支持在对话前（首页胶囊）或对话中（顶部胶囊、`/orchestrator` 斜杠命令）配置全局默认与单次对话覆盖。
+   - 只读高阶大脑，不直接执行检索、编辑或终端命令，只接收精简的高信噪比需求摘要、真实 `git diff` 与验证证据，**大幅降低顶尖模型的输入 Token 消耗**。
+
+2. **执行器模型（检索 · 编辑 · 构建 · 测试）**
+   - 负责**执行计划**：文件检索、代码编辑、构建与运行测试，建议选择速度更快、成本更低的模型。
+   - 保留标准模式的全部 23 项工具与能力，默认即当前会话的执行模型（可在右下角模型菜单「模型」行切换，或在 Orchestrator 双模型设置面板的「执行器模型」标签页一键指定并同步）。
+
+## 为什么更省 Token 且高质量？
+
+- **高频检索与试错留在廉价模型**：`grep`、`glob`、`read`、`edit`、`bash` 构建与单测循环全部由更快、更实惠的执行器模型完成，Orchestrator 不为每一步工具调用重复付费。
+- **摘要优先而非整段对话重放**：`orchestrator_plan` / `orchestrator_decide` / `orchestrator_review` 仅发送全部用户原始要求、相关文件摘要、真实 `git diff`（自动过滤 lockfile 与构建产物）以及实测输出，避免把数万 token 的原始读取日志灌给顶尖模型。
+- **结构化质量闸门（`orchestrator_review`）**：审查返回结构化 JSON（`pass` / `pass_with_notes` / `fail` + `blocker` / `major` / `minor` / `nit`）。存在任何 `blocker` 或 `major` 时，运行时自动锁住收尾闸门并要求执行器修复后复审（默认最多 3 轮防死循环）。
+- **连续报错自动介入**：同一任务连续 2 次工具失败时，`agent/pre-step` 会触发 Orchestrator 轻量诊断（无异常输出 `NO_CONCERNS` 静默放行，有偏航则给出具体排查指令）。
+- **只读命令不误判脏状态**：Shell 工具通过 Git 仓库指纹（及非 Git 目录快照）比对前后变更，`ls` / `git status` / 跑单测不会误触发交付审查。
+
+## 配置入口（对话前 & 对话过程中）
+
+- **模型菜单的 `Orchestrator` 行**：点开输入栏右下角模型选择器，在「模型」「推理强度」下方即有 `Orchestrator` 行，可随时为**单次对话单独指定** Orchestrator 模型与推理强度（也可勾选「同时设为新对话默认」）。
+- **新任务首页胶囊**：切到「Orchestrator 模式」后，模式选择器旁显示 `Orchestrator · <模型>` 胶囊，可预先配置 Orchestrator 与执行器默认搭配。
+- **会话顶部标题栏胶囊**：对话过程中实时显示 Orchestrator 状态与计时，点击即可切换当前对话的 Orchestrator / 执行器模型或开关质量闸门。
+- **`/orchestrator` 斜杠命令**：在输入框直接搜索切换 Orchestrator 模型或打开双模型完整设置。
+- **工具兜底（TUI/无浏览器前端）**：`orchestrator_models` 与 `orchestrator_select`。
+
+## 持久化与配置项
+
+配置保存在 `$DSH_HOME/orchestrator-mode.json`（默认 `~/.dsh/orchestrator-mode.json`）。`cordis.patch.yml` 中的 `orchestrator` 行支持：
+
+| 键 | 默认 | 含义 |
+| --- | --- | --- |
+| `requireReview` | `true` | 工作区有改动时是否在 `turn-stopping` 强制要求通过 `orchestrator_review` |
+| `autoStallIntervention` | `true` | 连续 2 次工具失败时是否由 Orchestrator 自动诊断介入 |
+| `maxReviewRounds` | `3` | 单轮连续审查失败的最多自动拦截次数 |
+| `maxCallsPerTask` | `30` | 单任务 Orchestrator 最多调用次数 |
+| `maxNudges` | `2` | 忘记调用 `orchestrator_review` 时的最多提醒次数 |
+| `timeoutSeconds` | `300` | 单次 Orchestrator 调用超时（秒） |
+| `diffMaxChars` | `28000` | 送审 `git diff` 字符预算 |
+
+## 验证
+
+```bash
+node test/orchestrator.test.mjs
+node test/ui.test.mjs
+node test/client.test.mjs
+```
+
+## License
+
+MIT

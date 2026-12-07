@@ -1,0 +1,1428 @@
+/*
+ * Orchestrator mode — browser half.
+ *
+ * Mirrors Antigravity's Orchestrator setting inside DSH with cohesive UI across
+ * every entry point (before and during conversations):
+ *
+ *   1. `conversation.hero.options` — pill beside mode selector on blank home screen.
+ *   2. `conversation.input.model.options` — native-styled "Orchestrator" row inside
+ *      the composer's bottom-right model menu so users can assign an Orchestrator
+ *      model for a single conversation (or set the default).
+ *   3. `conversation.session.header.actions` — live pill in the session header.
+ *   4. `/orchestrator` slash command via `commandUi`.
+ *   5. `conversation.composer.dock` — live streaming progress & review status dock.
+ *   6. `tool.call.toolview` — custom collapsible cards for `orchestrator_plan`,
+ *      `orchestrator_decide`, and `orchestrator_review` (with PASS/FAIL badges).
+ */
+window.__ModuleLoader__.load({
+  id: '@fuyu1993/dsh-orchestrator-mode',
+  factory(require) {
+    const React = require('react')
+    const ReactDOM = require('react-dom')
+    const h = React.createElement
+    const { useEffect, useMemo, useRef, useState } = React
+
+    const zh = typeof navigator !== 'undefined' && /^zh/i.test(navigator.language ?? '')
+    const copy = zh
+      ? {
+          pickOrch: '选择 Orchestrator 模型',
+          pickExec: '选择执行器模型',
+          seat: 'Orchestrator',
+          execSeat: '执行器',
+          noneShort: '无',
+          noneRow: '无（暂不使用 Orchestrator）',
+          noneDesc: '不调用 Orchestrator，仅保留当前执行器与标准模式能力',
+          title: 'Orchestrator 双模型设置',
+          subtitle: '更强、更聪明的 Orchestrator 负责规划、设计决策与最终审查；更快、更实惠的执行器负责检索、编辑、构建与测试，用更少 Token 获得高质量输出。',
+          tabOrch: 'Orchestrator 模型',
+          tabOrchHint: '规划任务 · 设计决策 · 审查最终结果（建议顶尖模型）',
+          tabExec: '执行器模型',
+          tabExecHint: '检索 · 编辑 · 构建与测试（建议更快、更低成本模型）',
+          execFollowNote: '执行器即当前对话的主运行模型，也可直接在右下角模型菜单的「模型」行中切换；此处修改会同步当前对话模型并保存为新 Orchestrator 对话默认值。',
+          execCurrentActive: '当前对话执行器',
+          execResetRow: '跟随对话当前模型（不预设覆盖）',
+          execResetDesc: '新建 Orchestrator 对话时沿用 DSH 默认模型，不自动切换',
+          scopeBefore: '对话前 · 将保存为所有新 Orchestrator 对话的默认配置',
+          scopeDuring: '单次对话 · 默认仅应用于当前对话',
+          alsoDefault: '同时设为新对话默认',
+          requireReviewLabel: '最终审查闸门',
+          requireReviewHint: '修改文件后必须通过 orchestrator_review 才能结束回合',
+          autoStallLabel: '连续报错自动介入',
+          autoStallHint: '连续 2 次工具失败时由 Orchestrator 诊断卡点',
+          searchPlaceholder: '搜索模型或提供方…',
+          loading: '正在读取模型目录…',
+          empty: '没有可用的模型路由。',
+          noMatch: '没有匹配的模型。',
+          error: '操作失败',
+          refresh: '刷新模型',
+          close: '关闭',
+          effortLabel: '推理强度',
+          visionBadge: '视觉',
+          largeCtxBadge: '大窗口·高用量',
+          sameModelHint: '当前 Orchestrator 与执行器使用相同模型；建议为 Orchestrator 选更强的顶尖模型，执行器选更快更实惠的模型。',
+          spendLabel: '本任务 Orchestrator 用量',
+          spendCalls: '次调用',
+          spendInput: '输入',
+          spendOutput: '输出',
+          spendCached: '缓存',
+          spendElapsed: '耗时',
+          cmdLabel: 'Orchestrator',
+          cmdDesc: '为当前对话或默认配置指定 Orchestrator / 执行器模型',
+          cmdAdvanced: '打开 Orchestrator & 执行器完整设置…',
+          cmdAdvancedDetail: '同时配置 Orchestrator、执行器模型、推理强度与质量闸门',
+          phasePlan: 'Orchestrator 规划任务中',
+          phaseDecide: 'Orchestrator 设计决策中',
+          phaseStall: 'Orchestrator 诊断卡点中',
+          phaseReview: 'Orchestrator 最终审查中',
+          waitedPrefix: '已等待',
+          progressSuffix: '字',
+          interruptHint: '单次最长 5 分钟，发送消息或点击停止可打断',
+          noConcerns: 'Orchestrator 卡点检查：方向正常',
+          reviewPassDock: 'Orchestrator 最终审查通过',
+          reviewFailDock: 'Orchestrator 审查发现需修复问题',
+          unavailableHint: 'Orchestrator 暂不可用',
+          planToolTitle: 'Orchestrator 规划',
+          decideToolTitle: 'Orchestrator 决策',
+          reviewToolTitle: 'Orchestrator 审查',
+          toolExpandedInput: '请求内容',
+          toolExpandedOutput: 'Orchestrator 输出',
+          verdictPass: 'PASS',
+          verdictPassNotes: 'PASS WITH NOTES',
+          verdictFail: 'FAIL',
+        }
+      : {
+          pickOrch: 'Choose Orchestrator',
+          pickExec: 'Choose Executor',
+          seat: 'Orchestrator',
+          execSeat: 'Executor',
+          noneShort: 'None',
+          noneRow: 'None (disable Orchestrator)',
+          noneDesc: 'Keep Standard capabilities without calling an Orchestrator model',
+          title: 'Orchestrator dual-model settings',
+          subtitle: 'Pair a stronger Orchestrator model (planning, design decisions, final review) with a faster, lower-cost Executor model (search, edit, build, test) for high quality with fewer tokens.',
+          tabOrch: 'Orchestrator model',
+          tabOrchHint: 'Task planning · design decisions · final review (top-tier model recommended)',
+          tabExec: 'Executor model',
+          tabExecHint: 'Search · edit · build & test (faster, lower-cost model recommended)',
+          execFollowNote: 'The Executor runs the active conversation loop and can also be switched from the native Model row in the model menu. Selecting here syncs the session model and saves a default for new Orchestrator chats.',
+          execCurrentActive: 'Active session Executor',
+          execResetRow: 'Follow DSH default model (no auto-switch)',
+          execResetDesc: 'Keep the default DSH model when opening new Orchestrator chats',
+          scopeBefore: 'Before conversation · saved as default for new Orchestrator chats',
+          scopeDuring: 'Single conversation · applies to this chat only by default',
+          alsoDefault: 'Also set as default for new chats',
+          requireReviewLabel: 'Final review gate',
+          requireReviewHint: 'Require passing orchestrator_review before completing edited turns',
+          autoStallLabel: 'Auto stall intervention',
+          autoStallHint: 'Intervene after 2 consecutive tool failures',
+          searchPlaceholder: 'Search models or providers…',
+          loading: 'Loading model directory…',
+          empty: 'No model routes are available.',
+          noMatch: 'No matching models.',
+          error: 'Action failed',
+          refresh: 'Refresh',
+          close: 'Close',
+          effortLabel: 'Effort',
+          visionBadge: 'Vision',
+          largeCtxBadge: 'Large ctx·higher cost',
+          sameModelHint: 'Orchestrator and Executor use the same model. Pairing a stronger Orchestrator with a faster, cheaper Executor yields better quality per token.',
+          spendLabel: 'Orchestrator spend (this task)',
+          spendCalls: 'calls',
+          spendInput: 'in',
+          spendOutput: 'out',
+          spendCached: 'cached',
+          spendElapsed: 'took',
+          cmdLabel: 'Orchestrator',
+          cmdDesc: 'Set Orchestrator / Executor models for this chat or globally',
+          cmdAdvanced: 'Open Orchestrator & Executor settings…',
+          cmdAdvancedDetail: 'Configure Orchestrator, Executor, reasoning effort, and quality gate',
+          phasePlan: 'Orchestrator planning',
+          phaseDecide: 'Orchestrator deciding',
+          phaseStall: 'Orchestrator checking stall',
+          phaseReview: 'Orchestrator reviewing',
+          waitedPrefix: 'waiting',
+          progressSuffix: ' chars',
+          interruptHint: 'up to 5 min; send a message or stop to interrupt',
+          noConcerns: 'Orchestrator stall check: on track',
+          reviewPassDock: 'Orchestrator final review passed',
+          reviewFailDock: 'Orchestrator review requested fixes',
+          unavailableHint: 'Orchestrator unavailable',
+          planToolTitle: 'Orchestrator plan',
+          decideToolTitle: 'Orchestrator decision',
+          reviewToolTitle: 'Orchestrator review',
+          toolExpandedInput: 'Request',
+          toolExpandedOutput: 'Orchestrator output',
+          verdictPass: 'PASS',
+          verdictPassNotes: 'PASS WITH NOTES',
+          verdictFail: 'FAIL',
+        }
+
+    const css = `
+      .dsh-orch-pill{display:inline-flex;align-items:center;gap:6px;height:26px;padding:0 10px;border-radius:999px;border:1px solid var(--dsw-alias-border-l2,rgba(127,127,127,.28));background:var(--dsw-alias-bg-overlay,transparent);color:var(--dsw-alias-label-primary,inherit);font:inherit;font-size:12px;line-height:1;cursor:pointer;white-space:nowrap;max-width:290px;transition:background-color .12s,border-color .12s}
+      .dsh-orch-pill:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.12))}
+      .dsh-orch-pill:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary,#2ea8fb);outline-offset:2px}
+      .dsh-orch-pill[data-empty=true]{border-color:color-mix(in srgb,var(--dsw-alias-state-business-primary,#2ea8fb) 45%,var(--dsw-alias-border-l2,rgba(127,127,127,.28)));color:var(--dsw-alias-state-business-primary,#2ea8fb)}
+      .dsh-orch-pill[data-running=true]{border-color:color-mix(in srgb,var(--dsw-alias-state-business-primary,#2ea8fb) 55%,transparent)}
+      .dsh-orch-pill-name{overflow:hidden;text-overflow:ellipsis}
+      .dsh-orch-pill-tag{font-size:10px;padding:1px 6px;border-radius:999px;background:color-mix(in srgb,var(--dsw-alias-state-business-primary,#2ea8fb) 13%,transparent);color:var(--dsw-alias-state-business-primary,#2ea8fb);flex:none}
+      .dsh-orch-dot{width:6px;height:6px;border-radius:999px;background:var(--dsw-alias-state-business-primary,#2ea8fb);flex:none;animation:dsh-orch-pulse 1.2s ease-in-out infinite}
+      @keyframes dsh-orch-pulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.35;transform:scale(.82)}}
+
+      .dsh-orch-menu-cell{box-sizing:border-box;border-radius:var(--dsw-radius-md,8px);width:auto;min-width:100%;height:34px;color:var(--dsw-alias-label-primary,inherit);cursor:pointer;text-align:left;background:0 0;border:none;outline:none;align-items:center;gap:6px;padding:0 8px;font:inherit;font-size:13px;line-height:20px;display:flex}
+      .dsh-orch-menu-cell:hover,.dsh-orch-menu-cell:focus-visible{background:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.12))}
+      .dsh-orch-menu-cell:disabled{opacity:.5;cursor:default}
+      .dsh-orch-menu-label{white-space:nowrap;flex:none}
+      .dsh-orch-menu-val{text-overflow:ellipsis;white-space:nowrap;text-align:right;min-width:0;color:var(--dsw-alias-label-tertiary,#888);flex:auto;overflow:hidden;font-size:12px}
+      .dsh-orch-menu-chev{width:12px;height:12px;color:var(--dsw-alias-menu-icon,var(--dsw-alias-label-tertiary,#888));flex:none}
+
+      .dsh-orch-dock{display:flex;align-items:center;gap:8px;padding:6px 12px;margin-bottom:6px;border-radius:10px;border:1px solid var(--dsw-alias-border-l2,rgba(127,127,127,.22));background:var(--dsw-alias-bg-module-platform,rgba(127,127,127,.06));font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary,#666)}
+      .dsh-orch-dock[data-state=fail]{border-color:color-mix(in srgb,var(--dsw-alias-state-error-primary,#d33) 45%,transparent);color:var(--dsw-alias-state-error-primary,#d33)}
+      .dsh-orch-dock[data-state=pass]{border-color:color-mix(in srgb,#16a34a 45%,transparent);color:#15803d}
+      .dsh-orch-dock-text{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+      .dsh-orch-dock-close{border:0;background:transparent;color:inherit;cursor:pointer;font-size:14px;padding:0 4px;border-radius:6px;opacity:.75}
+      .dsh-orch-dock-close:hover{opacity:1;background:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.12))}
+
+      .dsh-orch-overlay{position:fixed;inset:0;z-index:9999;display:grid;place-items:center;background:rgba(0,0,0,.38);padding:16px}
+      .dsh-orch-dialog{width:min(560px,calc(100vw - 32px));max-height:min(84vh,720px);display:flex;flex-direction:column;overflow:hidden;border-radius:16px;background:var(--dsw-alias-bg-module-platform,#fff);color:var(--dsw-alias-label-primary,#111);box-shadow:0 24px 64px rgba(0,0,0,.32);border:1px solid var(--dsw-alias-border-l2,rgba(127,127,127,.22))}
+      .dsh-orch-head{display:flex;align-items:flex-start;gap:12px;padding:18px 20px 12px;border-bottom:1px solid var(--dsw-alias-border-l1,rgba(127,127,127,.12))}
+      .dsh-orch-head h2{margin:0;font-size:16px;font-weight:600;line-height:22px}
+      .dsh-orch-head p{margin:4px 0 0;font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary,#666)}
+      .dsh-orch-close{margin-left:auto;border:0;background:transparent;color:var(--dsw-alias-label-secondary,#666);font-size:18px;line-height:24px;cursor:pointer;border-radius:8px;padding:0 6px}
+      .dsh-orch-close:hover,.dsh-orch-close:focus-visible{background:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.12));outline:none}
+
+      .dsh-orch-tabs{display:grid;grid-template-columns:1fr 1fr;gap:8px;padding:10px 20px 0}
+      .dsh-orch-tab{border:1px solid var(--dsw-alias-border-l2,rgba(127,127,127,.22));background:transparent;color:inherit;border-radius:10px;padding:8px 10px;text-align:left;cursor:pointer;display:flex;flex-direction:column;gap:2px;transition:border-color .12s,background-color .12s}
+      .dsh-orch-tab[aria-selected=true]{border-color:var(--dsw-alias-state-business-primary,#2ea8fb);background:color-mix(in srgb,var(--dsw-alias-state-business-primary,#2ea8fb) 8%,transparent)}
+      .dsh-orch-tab-title{font-size:12px;font-weight:600;display:flex;align-items:center;justify-content:space-between;gap:6px}
+      .dsh-orch-tab-val{font-size:11px;font-weight:500;color:var(--dsw-alias-state-business-primary,#2ea8fb);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:130px}
+      .dsh-orch-tab-sub{font-size:11px;color:var(--dsw-alias-label-tertiary,#888);line-height:15px}
+
+      .dsh-orch-controls{padding:10px 20px;display:flex;flex-direction:column;gap:8px;border-bottom:1px solid var(--dsw-alias-border-l1,rgba(127,127,127,.12));background:var(--dsw-alias-bg-base,transparent)}
+      .dsh-orch-scope{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:12px;color:var(--dsw-alias-label-secondary,#666)}
+      .dsh-orch-checklabel{display:inline-flex;align-items:center;gap:6px;cursor:pointer;color:var(--dsw-alias-label-primary,inherit);user-select:none;font-size:12px}
+      .dsh-orch-toggles{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+      .dsh-orch-hint{font-size:11px;color:var(--dsw-alias-label-tertiary,#888);line-height:16px}
+      .dsh-orch-warn{font-size:11px;line-height:16px;color:var(--dsw-alias-state-warning-primary,#b45309)}
+      .dsh-orch-spend{font-size:11px;color:var(--dsw-alias-label-tertiary,#888);line-height:16px}
+
+      .dsh-orch-search-wrap{padding:10px 20px 6px}
+      .dsh-orch-search{width:100%;box-sizing:border-box;border-radius:9px;border:1px solid var(--dsw-alias-border-l2,rgba(127,127,127,.25));background:var(--dsw-alias-bg-base,transparent);color:inherit;padding:7px 10px;font:inherit;font-size:13px;outline:none}
+      .dsh-orch-search:focus{border-color:var(--dsw-alias-state-business-primary,#2ea8fb)}
+
+      .dsh-orch-list{flex:1;overflow:auto;padding:4px 0 8px}
+      .dsh-orch-status{padding:10px 20px;font-size:12px;color:var(--dsw-alias-label-secondary,#666)}
+      .dsh-orch-error{padding:6px 20px;font-size:12px;color:var(--dsw-alias-state-error-primary,#d33)}
+      .dsh-orch-group{padding:4px 0 6px}
+      .dsh-orch-group h3{margin:0;padding:6px 20px 4px;font-size:11px;font-weight:600;letter-spacing:.02em;text-transform:uppercase;color:var(--dsw-alias-label-tertiary,#888)}
+      .dsh-orch-row{display:flex;align-items:center;gap:10px;width:100%;border:0;background:transparent;color:inherit;text-align:left;padding:8px 20px;font:inherit;font-size:13px;line-height:18px;cursor:pointer}
+      .dsh-orch-row:hover,.dsh-orch-row:focus-visible{background:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.1));outline:none}
+      .dsh-orch-row[aria-current=true]{background:color-mix(in srgb,var(--dsw-alias-state-business-primary,#2ea8fb) 7%,transparent)}
+      .dsh-orch-row-main{display:flex;flex-direction:column;min-width:0;flex:1}
+      .dsh-orch-row-top{display:flex;align-items:center;gap:6px;min-width:0}
+      .dsh-orch-row-name{font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+      .dsh-orch-row[aria-current=true] .dsh-orch-row-name{font-weight:600}
+      .dsh-orch-badge{font-size:10px;padding:1px 5px;border-radius:5px;border:1px solid var(--dsw-alias-border-l2,rgba(127,127,127,.25));color:var(--dsw-alias-label-secondary,#666);flex:none}
+      .dsh-orch-badge[data-warn=true]{border-color:color-mix(in srgb,#d97706 45%,transparent);color:#b45309}
+      .dsh-orch-badge[data-verdict=pass]{border-color:color-mix(in srgb,#16a34a 50%,transparent);color:#15803d;font-weight:600}
+      .dsh-orch-badge[data-verdict=fail]{border-color:color-mix(in srgb,#dc2626 50%,transparent);color:#dc2626;font-weight:600}
+      .dsh-orch-id{font-size:11px;color:var(--dsw-alias-label-tertiary,#888);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+      .dsh-orch-check{margin-left:auto;color:var(--dsw-alias-state-business-primary,#2ea8fb);font-size:13px;font-weight:700;flex:none}
+      .dsh-orch-efforts{display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:4px 20px 8px 20px}
+      .dsh-orch-efforts-lbl{font-size:11px;color:var(--dsw-alias-label-tertiary,#888)}
+      .dsh-orch-effort-btn{border:1px solid var(--dsw-alias-border-l2,rgba(127,127,127,.25));background:transparent;color:inherit;border-radius:999px;padding:2px 9px;font:inherit;font-size:11px;cursor:pointer}
+      .dsh-orch-effort-btn[aria-pressed=true]{border-color:var(--dsw-alias-state-business-primary,#2ea8fb);color:var(--dsw-alias-state-business-primary,#2ea8fb);background:color-mix(in srgb,var(--dsw-alias-state-business-primary,#2ea8fb) 12%,transparent);font-weight:600}
+
+      .dsh-orch-tool{margin:2px 0;border-radius:10px;border:1px solid var(--dsw-alias-border-l1,rgba(127,127,127,.18));background:var(--dsw-alias-bg-module-platform,transparent);font-size:12px;line-height:18px}
+      .dsh-orch-tool-head{display:flex;align-items:center;gap:8px;width:100%;border:0;background:transparent;color:inherit;text-align:left;padding:7px 11px;font:inherit;cursor:pointer;border-radius:10px}
+      .dsh-orch-tool-head:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.08))}
+      .dsh-orch-tool-title{font-weight:600;color:var(--dsw-alias-label-primary,inherit);flex:none}
+      .dsh-orch-tool-meta{color:var(--dsw-alias-label-secondary,#666);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:0}
+      .dsh-orch-tool-body{padding:8px 12px 10px;border-top:1px solid var(--dsw-alias-border-l1,rgba(127,127,127,.12));display:flex;flex-direction:column;gap:8px}
+      .dsh-orch-tool-sec{font-size:11px;font-weight:600;color:var(--dsw-alias-label-tertiary,#888);margin-bottom:2px}
+      .dsh-orch-tool-pre{margin:0;white-space:pre-wrap;word-break:break-word;font-size:12px;line-height:19px;color:var(--dsw-alias-label-primary,inherit)}
+
+      .dsh-orch-foot{display:flex;align-items:center;justify-content:flex-end;gap:8px;padding:10px 20px 14px;border-top:1px solid var(--dsw-alias-border-l1,rgba(127,127,127,.12))}
+      .dsh-orch-btn{border:1px solid var(--dsw-alias-border-l2,rgba(127,127,127,.3));background:transparent;color:inherit;border-radius:9px;padding:6px 12px;font:inherit;font-size:12px;cursor:pointer}
+      .dsh-orch-btn:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.1))}
+    `
+
+    function OrchestratorGlyph(props) {
+      return h('svg', {
+        viewBox: '0 0 16 16',
+        width: 15,
+        height: 15,
+        fill: 'none',
+        stroke: 'currentColor',
+        strokeWidth: 1.4,
+        strokeLinecap: 'round',
+        strokeLinejoin: 'round',
+        'aria-hidden': true,
+        ...props,
+      },
+      h('circle', { cx: 8, cy: 3.5, r: 2 }),
+      h('circle', { cx: 3.75, cy: 12.25, r: 1.75 }),
+      h('circle', { cx: 12.25, cy: 12.25, r: 1.75 }),
+      h('path', { d: 'M6.8 5.2L4.6 10.6M9.2 5.2L11.4 10.6M5.5 12.25h5' }))
+    }
+
+    function ChevronRight(props) {
+      return h('svg', {
+        viewBox: '0 0 16 16',
+        width: 12,
+        height: 12,
+        fill: 'none',
+        stroke: 'currentColor',
+        strokeWidth: 1.7,
+        strokeLinecap: 'round',
+        strokeLinejoin: 'round',
+        'aria-hidden': true,
+        ...props,
+      }, h('path', { d: 'M6 3.5L10.5 8L6 12.5' }))
+    }
+
+    function formatContext(ctxWin) {
+      if (typeof ctxWin !== 'number' || !Number.isFinite(ctxWin) || ctxWin <= 0) return undefined
+      if (ctxWin >= 1_000_000) return `${Math.round(ctxWin / 100_000) / 10}M`
+      return `${Math.round(ctxWin / 1000)}K`
+    }
+
+    function formatSpend(usage) {
+      if (usage === undefined || typeof usage.calls !== 'number' || usage.calls === 0) return undefined
+      const scaled = (value) => {
+        if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return '0'
+        return value >= 1000 ? `${(value / 1000).toFixed(1)}k` : String(Math.round(value))
+      }
+      const cached = usage.input > 0 && typeof usage.cached === 'number' && usage.cached > 0
+        ? ` (${Math.min(100, Math.round((usage.cached / usage.input) * 100))}% ${copy.spendCached})`
+        : ''
+      const elapsed = typeof usage.durationMs === 'number' && usage.durationMs > 0
+        ? ` · ${copy.spendElapsed} ${(usage.durationMs / 1000).toFixed(1)}s`
+        : ''
+      return `${usage.calls} ${copy.spendCalls} · ${copy.spendInput} ${scaled(usage.input)}${cached} · ${copy.spendOutput} ${scaled(usage.output)}${elapsed}`
+    }
+
+    async function fetchState(sessionId, refresh = false, withProviders = true) {
+      const params = new URLSearchParams()
+      if (typeof sessionId === 'string' && sessionId.length > 0) params.set('sessionId', sessionId)
+      if (refresh) params.set('refresh', '1')
+      if (!withProviders) params.set('providers', '0')
+      const qs = params.toString()
+      const response = await fetch(`/api/orchestrator-mode/state${qs ? `?${qs}` : ''}`, {
+        cache: 'no-store',
+        credentials: 'same-origin',
+      })
+      if (!response.ok) throw new Error(`HTTP ${response.status}`)
+      return response.json()
+    }
+
+    async function postSelect(payload) {
+      const response = await fetch('/api/orchestrator-mode/select', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+      })
+      const data = await response.json().catch(() => ({}))
+      if (!response.ok) throw new Error(data.error ?? `HTTP ${response.status}`)
+      return data
+    }
+
+    /** Best-effort sync of DSH's native session Executor model via SessionBinding or Remote RPC. */
+    async function trySyncSessionModel(ctx, sessionId, selection) {
+      if (typeof sessionId !== 'string' || sessionId.length === 0 || !selection?.provider || !selection?.model) {
+        return false
+      }
+      const payload = {
+        provider: selection.provider,
+        model: selection.model,
+        ...(selection.reasoningEffort ? { reasoningEffort: selection.reasoningEffort } : {}),
+      }
+      try {
+        const binding = ctx.get?.('sessions')?.binding?.(sessionId)
+        if (typeof binding?.selectModel === 'function') {
+          await binding.selectModel(payload)
+          return true
+        }
+      } catch {}
+      try {
+        const remote = ctx.get?.('remote')
+        if (typeof remote?.$call === 'function') {
+          await remote.$call('session.selectModel', { sessionId, ...payload })
+          return true
+        }
+      } catch {}
+      return false
+    }
+
+    function resolveModelLabel(providers, sel) {
+      if (sel === null) return copy.noneShort
+      if (sel === undefined) return undefined
+      for (const p of providers ?? []) {
+        if (p.provider !== sel.provider) continue
+        for (const m of p.models ?? []) {
+          if (m.model === sel.model) return m.name ?? sel.model
+        }
+      }
+      return sel.model
+    }
+
+    function createStore(ctx) {
+      const bySession = new Map()
+      const inflight = new Map()
+      const listeners = new Set()
+      const autoSyncedBlank = new Set()
+      let dialogSessionId
+      let dialogOpen = false
+      let dialogTab = 'orchestrator'
+      let dialogReturnFocus = null
+      let styleInjected = false
+      let dismissedAt = 0
+      const dialogHosts = []
+
+      function emit() {
+        for (const fn of listeners) {
+          try { fn() } catch {}
+        }
+      }
+
+      function ensureStyle() {
+        if (styleInjected || typeof document === 'undefined') return
+        styleInjected = true
+        const tag = document.createElement('style')
+        tag.setAttribute('data-dsh-orchestrator-mode', '')
+        tag.textContent = css
+        document.head.appendChild(tag)
+        return () => {
+          tag.remove()
+          styleInjected = false
+        }
+      }
+
+      function sessionSummary(sessionId) {
+        if (typeof sessionId !== 'string' || sessionId.length === 0) return undefined
+        try {
+          return ctx.get?.('sessions')?.list?.getSnapshot?.()?.byId?.[sessionId]
+        } catch {
+          return undefined
+        }
+      }
+
+      function isSubagentSession(sessionId) {
+        if (typeof sessionId !== 'string' || sessionId.length === 0) return false
+        try {
+          const sessions = ctx.get?.('sessions')
+          if (typeof sessions?.subagentAddress === 'function' && sessions.subagentAddress(sessionId) !== undefined) {
+            return true
+          }
+        } catch {}
+        return false
+      }
+
+      function sessionStatus(sessionId) {
+        const key = sessionId ?? '__global__'
+        const fetched = bySession.get(key)
+        const summary = sessionSummary(sessionId)
+        const subagent = isSubagentSession(sessionId) || fetched?.isSubagent === true
+        const reactivePreset = summary?.projectionValues?.agentPreset
+        const active = !subagent && (
+          typeof reactivePreset === 'string'
+            ? reactivePreset === 'orchestrator'
+            : (fetched?.active ?? false)
+        )
+        const isBlank = typeof summary?.blank === 'boolean'
+          ? summary.blank
+          : (fetched?.isBlank ?? true)
+        return {
+          ...(fetched ?? {}),
+          active,
+          isBlank,
+          isSubagent: subagent,
+          ready: fetched !== undefined,
+        }
+      }
+
+      const eventSources = new Map()
+      const pollers = new Map()
+
+      function pollInterval(entry) {
+        if (eventSources.has(entry.key)) return 15_000
+        return entry.fast > 0 ? 2_000 : 12_000
+      }
+
+      function schedulePoll(entry) {
+        if (typeof window === 'undefined') return
+        const interval = pollInterval(entry)
+        if (entry.timer !== undefined && entry.interval === interval) return
+        if (entry.timer !== undefined) window.clearInterval(entry.timer)
+        entry.interval = interval
+        entry.timer = window.setInterval(() => {
+          if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+            void load(entry.sessionId, false, false).catch(() => {})
+          }
+        }, interval)
+      }
+
+      function retainPoll(sessionId, fast) {
+        const key = sessionId ?? '__global__'
+        let entry = pollers.get(key)
+        if (entry === undefined) {
+          entry = { key, sessionId, refs: 0, fast: 0, timer: undefined, interval: undefined }
+          pollers.set(key, entry)
+        }
+        entry.refs += 1
+        if (fast) entry.fast += 1
+        schedulePoll(entry)
+        return () => {
+          entry.refs -= 1
+          if (fast) entry.fast -= 1
+          if (entry.refs <= 0) {
+            if (entry.timer !== undefined && typeof window !== 'undefined') {
+              window.clearInterval(entry.timer)
+            }
+            pollers.delete(key)
+          } else {
+            schedulePoll(entry)
+          }
+        }
+      }
+
+      function retainEvents(sessionId) {
+        if (typeof EventSource === 'undefined' || typeof sessionId !== 'string' || sessionId.length === 0) {
+          return () => {}
+        }
+        let entry = eventSources.get(sessionId)
+        if (entry === undefined) {
+          const es = new EventSource(`/api/orchestrator-mode/events?sessionId=${encodeURIComponent(sessionId)}`)
+          entry = { refs: 0, es }
+          es.addEventListener('live', (event) => {
+            try {
+              const payload = JSON.parse(event.data)
+              const prev = bySession.get(sessionId) ?? {}
+              bySession.set(sessionId, {
+                ...prev,
+                live: payload.live === null ? undefined : payload.live,
+              })
+              emit()
+            } catch {}
+          })
+          eventSources.set(sessionId, entry)
+        }
+        entry.refs += 1
+        const p = pollers.get(sessionId)
+        if (p !== undefined) schedulePoll(p)
+        return () => {
+          entry.refs -= 1
+          if (entry.refs <= 0) {
+            try { entry.es.close() } catch {}
+            eventSources.delete(sessionId)
+            const pe = pollers.get(sessionId)
+            if (pe !== undefined) schedulePoll(pe)
+          }
+        }
+      }
+
+      async function load(sessionId, refresh = false, withProviders = true) {
+        const key = sessionId ?? '__global__'
+        if (!refresh && inflight.has(key)) return inflight.get(key)
+        const needProviders = withProviders || bySession.get(key)?.providers === undefined
+        const promise = fetchState(sessionId, refresh, needProviders)
+          .then((next) => {
+            const prev = bySession.get(key)
+            const merged = next.providers === undefined && prev?.providers !== undefined
+              ? { ...next, providers: prev.providers }
+              : next
+            bySession.set(key, merged)
+            emit()
+
+            // When entering a blank Orchestrator session with a saved Executor default,
+            // sync DSH's native session model once if not yet applied.
+            if (
+              typeof sessionId === 'string'
+              && sessionId.length > 0
+              && merged.active
+              && merged.isBlank !== false
+              && merged.executorSelection
+              && !autoSyncedBlank.has(sessionId)
+            ) {
+              autoSyncedBlank.add(sessionId)
+              const sm = merged.sessionModel
+              const ex = merged.executorSelection
+              if (!sm || sm.provider !== ex.provider || sm.model !== ex.model || sm.reasoningEffort !== ex.reasoningEffort) {
+                void trySyncSessionModel(ctx, sessionId, ex)
+              }
+            }
+            return merged
+          })
+          .finally(() => {
+            if (inflight.get(key) === promise) inflight.delete(key)
+          })
+        inflight.set(key, promise)
+        return promise
+      }
+
+      async function update(sessionId, payload) {
+        const res = await postSelect({ ...payload, ...(sessionId ? { sessionId } : {}) })
+        const key = sessionId ?? '__global__'
+        const prev = bySession.get(key)
+        if (prev !== undefined) {
+          bySession.set(key, {
+            ...prev,
+            selection: res.selection,
+            selectionScope: res.selectionScope,
+            globalSelection: res.globalSelection,
+            executorSelection: res.executorSelection,
+            executorScope: res.executorScope,
+            globalExecutorSelection: res.globalExecutorSelection,
+            requireReview: res.requireReview,
+            autoStallIntervention: res.autoStallIntervention,
+          })
+        }
+        if (payload.role === 'executor' && payload.provider && payload.model && sessionId) {
+          await trySyncSessionModel(ctx, sessionId, {
+            provider: payload.provider,
+            model: payload.model,
+            reasoningEffort: payload.reasoningEffort,
+          })
+        }
+        emit()
+        await load(sessionId, false, false).catch(() => {})
+        return res
+      }
+
+      function openDialog(sessionId, triggerEl = null, initialTab = 'orchestrator') {
+        dialogSessionId = sessionId
+        dialogTab = initialTab === 'executor' ? 'executor' : 'orchestrator'
+        dialogOpen = true
+        dialogReturnFocus = triggerEl
+        void load(sessionId, false, true).catch(() => {})
+        emit()
+      }
+
+      function closeDialog() {
+        dialogOpen = false
+        const target = dialogReturnFocus
+        dialogReturnFocus = null
+        emit()
+        if (target && typeof target.focus === 'function') {
+          try { target.focus() } catch {}
+        }
+      }
+
+      function dismissDock(updatedAt) {
+        dismissedAt = updatedAt ?? Date.now()
+        emit()
+      }
+
+      return {
+        subscribe(fn) {
+          listeners.add(fn)
+          return () => listeners.delete(fn)
+        },
+        registerDialogHost(id) {
+          if (!dialogHosts.includes(id)) dialogHosts.push(id)
+          return () => {
+            const idx = dialogHosts.indexOf(id)
+            if (idx >= 0) dialogHosts.splice(idx, 1)
+          }
+        },
+        isPrimaryDialogHost(id) {
+          return dialogHosts[0] === id
+        },
+        sessionStatus,
+        retainEvents,
+        retainPoll,
+        load,
+        update,
+        openDialog,
+        closeDialog,
+        getDialog: () => ({ open: dialogOpen, sessionId: dialogSessionId, initialTab: dialogTab }),
+        getDismissedAt: () => dismissedAt,
+        dismissDock,
+        ensureStyle,
+        emit,
+      }
+    }
+
+    function useOrchestratorSession(store, ctx, sessionId) {
+      const [, setTick] = useState(0)
+      useEffect(() => store.subscribe(() => setTick(n => n + 1)), [store])
+
+      useEffect(() => {
+        let stopSessions
+        try {
+          const sessions = ctx.get?.('sessions')
+          if (sessions?.list?.subscribe) {
+            let lastKey = ''
+            stopSessions = sessions.list.subscribe(() => {
+              const s = sessionId ? sessions.list.getSnapshot()?.byId?.[sessionId] : undefined
+              const nextKey = `${s?.projectionValues?.agentPreset ?? ''}|${s?.blank ?? ''}`
+              if (nextKey !== lastKey) {
+                lastKey = nextKey
+                store.emit()
+                void store.load(sessionId, false, false).catch(() => {})
+              }
+            })
+          }
+        } catch {}
+        return () => { stopSessions?.() }
+      }, [ctx, store, sessionId])
+
+      useEffect(() => {
+        void store.load(sessionId, false, true).catch(() => {})
+      }, [store, sessionId])
+
+      const state = store.sessionStatus(sessionId)
+      const isRunning = state?.live?.status === 'running'
+
+      useEffect(() => {
+        if (!state.active) return
+        return store.retainEvents(sessionId)
+      }, [store, sessionId, state.active])
+
+      useEffect(() => {
+        if (!state.active) return
+        return store.retainPoll(sessionId, isRunning)
+      }, [store, sessionId, state.active, isRunning])
+
+      return state
+    }
+
+    function OrchestratorDialogHost({ store, ctx, hostId }) {
+      const [, setTick] = useState(0)
+      useEffect(() => store.subscribe(() => setTick(n => n + 1)), [store])
+      useEffect(() => store.registerDialogHost(hostId), [store, hostId])
+      const { open, sessionId, initialTab } = store.getDialog()
+      const state = useOrchestratorSession(store, ctx, sessionId)
+
+      const [roleTab, setRoleTab] = useState('orchestrator')
+      const [query, setQuery] = useState('')
+      const [busy, setBusy] = useState(false)
+      const [error, setError] = useState(undefined)
+      const [alsoDefault, setAlsoDefault] = useState(false)
+      const searchRef = useRef(null)
+
+      const isPrimary = store.isPrimaryDialogHost(hostId)
+      const activeOpen = open && isPrimary
+
+      useEffect(() => {
+        if (!activeOpen) return
+        setRoleTab(initialTab ?? 'orchestrator')
+        setError(undefined)
+        setQuery('')
+        setAlsoDefault(false)
+        void store.load(sessionId, false, true).catch((cause) => {
+          setError(cause instanceof Error ? cause.message : String(cause))
+        })
+        const timer = window.setTimeout(() => {
+          searchRef.current?.focus()
+        }, 0)
+        const onKey = (event) => {
+          if (event.key === 'Escape') {
+            event.preventDefault()
+            store.closeDialog()
+          }
+        }
+        window.addEventListener('keydown', onKey)
+        return () => {
+          window.clearTimeout(timer)
+          window.removeEventListener('keydown', onKey)
+        }
+      }, [activeOpen, initialTab, store])
+
+      const isBlank = state.isBlank !== false || typeof sessionId !== 'string' || sessionId.length === 0
+      const scope = isBlank ? 'global' : 'session'
+      const orchSelection = state.selection
+      const execSelection = state.executorSelection ?? state.sessionModel
+      const activeCurrent = roleTab === 'executor' ? execSelection : orchSelection
+      const providers = state.providers ?? []
+
+      const orchName = resolveModelLabel(providers, orchSelection) ?? copy.noneShort
+      const execName = resolveModelLabel(providers, execSelection) ?? copy.execCurrentActive
+
+      const sameModel = orchSelection && execSelection
+        && orchSelection.provider === execSelection.provider
+        && orchSelection.model === execSelection.model
+
+      const normalizedQuery = query.trim().toLowerCase()
+      const filteredProviders = useMemo(() => {
+        if (!normalizedQuery) return providers
+        return providers.map((p) => {
+          const pName = (p.name ?? p.provider ?? '').toLowerCase()
+          const pMatch = pName.includes(normalizedQuery) || p.provider.toLowerCase().includes(normalizedQuery)
+          const models = (p.models ?? []).filter((m) =>
+            pMatch
+            || (m.name ?? '').toLowerCase().includes(normalizedQuery)
+            || (m.model ?? '').toLowerCase().includes(normalizedQuery),
+          )
+          return { ...p, models }
+        }).filter(p => p.models.length > 0 || p.error !== undefined)
+      }, [providers, normalizedQuery])
+
+      if (!activeOpen) return null
+
+      const applyPatch = async (patch) => {
+        setBusy(true)
+        setError(undefined)
+        try {
+          await store.update(sessionId, {
+            ...patch,
+            scope,
+            ...(scope === 'session' && alsoDefault ? { alsoSetDefault: true } : {}),
+          })
+        } catch (cause) {
+          setError(cause instanceof Error ? cause.message : String(cause))
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      const pickModel = async (providerId, modelObj, effort) => {
+        const chosenEffort = effort
+          ?? (activeCurrent && activeCurrent.provider === providerId && activeCurrent.model === modelObj.model
+            ? activeCurrent.reasoningEffort
+            : modelObj.defaultEffort)
+        await applyPatch({
+          role: roleTab,
+          provider: providerId,
+          model: modelObj.model,
+          ...(chosenEffort ? { reasoningEffort: chosenEffort } : {}),
+        })
+      }
+
+      const pickClear = async () => {
+        await applyPatch({ role: roleTab, clear: true })
+        if (roleTab === 'orchestrator') store.closeDialog()
+      }
+
+      const spendLine = formatSpend(state.usage)
+
+      return ReactDOM.createPortal(
+        h('div', {
+          className: 'dsh-orch-overlay',
+          role: 'presentation',
+          onMouseDown: (e) => {
+            if (e.target === e.currentTarget) store.closeDialog()
+          },
+        }, h('div', {
+          className: 'dsh-orch-dialog',
+          role: 'dialog',
+          'aria-modal': 'true',
+          'aria-label': copy.title,
+          tabIndex: -1,
+        }, [
+          h('div', { className: 'dsh-orch-head', key: 'head' }, [
+            h('div', { key: 'copy' }, [
+              h('h2', { key: 't' }, copy.title),
+              h('p', { key: 'd' }, copy.subtitle),
+            ]),
+            h('button', {
+              key: 'x',
+              type: 'button',
+              className: 'dsh-orch-close',
+              'aria-label': copy.close,
+              onClick: () => store.closeDialog(),
+            }, '×'),
+          ]),
+          h('div', { className: 'dsh-orch-tabs', role: 'tablist', key: 'tabs' }, [
+            h('button', {
+              key: 'orch',
+              type: 'button',
+              role: 'tab',
+              className: 'dsh-orch-tab',
+              'aria-selected': roleTab === 'orchestrator',
+              onClick: () => setRoleTab('orchestrator'),
+            }, [
+              h('div', { className: 'dsh-orch-tab-title', key: 't' }, [
+                h('span', { key: 'n' }, `1 · ${copy.tabOrch}`),
+                h('span', { className: 'dsh-orch-tab-val', key: 'v' }, orchName),
+              ]),
+              h('div', { className: 'dsh-orch-tab-sub', key: 's' }, copy.tabOrchHint),
+            ]),
+            h('button', {
+              key: 'exec',
+              type: 'button',
+              role: 'tab',
+              className: 'dsh-orch-tab',
+              'aria-selected': roleTab === 'executor',
+              onClick: () => setRoleTab('executor'),
+            }, [
+              h('div', { className: 'dsh-orch-tab-title', key: 't' }, [
+                h('span', { key: 'n' }, `2 · ${copy.tabExec}`),
+                h('span', { className: 'dsh-orch-tab-val', key: 'v' }, execName),
+              ]),
+              h('div', { className: 'dsh-orch-tab-sub', key: 's' }, copy.tabExecHint),
+            ]),
+          ]),
+          h('div', { className: 'dsh-orch-controls', key: 'controls' }, [
+            h('div', { className: 'dsh-orch-scope', key: 'scope' }, [
+              h('span', { key: 'lbl' }, isBlank ? copy.scopeBefore : copy.scopeDuring),
+              !isBlank ? h('label', { className: 'dsh-orch-checklabel', key: 'def' }, [
+                h('input', {
+                  key: 'cb',
+                  type: 'checkbox',
+                  checked: alsoDefault,
+                  onChange: (e) => setAlsoDefault(e.target.checked),
+                }),
+                h('span', { key: 'txt' }, copy.alsoDefault),
+              ]) : null,
+            ]),
+            h('div', { className: 'dsh-orch-toggles', key: 'toggles' }, [
+              h('label', { className: 'dsh-orch-checklabel', key: 'rev', title: copy.requireReviewHint }, [
+                h('input', {
+                  key: 'cb',
+                  type: 'checkbox',
+                  checked: state.requireReview !== false,
+                  disabled: busy,
+                  onChange: (e) => void applyPatch({ requireReview: e.target.checked }),
+                }),
+                h('span', { key: 'txt' }, copy.requireReviewLabel),
+              ]),
+              h('label', { className: 'dsh-orch-checklabel', key: 'stall', title: copy.autoStallHint }, [
+                h('input', {
+                  key: 'cb',
+                  type: 'checkbox',
+                  checked: state.autoStallIntervention !== false,
+                  disabled: busy,
+                  onChange: (e) => void applyPatch({ autoStallIntervention: e.target.checked }),
+                }),
+                h('span', { key: 'txt' }, copy.autoStallLabel),
+              ]),
+            ]),
+            roleTab === 'executor' ? h('div', { className: 'dsh-orch-hint', key: 'execnote' }, copy.execFollowNote) : null,
+            sameModel ? h('div', { className: 'dsh-orch-warn', key: 'same' }, copy.sameModelHint) : null,
+            spendLine ? h('div', { className: 'dsh-orch-spend', key: 'spend' }, `${copy.spendLabel}: ${spendLine}`) : null,
+          ]),
+          h('div', { className: 'dsh-orch-search-wrap', key: 'search' },
+            h('input', {
+              ref: searchRef,
+              type: 'search',
+              className: 'dsh-orch-search',
+              placeholder: copy.searchPlaceholder,
+              value: query,
+              onChange: (e) => setQuery(e.target.value),
+            }),
+          ),
+          error === undefined ? null : h('div', { className: 'dsh-orch-error', key: 'err' }, `${copy.error}: ${error}`),
+          h('div', { className: 'dsh-orch-list', key: 'list' }, [
+            h('button', {
+              key: '__clear__',
+              type: 'button',
+              className: 'dsh-orch-row',
+              'aria-current': roleTab === 'orchestrator' ? orchSelection === null : state.executorSelection === null,
+              disabled: busy,
+              onClick: () => void pickClear(),
+            }, [
+              h('div', { className: 'dsh-orch-row-main', key: 'm' }, [
+                h('span', { className: 'dsh-orch-row-name', key: 'n' },
+                  roleTab === 'executor' ? copy.execResetRow : copy.noneRow),
+                h('span', { className: 'dsh-orch-id', key: 'd' },
+                  roleTab === 'executor' ? copy.execResetDesc : copy.noneDesc),
+              ]),
+              (roleTab === 'orchestrator' ? orchSelection === null : state.executorSelection === null)
+                ? h('span', { className: 'dsh-orch-check', key: 'c' }, '✓')
+                : null,
+            ]),
+            !state.ready
+              ? h('div', { className: 'dsh-orch-status', key: 'loading' }, copy.loading)
+              : providers.length === 0
+                ? h('div', { className: 'dsh-orch-status', key: 'empty' }, copy.empty)
+                : filteredProviders.length === 0
+                  ? h('div', { className: 'dsh-orch-status', key: 'nomatch' }, copy.noMatch)
+                  : filteredProviders.map(provider =>
+                    h('div', { className: 'dsh-orch-group', key: provider.provider }, [
+                      h('h3', { key: 'h' }, provider.name ?? provider.provider),
+                      provider.error === undefined ? null : h('div', { className: 'dsh-orch-status', key: 'pe' }, provider.error),
+                      ...(provider.models ?? []).map((model) => {
+                        const selected = activeCurrent !== null && activeCurrent !== undefined
+                          && activeCurrent.provider === provider.provider && activeCurrent.model === model.model
+                        const ctxLabel = formatContext(model.contextWindow)
+                        const efforts = model.efforts ?? []
+                        return h(React.Fragment, { key: `${roleTab}:${provider.provider}/${model.model}` }, [
+                          h('button', {
+                            key: 'row',
+                            type: 'button',
+                            className: 'dsh-orch-row',
+                            'aria-current': selected,
+                            disabled: busy,
+                            onClick: () => void pickModel(provider.provider, model),
+                          }, [
+                            h('div', { className: 'dsh-orch-row-main', key: 'm' }, [
+                              h('div', { className: 'dsh-orch-row-top', key: 'top' }, [
+                                h('span', { className: 'dsh-orch-row-name', key: 'n' }, model.name ?? model.model),
+                                ctxLabel ? h('span', { className: 'dsh-orch-badge', key: 'ctx' }, ctxLabel) : null,
+                                roleTab === 'orchestrator' && typeof model.contextWindow === 'number' && model.contextWindow >= 500_000
+                                  ? h('span', { className: 'dsh-orch-badge', 'data-warn': true, key: 'lctx' }, copy.largeCtxBadge)
+                                  : null,
+                                model.supportsImages ? h('span', { className: 'dsh-orch-badge', key: 'vis' }, copy.visionBadge) : null,
+                              ]),
+                              h('span', { className: 'dsh-orch-id', key: 'id' }, `${provider.provider} / ${model.model}`),
+                            ]),
+                            selected ? h('span', { className: 'dsh-orch-check', key: 'c' }, '✓') : null,
+                          ]),
+                          selected && efforts.length > 0
+                            ? h('div', { className: 'dsh-orch-efforts', key: 'eff' }, [
+                                h('span', { className: 'dsh-orch-efforts-lbl', key: 'el' }, `${copy.effortLabel}:`),
+                                ...efforts.map((eff) => {
+                                  const activeEff = (activeCurrent?.reasoningEffort ?? model.defaultEffort) === eff
+                                  return h('button', {
+                                    key: eff,
+                                    type: 'button',
+                                    className: 'dsh-orch-effort-btn',
+                                    'aria-pressed': activeEff,
+                                    disabled: busy,
+                                    onClick: () => void pickModel(provider.provider, model, eff),
+                                  }, eff)
+                                }),
+                              ])
+                            : null,
+                        ])
+                      }),
+                    ]),
+                  ),
+          ]),
+          h('div', { className: 'dsh-orch-foot', key: 'foot' }, [
+            h('button', {
+              key: 'refresh',
+              type: 'button',
+              className: 'dsh-orch-btn',
+              disabled: busy,
+              onClick: () => void store.load(sessionId, true, true).catch(e => setError(e instanceof Error ? e.message : String(e))),
+            }, copy.refresh),
+            h('button', {
+              key: 'done',
+              type: 'button',
+              className: 'dsh-orch-btn',
+              onClick: () => store.closeDialog(),
+            }, copy.close),
+          ]),
+        ])),
+        document.body,
+      )
+    }
+
+    function runningLabelForKind(kind) {
+      if (kind === 'plan') return copy.phasePlan
+      if (kind === 'decide') return copy.phaseDecide
+      if (kind === 'stall') return copy.phaseStall
+      return copy.phaseReview
+    }
+
+    function OrchestratorPill({ store, ctx, sessionId, placement }) {
+      const state = useOrchestratorSession(store, ctx, sessionId)
+      const btnRef = useRef(null)
+      const [now, setNow] = useState(() => Date.now())
+
+      const live = state?.live
+      const running = live?.status === 'running'
+      useEffect(() => {
+        if (!running) return
+        const id = window.setInterval(() => setNow(Date.now()), 1000)
+        return () => window.clearInterval(id)
+      }, [running])
+
+      if (!state.active) return null
+      if (placement === 'hero' && !state.isBlank) return null
+      if (placement === 'header' && state.isBlank) return null
+
+      const orchLabel = resolveModelLabel(state.providers, state.selection)
+      const execLabel = resolveModelLabel(state.providers, state.executorSelection ?? state.sessionModel)
+      const effort = state.selection?.reasoningEffort
+      const elapsedSec = running && typeof live.startedAt === 'number'
+        ? Math.max(0, Math.floor((now - live.startedAt) / 1000))
+        : 0
+
+      let textLabel
+      if (running) {
+        const prefix = runningLabelForKind(live.kind)
+        textLabel = elapsedSec >= 2 ? `${prefix} · ${elapsedSec}s` : prefix
+      } else if (orchLabel === undefined) {
+        textLabel = copy.pickOrch
+      } else {
+        textLabel = `${copy.seat} · ${orchLabel}${effort ? ` (${effort})` : ''}`
+      }
+
+      return h('button', {
+        ref: btnRef,
+        type: 'button',
+        className: 'dsh-orch-pill',
+        'data-empty': orchLabel === undefined && !running,
+        'data-running': running,
+        title: copy.title,
+        onClick: () => store.openDialog(sessionId, btnRef.current, 'orchestrator'),
+      },
+      running ? h('span', { className: 'dsh-orch-dot', 'aria-hidden': true }) : h(OrchestratorGlyph),
+      h('span', { className: 'dsh-orch-pill-name' }, textLabel),
+      !running && execLabel && placement === 'hero'
+        ? h('span', { className: 'dsh-orch-pill-tag' }, `${copy.execSeat}: ${execLabel}`)
+        : null)
+    }
+
+    /** Native-styled "Orchestrator" row inside the composer's bottom-right model menu. */
+    function OrchestratorModelMenuOption({ store, ctx, sessionId, locked, dismiss }) {
+      const state = useOrchestratorSession(store, ctx, sessionId)
+      if (!state.active) return null
+
+      const modelName = resolveModelLabel(state.providers, state.selection)
+      const effort = state.selection?.reasoningEffort
+      const valueText = modelName === undefined
+        ? copy.pickOrch
+        : effort
+          ? `${modelName} · ${effort}`
+          : modelName
+
+      return h('button', {
+        type: 'button',
+        role: 'menuitem',
+        className: 'dsh-orch-menu-cell',
+        disabled: locked === true,
+        onClick: () => {
+          dismiss?.()
+          store.openDialog(sessionId, null, 'orchestrator')
+        },
+      }, [
+        h('span', { className: 'dsh-orch-menu-label', key: 'l' }, copy.seat),
+        h('span', { className: 'dsh-orch-menu-val', key: 'v' }, valueText),
+        h(ChevronRight, { className: 'dsh-orch-menu-chev', key: 'c' }),
+      ])
+    }
+
+    function OrchestratorLiveDock({ store, ctx, sessionId }) {
+      const state = useOrchestratorSession(store, ctx, sessionId)
+      const [now, setNow] = useState(() => Date.now())
+      const live = state?.live
+      const running = live?.status === 'running'
+
+      useEffect(() => {
+        if (!running) return
+        const id = window.setInterval(() => setNow(Date.now()), 1000)
+        return () => window.clearInterval(id)
+      }, [running])
+
+      if (!state.active || live === undefined) return null
+
+      if (running) {
+        const secs = typeof live.startedAt === 'number' ? Math.max(0, Math.floor((now - live.startedAt) / 1000)) : 0
+        const head = runningLabelForKind(live.kind)
+        let line = `${head} (${live.model})`
+        if (typeof live.chars === 'number' && live.chars > 0) line += ` · ${live.chars}${copy.progressSuffix}`
+        if (secs >= 15) line += ` · ${copy.waitedPrefix} ${secs}s`
+        if (secs >= 35) line += ` · ${copy.interruptHint}`
+        return h('div', { className: 'dsh-orch-dock', role: 'status' }, [
+          h('span', { className: 'dsh-orch-dot', key: 'd', 'aria-hidden': true }),
+          h('span', { className: 'dsh-orch-dock-text', key: 't' }, line),
+        ])
+      }
+
+      const dismissedAt = store.getDismissedAt()
+      if (typeof live.updatedAt === 'number' && live.updatedAt > dismissedAt && Date.now() - live.updatedAt < 15_000) {
+        if (live.status === 'review_pass' || live.status === 'review_fail' || live.status === 'no_concerns' || live.status === 'unavailable') {
+          const textLine = live.status === 'review_pass'
+            ? `${copy.reviewPassDock}${live.summary ? ` · ${live.summary}` : ''}`
+            : live.status === 'review_fail'
+              ? `${copy.reviewFailDock}${live.summary ? ` · ${live.summary}` : ''}`
+              : live.status === 'unavailable'
+                ? `${copy.unavailableHint}${live.summary ? ` · ${live.summary}` : ''}`
+                : copy.noConcerns
+          const dataState = live.status === 'review_pass' ? 'pass' : (live.status === 'review_fail' || live.status === 'unavailable') ? 'fail' : 'info'
+          return h('div', { className: 'dsh-orch-dock', 'data-state': dataState, role: 'status' }, [
+            h(OrchestratorGlyph, { key: 'g' }),
+            h('span', { className: 'dsh-orch-dock-text', key: 't' }, textLine),
+            h('button', {
+              key: 'x',
+              type: 'button',
+              className: 'dsh-orch-dock-close',
+              'aria-label': copy.close,
+              onClick: () => store.dismissDock(live.updatedAt),
+            }, '×'),
+          ])
+        }
+      }
+
+      return null
+    }
+
+    function parseToolResultText(block) {
+      if (!block || !Array.isArray(block.content)) return ''
+      return block.content
+        .map(part => (part?.type === 'text' ? String(part.text ?? '') : ''))
+        .filter(Boolean)
+        .join('\n')
+    }
+
+    function OrchestratorToolView({ store, ctx, sessionId, block, useDisclosure, kind }) {
+      const state = useOrchestratorSession(store, ctx, sessionId)
+      const disclosure = typeof useDisclosure === 'function' ? useDisclosure() : { expanded: false, toggle: () => {} }
+      const startedAtRef = useRef(Date.now())
+      const [now, setNow] = useState(() => Date.now())
+
+      const done = block !== undefined && block !== null && 'kind' in block
+      const running = !done
+      useEffect(() => {
+        if (!running) return
+        const id = window.setInterval(() => setNow(Date.now()), 1000)
+        return () => window.clearInterval(id)
+      }, [running])
+
+      const title = kind === 'plan'
+        ? copy.planToolTitle
+        : kind === 'decide'
+          ? copy.decideToolTitle
+          : copy.reviewToolTitle
+
+      const requestHint = !done
+        ? (typeof block?.args?.text === 'function'
+            ? (block.args.text('question') ?? block.args.text('summary') ?? block.args.text('verification') ?? '')
+            : '')
+        : (() => {
+            try {
+              const parsed = JSON.parse(block?.call?.argsRaw ?? '{}')
+              return parsed.question ?? parsed.summary ?? parsed.verification ?? ''
+            } catch {
+              return ''
+            }
+          })()
+
+      const modelName = resolveModelLabel(state.providers, state.selection) ?? state?.selection?.model ?? ''
+      if (running) {
+        const startedAt = state?.live?.status === 'running' && typeof state.live.startedAt === 'number'
+          ? state.live.startedAt
+          : startedAtRef.current
+        const secs = Math.max(0, Math.floor((now - startedAt) / 1000))
+        const parts = [modelName, requestHint].filter(Boolean)
+        if (secs >= 15) parts.push(`${copy.waitedPrefix} ${secs}s`)
+        if (secs >= 35) parts.push(copy.interruptHint)
+        return h('div', { className: 'dsh-orch-tool' },
+          h('div', { className: 'dsh-orch-tool-head' }, [
+            h('span', { className: 'dsh-orch-dot', key: 'd', 'aria-hidden': true }),
+            h('span', { className: 'dsh-orch-tool-title', key: 't' }, title),
+            h('span', { className: 'dsh-orch-tool-meta', key: 'm' }, parts.join(' · ')),
+          ]),
+        )
+      }
+
+      const rawOut = parseToolResultText(block)
+      const lines = rawOut.split('\n')
+      const firstLine = lines[0] ?? ''
+      const bodyText = lines.slice(1).join('\n').trim() || rawOut.trim()
+
+      let verdictBadge = null
+      if (kind === 'review') {
+        if (firstLine.includes('[PASS_WITH_NOTES]')) {
+          verdictBadge = h('span', { className: 'dsh-orch-badge', 'data-verdict': 'pass', key: 'vb' }, copy.verdictPassNotes)
+        } else if (firstLine.includes('[PASS]')) {
+          verdictBadge = h('span', { className: 'dsh-orch-badge', 'data-verdict': 'pass', key: 'vb' }, copy.verdictPass)
+        } else if (firstLine.includes('[FAIL]')) {
+          verdictBadge = h('span', { className: 'dsh-orch-badge', 'data-verdict': 'fail', key: 'vb' }, copy.verdictFail)
+        }
+      }
+
+      return h('div', { className: 'dsh-orch-tool' }, [
+        h('button', {
+          key: 'head',
+          type: 'button',
+          className: 'dsh-orch-tool-head',
+          'aria-expanded': disclosure.expanded === true,
+          onClick: () => disclosure.toggle?.(),
+        }, [
+          h(OrchestratorGlyph, { key: 'g' }),
+          h('span', { className: 'dsh-orch-tool-title', key: 't' }, title),
+          verdictBadge,
+          h('span', { className: 'dsh-orch-tool-meta', key: 'm' },
+            [firstLine || modelName, requestHint].filter(Boolean).join(' · ')),
+          h(ChevronRight, {
+            key: 'c',
+            style: { transform: disclosure.expanded ? 'rotate(90deg)' : 'none', transition: 'transform .12s', flex: 'none' },
+          }),
+        ]),
+        disclosure.expanded
+          ? h('div', { className: 'dsh-orch-tool-body', key: 'body' }, [
+              requestHint
+                ? h('div', { key: 'q' }, [
+                    h('div', { className: 'dsh-orch-tool-sec', key: 'ql' }, copy.toolExpandedInput),
+                    h('pre', { className: 'dsh-orch-tool-pre', key: 'qt' }, requestHint),
+                  ])
+                : null,
+              bodyText
+                ? h('div', { key: 'a' }, [
+                    h('div', { className: 'dsh-orch-tool-sec', key: 'al' }, copy.toolExpandedOutput),
+                    h('pre', { className: 'dsh-orch-tool-pre', key: 'at' }, bodyText),
+                  ])
+                : null,
+            ])
+          : null,
+      ])
+    }
+
+    return {
+      inject: ['slots'],
+      apply(ctx) {
+        const store = createStore(ctx)
+        ctx.effect(() => store.ensureStyle(), 'orchestrator-mode: styles')
+
+        try {
+          const remote = ctx.get?.('remote')
+          if (remote?.$on) {
+            ctx.effect(() => remote.$on('agent-preset/selected', (sessionId) => {
+              void store.load(sessionId, false, false).catch(() => {})
+            }), 'orchestrator-mode: preset listener')
+          }
+        } catch {}
+
+        // 1) Home / blank session pill beside the mode selector.
+        ctx.slots.inject('conversation.hero.options', () => ctx.slots.register({
+          name: 'conversation.hero.options',
+          id: 'orchestrator-hero-seat',
+          order: 10,
+          inject: sessionId => ({ sessionId }),
+        }, props => h(React.Fragment, null,
+          h(OrchestratorPill, { store, ctx, sessionId: props.sessionId, placement: 'hero' }),
+          h(OrchestratorDialogHost, { store, ctx, hostId: `hero:${props.sessionId ?? ''}` }),
+        )))
+
+        // 2) Native-styled "Orchestrator" row inside the composer's bottom-right model menu.
+        ctx.slots.inject('conversation.input.model.options', () => ctx.slots.register({
+          name: 'conversation.input.model.options',
+          id: 'orchestrator-model-option',
+          order: 20,
+          inject: sessionId => ({ sessionId }),
+        }, props => h(OrchestratorModelMenuOption, {
+          store,
+          ctx,
+          sessionId: props.sessionId,
+          locked: props.locked,
+          dismiss: props.dismiss,
+        })))
+
+        // 3) Header pill during active conversations.
+        ctx.slots.inject('conversation.session.header.actions', () => ctx.slots.register({
+          name: 'conversation.session.header.actions',
+          id: 'orchestrator-header-seat',
+          order: -20,
+          inject: sessionId => ({ sessionId }),
+        }, props => h(React.Fragment, null,
+          h(OrchestratorPill, { store, ctx, sessionId: props.sessionId, placement: 'header' }),
+          h(OrchestratorDialogHost, { store, ctx, hostId: `header:${props.sessionId ?? ''}` }),
+        )))
+
+        // 4) Live progress dock above composer.
+        ctx.slots.inject('conversation.composer.dock', () => ctx.slots.register({
+          name: 'conversation.composer.dock',
+          id: 'orchestrator-live-dock',
+          order: 30,
+          inject: sessionId => ({ sessionId }),
+        }, props => h(React.Fragment, null,
+          h(OrchestratorLiveDock, { store, ctx, sessionId: props.sessionId }),
+          h(OrchestratorDialogHost, { store, ctx, hostId: `dock:${props.sessionId ?? ''}` }),
+        )))
+
+        // 5) Custom transcript rows for orchestrator_plan / orchestrator_decide / orchestrator_review.
+        for (const [toolName, kind] of [
+          ['orchestrator_plan', 'plan'],
+          ['orchestrator_decide', 'decide'],
+          ['orchestrator_review', 'review'],
+        ]) {
+          ctx.slots.inject('tool.call.toolview', () => ctx.slots.register({
+            name: 'tool.call.toolview',
+            key: toolName,
+            inject: sessionId => ({ sessionId }),
+          }, props => h(OrchestratorToolView, {
+            store,
+            ctx,
+            sessionId: props.sessionId,
+            block: props.block,
+            useDisclosure: props.useDisclosure,
+            kind,
+          })))
+        }
+
+        // 6) /orchestrator slash command.
+        ctx.inject(['commandUi'], (scope) => {
+          const commandUi = scope.get('commandUi')
+          if (commandUi === undefined) return
+          scope.effect(() => commandUi.register({
+            name: 'orchestrator',
+            label: () => copy.cmdLabel,
+            description: () => copy.cmdDesc,
+            icon: OrchestratorGlyph,
+            available: (session) => {
+              const sid = session?.sessionId
+              return store.sessionStatus(sid).active === true
+            },
+            ui: {
+              kind: 'popupSelect',
+              searchMode: 'fuzzy-label',
+              searchLabels: () => ({
+                placeholder: copy.searchPlaceholder,
+                empty: copy.empty,
+                noResults: copy.noMatch,
+              }),
+              options: async (session) => {
+                const sid = session?.sessionId
+                const st = await store.load(sid, false, true)
+                const cur = st.selection
+                const rows = [
+                  {
+                    id: '__open_dialog__',
+                    label: copy.cmdAdvanced,
+                    detail: copy.cmdAdvancedDetail,
+                  },
+                  {
+                    id: '__none__',
+                    label: copy.noneRow,
+                    detail: copy.noneDesc,
+                    ...(cur === null ? { active: true } : {}),
+                  },
+                ]
+                for (const p of st.providers ?? []) {
+                  if (p.error !== undefined) continue
+                  const gLabel = p.name ?? p.provider
+                  for (const m of p.models ?? []) {
+                    const active = cur !== null && cur !== undefined
+                      && cur.provider === p.provider && cur.model === m.model
+                    rows.push({
+                      id: `${p.provider}/${m.model}`,
+                      label: m.name ?? m.model,
+                      group: { name: p.provider, label: gLabel },
+                      ...(active ? { active: true } : {}),
+                    })
+                  }
+                }
+                return rows
+              },
+              onSelect: async (option, session) => {
+                const sid = session?.sessionId
+                if (option.id === '__open_dialog__') {
+                  store.openDialog(sid, null, 'orchestrator')
+                  return
+                }
+                const st = store.sessionStatus(sid)
+                const scopeKind = st.isBlank ? 'global' : 'session'
+                if (option.id === '__none__') {
+                  await store.update(sid, { role: 'orchestrator', clear: true, scope: scopeKind })
+                  return
+                }
+                const slash = option.id.indexOf('/')
+                if (slash <= 0) return
+                const provider = option.id.slice(0, slash)
+                const model = option.id.slice(slash + 1)
+                let defaultEffort
+                for (const p of st.providers ?? []) {
+                  if (p.provider !== provider) continue
+                  const hit = (p.models ?? []).find(m => m.model === model)
+                  if (hit?.defaultEffort) defaultEffort = hit.defaultEffort
+                }
+                await store.update(sid, {
+                  role: 'orchestrator',
+                  provider,
+                  model,
+                  ...(defaultEffort ? { reasoningEffort: defaultEffort } : {}),
+                  scope: scopeKind,
+                })
+              },
+            },
+          }), 'orchestrator-mode: /orchestrator command')
+        })
+      },
+    }
+  },
+})

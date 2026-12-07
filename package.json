@@ -1,0 +1,76 @@
+{
+  "name": "@fuyu1993/dsh-orchestrator-mode",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "DSH Orchestrator mode inspired by Antigravity's Orchestrator setting: a top-tier Orchestrator model plans, decides, and reviews while a faster, cheaper Executor model does the retrieval, editing, builds, and tests — high-quality output with fewer tokens.",
+  "license": "MIT",
+  "author": "fuyu1993",
+  "homepage": "https://github.com/fuyu1993/dsh-orchestrator-mode#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/fuyu1993/dsh-orchestrator-mode.git"
+  },
+  "bugs": {
+    "url": "https://github.com/fuyu1993/dsh-orchestrator-mode/issues"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "dsh-bundle",
+    "agent-preset",
+    "orchestrator",
+    "executor",
+    "antigravity",
+    "dual-model",
+    "quality-gate"
+  ],
+  "main": "./index.js",
+  "scripts": {
+    "test": "node --test",
+    "prepublishOnly": "node --test",
+    "release": "scripts/release.sh",
+    "release:check": "scripts/release.sh --dry-run"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./state": "./state.js",
+    "./ui": "./ui.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "README.md",
+    "LICENSE",
+    "index.js",
+    "state.js",
+    "ui.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg",
+    "package.json"
+  ],
+  "engines": {
+    "node": ">=22.14.0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "slots",
+        "@deepseek-ai/dsh-client-ui-conversation"
+      ]
+    }
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  }
+}

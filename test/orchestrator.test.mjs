@@ -1,0 +1,330 @@
+import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+process.env.DSH_HOME = mkdtempSync(join(tmpdir(), 'orch-mode-test-'))
+
+const { apply, inject: rootInject, parseReviewVerdict } = await import('../index.js')
+const { getLiveStatus, getTaskUsage, loadStore } = await import('../state.js')
+
+assert.deepEqual(rootInject, [])
+
+// 0. Unit tests for structured review verdict parsing & gate enforcement
+{
+  const passRes = parseReviewVerdict('```json\n{"verdict":"pass","summary":"All good","findings":[]}\n```')
+  assert.equal(passRes.ok, true)
+  assert.equal(passRes.verdict, 'pass')
+
+  // Even if model wrote "pass", a blocker/major forces fail
+  const forcedFail = parseReviewVerdict(JSON.stringify({
+    verdict: 'pass',
+    summary: 'Looks fine mostly',
+    findings: [{ severity: 'major', file: 'src/a.js', line: 12, problem: 'Missing error check', fix: 'Throw on invalid id' }],
+  }))
+  assert.equal(forcedFail.ok, true)
+  assert.equal(forcedFail.verdict, 'fail')
+
+  // Fail without findings synthesizes a major finding so the gate stays locked
+  const syntheticFail = parseReviewVerdict(JSON.stringify({ verdict: 'fail', summary: 'Broken build', findings: [] }))
+  assert.equal(syntheticFail.ok, true)
+  assert.equal(syntheticFail.verdict, 'fail')
+  assert.equal(syntheticFail.findings.length, 1)
+  assert.equal(syntheticFail.findings[0].severity, 'major')
+
+  // Minor-only normalizes to pass_with_notes
+  const notesRes = parseReviewVerdict(JSON.stringify({
+    verdict: 'pass',
+    summary: 'Works well',
+    findings: [{ severity: 'nit', problem: 'Typo in comment' }],
+  }))
+  assert.equal(notesRes.ok, true)
+  assert.equal(notesRes.verdict, 'pass_with_notes')
+
+  // Invalid JSON fails safely
+  const badRes = parseReviewVerdict('Looks good to me!')
+  assert.equal(badRes.ok, false)
+}
+
+// 1. Setup mocked Host ctx
+const tools = new Map()
+const handlers = new Map()
+
+let mockSupportsImages = false
+let nextLlmResponse = '**Goal & Constraints**\nBuild retry.\n\n**Execution Plan**\n1. Edit upload.ts\n2. Run tests'
+let lastStreamOptions
+let streamDelayMs = 0
+
+const ctx = {
+  tools: {
+    register: (definition) => { tools.set(definition.name, definition) },
+  },
+  get(name) {
+    if (name === 'systemPrompt') return { section: () => () => {} }
+    if (name === 'userQuestions') {
+      return {
+        askTimed: async () => ({ answers: [{ id: 'orchestrator-model', selected: ['TopTier · mock'], custom: undefined }] }),
+      }
+    }
+    if (name === 'llm') return ctx.llm
+    return undefined
+  },
+  effect(fn) { fn(); return () => {} },
+  inject(deps, fn) {
+    if (deps.includes('tools')) fn(ctx)
+  },
+  on(event, fn) {
+    if (!handlers.has(event)) handlers.set(event, [])
+    handlers.get(event).push(fn)
+    return () => {}
+  },
+}
+
+ctx.llm = {
+  listProviders: () => [{ id: 'mock', name: 'Mock' }],
+  listModels: async () => [
+    { id: 'top-tier', name: 'TopTier', inputModalities: ['text', 'image'] },
+    { id: 'fast-exec', name: 'FastExec' },
+  ],
+  resolveModelInfo: async (provider, model) => ({
+    provider,
+    id: model,
+    name: model,
+    context: { contextWindow: 64000 },
+    inputModalities: model === 'top-tier' ? ['text', 'image'] : ['text'],
+    reasoning: { efforts: [{ id: 'low' }, { id: 'high' }], defaultEffort: 'high' },
+  }),
+  prepareCall: async (config) => ({
+    config: { ...config, reasoningEffort: config.reasoningEffort ?? 'high' },
+    context: { contextWindow: 64000 },
+    inputModalities: mockSupportsImages ? ['text', 'image'] : ['text'],
+    stream: async function* (options) {
+      lastStreamOptions = options
+      if (streamDelayMs > 0) {
+        await new Promise((resolve, reject) => {
+          const timer = setTimeout(resolve, streamDelayMs)
+          options.signal?.addEventListener('abort', () => {
+            clearTimeout(timer)
+            reject(new Error('aborted'))
+          }, { once: true })
+        })
+      }
+      yield { type: 'text-delta', index: 0, text: nextLlmResponse }
+      yield { type: 'usage', usage: { inputTokens: 200, outputTokens: 60, cacheReadTokens: 100 } }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    },
+  }),
+}
+
+apply(ctx, { maxReviewRounds: 3 })
+
+for (const toolName of ['orchestrator_plan', 'orchestrator_decide', 'orchestrator_review', 'orchestrator_select', 'orchestrator_models']) {
+  assert.ok(tools.has(toolName), `missing tool ${toolName}`)
+}
+
+// Create a real temp git repo for ground-truth diff & fingerprint checks
+const repoDir = mkdtempSync(join(tmpdir(), 'orch-repo-'))
+execFileSync('git', ['init'], { cwd: repoDir })
+execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir })
+execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoDir })
+writeFileSync(join(repoDir, 'app.js'), 'export const add = (a, b) => a + b\n', 'utf8')
+execFileSync('git', ['add', '.'], { cwd: repoDir })
+execFileSync('git', ['commit', '-m', 'init'], { cwd: repoDir })
+
+const sampleImage = { attachmentId: 'sha256:1234', mediaType: 'image/png', width: 50, height: 50, bytes: 200 }
+
+const agent = {
+  id: 'session-orch-1',
+  steered: [],
+  steer(msg) { this.steered.push(msg) },
+  session: {
+    header: { id: 'session-orch-1', cwd: repoDir },
+    deriveMessages: () => ([
+      { role: 'system', content: [{ type: 'text', text: 'System prompt' }] },
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: 'Add subtract(a, b) to app.js and test it.' },
+          { type: 'image', attachment: sampleImage },
+        ],
+      },
+      {
+        role: 'assistant',
+        content: [
+          { type: 'text', text: 'Reading app.js now.' },
+          { type: 'tool-call', id: 'c1', name: 'read', arguments: '{"path":"app.js"}' },
+        ],
+      },
+      {
+        role: 'tool',
+        source: { callId: 'c1' },
+        content: [{ type: 'text', text: 'HUGE_FILE_DUMP_SHOULD_NOT_BE_REPLAYED_IN_FULL' }],
+      },
+    ]),
+  },
+}
+
+// 2. Select Orchestrator & Executor via orchestrator_select
+const selOrch = await tools.get('orchestrator_select').execute({
+  role: 'orchestrator',
+  provider: 'mock',
+  model: 'top-tier',
+  reasoningEffort: 'high',
+  scope: 'session',
+  userNamed: true,
+}, { agent, callId: 'sel-1' })
+assert.equal(selOrch.selection.model, 'top-tier')
+assert.equal(selOrch.scope, 'session')
+
+const selExec = await tools.get('orchestrator_select').execute({
+  role: 'executor',
+  provider: 'mock',
+  model: 'fast-exec',
+  reasoningEffort: 'low',
+  scope: 'global',
+  userNamed: true,
+}, { agent, callId: 'sel-2' })
+assert.equal(selExec.selection.model, 'fast-exec')
+assert.equal(loadStore().executorSelection.model, 'fast-exec')
+
+// 3. orchestrator_models reports both selections
+const modelsInfo = await tools.get('orchestrator_models').execute({}, { agent })
+assert.equal(modelsInfo.orchestrator.model, 'top-tier')
+assert.equal(modelsInfo.executor.model, 'fast-exec')
+
+// 4. orchestrator_plan sends compact digest (preserves user requirements, omits raw tool dump) + forwards images when supported
+mockSupportsImages = true
+const planOut = await tools.get('orchestrator_plan').execute({
+  summary: 'app.js exports add(a, b).',
+  relevantFiles: ['app.js'],
+  openQuestions: ['Keep named export?'],
+}, { agent })
+assert.equal(planOut.model, 'top-tier')
+assert.ok(planOut.plan.includes('Execution Plan'))
+const bodySent = lastStreamOptions.messages[0].content[0].text
+assert.ok(bodySent.includes('Add subtract(a, b) to app.js'))
+assert.ok(!bodySent.includes('HUGE_FILE_DUMP_SHOULD_NOT_BE_REPLAYED_IN_FULL'))
+assert.equal(lastStreamOptions.messages[0].content.some(c => c.type === 'image'), true)
+
+// 5. orchestrator_decide updates decisions
+nextLlmResponse = 'Keep named export `subtract` alongside `add`.'
+const decideOut = await tools.get('orchestrator_decide').execute({
+  question: 'Named export vs default export?',
+  options: ['Named export', 'Default export'],
+}, { agent })
+assert.ok(decideOut.decision.includes('Keep named export'))
+
+// 6. Read-only shell call must NOT dirty workspace or trigger review gate
+const runToolExec = handlers.get('tools/execute')[0]
+const runTurnStopping = handlers.get('agent/turn-stopping')[0]
+
+await runToolExec({ agent, name: 'bash', args: {} }, async () => ({ isError: false }))
+await runTurnStopping({ agent, turn: 1 })
+assert.equal(agent.steered.length, 0)
+
+// 7. File mutation marks workspace dirty -> turn-stopping steers with plugin:orchestrator-mode notice
+writeFileSync(join(repoDir, 'app.js'), 'export const add = (a, b) => a + b\nexport const subtract = (a, b) => a - b\n', 'utf8')
+await runToolExec({ agent, name: 'edit', args: {} }, async () => ({ isError: false }))
+await runTurnStopping({ agent, turn: 1 })
+assert.equal(agent.steered.length, 1)
+assert.equal(agent.steered[0].source.kind, 'plugin:orchestrator-mode')
+assert.equal(agent.steered[0].source.form, 'notice')
+
+// 8. orchestrator_review returning FAIL keeps quality gate locked across turn-stopping
+nextLlmResponse = JSON.stringify({
+  verdict: 'fail',
+  summary: 'Missing unit test for subtract.',
+  requirementChecks: [{ requirement: 'test it', status: 'missing', evidence: 'no test output' }],
+  findings: [{ severity: 'major', file: 'app.js', problem: 'No test covers subtract', fix: 'Add test and run node --test' }],
+})
+const failReview = await tools.get('orchestrator_review').execute({
+  summary: 'Added subtract',
+  verification: 'none yet',
+}, { agent })
+assert.equal(failReview.verdict, 'fail')
+assert.ok(lastStreamOptions.messages[0].content[0].text.includes('export const subtract'))
+
+await runTurnStopping({ agent, turn: 1 })
+assert.equal(agent.steered.length, 2)
+assert.ok(agent.steered[1].content[0].text.includes('No test covers subtract'))
+
+// 9. orchestrator_review returning PASS unlocks gate
+nextLlmResponse = JSON.stringify({
+  verdict: 'pass',
+  summary: 'All requirements satisfied and tested.',
+  requirementChecks: [{ requirement: 'subtract + test', status: 'satisfied', evidence: 'node --test passed' }],
+  findings: [],
+})
+const passReview = await tools.get('orchestrator_review').execute({
+  summary: 'Added subtract and test',
+  verification: 'node --test -> 2 passed',
+}, { agent })
+assert.equal(passReview.verdict, 'pass')
+assert.equal(getLiveStatus('session-orch-1').status, 'review_pass')
+
+await runTurnStopping({ agent, turn: 1 })
+assert.equal(agent.steered.length, 2) // no additional steer!
+
+// 10. Stall intervention on 2 consecutive tool failures
+const runPreStep = handlers.get('agent/pre-step')[0]
+await runToolExec({ agent, name: 'bash' }, async () => ({ isError: true }))
+await runToolExec({ agent, name: 'bash' }, async () => ({ isError: true }))
+nextLlmResponse = 'Check the export name in app.js before re-running.'
+const preStepDecision = await runPreStep({ agent, step: 5 }, async () => ({ kind: 'enter', messages: [] }))
+assert.equal(preStepDecision.messages.length, 1)
+assert.equal(preStepDecision.messages[0].source.kind, 'plugin:orchestrator-mode')
+assert.equal(preStepDecision.messages[0].source.form, 'notice')
+
+// 11. User message interrupts in-flight Orchestrator call
+streamDelayMs = 5000
+const onInbox = handlers.get('agent/inbox/inserted')[0]
+const pendingPlan = tools.get('orchestrator_plan').execute({ summary: 'slow call' }, { agent })
+setTimeout(() => {
+  onInbox({ agent, message: { role: 'user', source: { kind: 'user' } } })
+}, 30)
+const interrupted = await pendingPlan
+assert.equal(interrupted.interrupted, true)
+streamDelayMs = 0
+
+// 12. Task usage ledger tracked accurately
+const usage = getTaskUsage('session-orch-1')
+assert.ok(usage.calls >= 4)
+assert.ok(usage.input > 0)
+
+// 13. Non-git workspace mutation detection
+const nonGitDir = mkdtempSync(join(tmpdir(), 'orch-nongit-'))
+writeFileSync(join(nonGitDir, 'notes.txt'), 'v1', 'utf8')
+const nonGitAgent = {
+  id: 'session-nongit',
+  steered: [],
+  steer(msg) { this.steered.push(msg) },
+  session: { header: { id: 'session-nongit', cwd: nonGitDir }, deriveMessages: () => [] },
+}
+await tools.get('orchestrator_select').execute({
+  role: 'orchestrator',
+  provider: 'mock',
+  model: 'top-tier',
+  scope: 'session',
+  userNamed: true,
+}, { agent: nonGitAgent, callId: 'ng-sel' })
+await runToolExec({ agent: nonGitAgent, name: 'bash' }, async () => ({ isError: false }))
+await runTurnStopping({ agent: nonGitAgent, turn: 1 })
+assert.equal(nonGitAgent.steered.length, 0) // read-only bash did not change fs snapshot
+
+await runToolExec({ agent: nonGitAgent, name: 'bash' }, async () => {
+  writeFileSync(join(nonGitDir, 'notes.txt'), 'v2-changed', 'utf8')
+  return { isError: false }
+})
+await runTurnStopping({ agent: nonGitAgent, turn: 1 })
+assert.equal(nonGitAgent.steered.length, 1) // fs snapshot detected file change!
+
+// 14. Standard preset plugin inventory drift check against dsh-advisor-mode
+const orchPatch = readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8')
+const advPatch = readFileSync(new URL('../../dsh-advisor-mode/cordis.patch.yml', import.meta.url), 'utf8')
+const extractPluginNames = (yamlText) => [...yamlText.matchAll(/name:\s*['"]?(@deepseek-ai\/[^'"\s]+)['"]?/g)].map(m => m[1])
+const orchStdPlugins = extractPluginNames(orchPatch)
+const advStdPlugins = extractPluginNames(advPatch)
+assert.deepEqual(orchStdPlugins, advStdPlugins, 'Standard preset plugin inventory drifted from reference')
+
+console.log('orchestrator-mode tests passed')

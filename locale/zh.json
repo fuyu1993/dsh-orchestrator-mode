@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Orchestrator 模式",
+    "description": "参考 Antigravity Orchestrator 设置：顶尖 Orchestrator 模型负责规划任务、做出设计决策并审查最终结果（支持在模型菜单 Orchestrator 行中为单次对话单独指定），搭配更快、更实惠的执行器模型负责检索、编辑、构建与测试，用更少 Token 获得高质量输出。",
+    "detail": "docs/DETAIL.md"
+  }
+}

@@ -1,0 +1,97 @@
+# Publish @fuyu1993/dsh-orchestrator-mode to npm from a tag, using Trusted
+# Publishing (OIDC).
+#
+# The npm account uses "auth-and-writes" two-factor auth, so a local
+# `npm publish` demands a one-time password with a ~30 second lifetime. OIDC
+# removes the code entirely: the registry trusts this workflow, and the CLI
+# exchanges a short-lived token nobody has to relay.
+#
+# Ordering note: the local release script pushes main and the tag first, then
+# waits for this workflow to put the version on the registry, and only then
+# creates the GitHub release. The tag therefore reaches GitHub a few seconds
+# before the package reaches npm; a failed run is visible in the Actions tab
+# and safe to retry, because npm refuses a duplicate version.
+#
+# The pre-flight check below turns "already on the registry" into a green skip
+# instead of a red failure. That matters for the very first release of a new
+# package: npm only offers the Trusted Publisher settings page once the package
+# exists, so version 0.1.0 has to be published once from a machine with an
+# authenticated token. Every later tag publishes from here.
+#
+# Setup (one time, on npmjs.com): package → Settings → Trusted publishing →
+# GitHub Actions, with user `fuyu1993`, repository `dsh-orchestrator-mode`,
+# workflow `publish.yml`.
+name: publish
+
+on:
+  push:
+    tags:
+      - 'v*'
+  # A manual run re-publishes the current tag's version; the pre-flight check
+  # still refuses to overwrite anything already on the registry.
+  workflow_dispatch:
+
+permissions:
+  # Required for OIDC. Without it the CLI falls back to token auth and fails.
+  id-token: write
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+          registry-url: 'https://registry.npmjs.org'
+          # A cache would let a stale tarball into a release build.
+          package-manager-cache: false
+
+      # Trusted publishing needs npm >= 11.5.1; the runner's bundled npm is older.
+      # Pinned rather than @latest: this job holds id-token: write, so an unpinned
+      # install would let a compromised release run with publish rights.
+      - name: Use a current npm
+        run: npm install --global npm@12.2.3
+
+      # No install step: the plugin has no runtime dependencies and its tests use
+      # only Node builtins.
+      - name: Test
+        run: npm test
+
+      # The tag is the release's name, so a mismatch means the wrong commit is
+      # being published. Fail before publishing rather than after.
+      - name: Check the tag belongs to a commit on main
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          if [ "v$version" != "${GITHUB_REF_NAME}" ]; then
+            echo "tag ${GITHUB_REF_NAME} does not match package.json version ${version}" >&2
+            exit 1
+          fi
+          # A tag can point anywhere; the published release must at least be on the
+          # default branch, or a stray tag would ship an unmerged commit.
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "tagged commit is not on main; refusing to publish" >&2
+            exit 1
+          fi
+          echo "publishing $version from ${GITHUB_SHA}"
+
+      # A version already on the registry is not an error for a re-run or for the
+      # one release that had to be published by hand.
+      - name: Skip when the version is already published
+        id: published
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          name="$(node -p "require('./package.json').name")"
+          if npm view "${name}@${version}" version >/dev/null 2>&1; then
+            echo "already=true" >> "$GITHUB_OUTPUT"
+            echo "${name}@${version} is already on the registry; nothing to publish."
+          else
+            echo "already=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish
+        if: steps.published.outputs.already == 'false'
+        run: npm publish
