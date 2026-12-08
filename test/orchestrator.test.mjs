@@ -458,7 +458,33 @@ assert.ok(
   'both consecutive failures are sent',
 )
 
-// 19. The preset restates Standard's complete inventory, so an accidental edit to
+// 19. Orchestrator model metadata is resolved once per model through the shared
+// cache, and the model listing reuses the same bounded resolution path.
+const { cachedModelInfo, mapWithConcurrency } = await import('../model-catalogue.js')
+const infoCalls = []
+const infoLlm = {
+  resolveModelInfo: async (provider, model) => {
+    infoCalls.push(`${provider}/${model}`)
+    return await ctx.llm.resolveModelInfo(provider, model)
+  },
+}
+const firstInfo = await cachedModelInfo(infoLlm, 'mock-cache', 'probe-model')
+assert.equal(firstInfo.context.contextWindow, 64000)
+await cachedModelInfo(infoLlm, 'mock-cache', 'probe-model')
+assert.equal(infoCalls.length, 1, 'the cached metadata is reused')
+
+infoCalls.length = 0
+const resolved = await mapWithConcurrency([1, 2, 3, 4, 5, 6, 7, 8], 3, async (value) => {
+  await cachedModelInfo(infoLlm, 'mock-cache', 'probe-model')
+  return value
+})
+assert.deepEqual(resolved, [1, 2, 3, 4, 5, 6, 7, 8], 'order is preserved')
+assert.equal(infoCalls.length, 0, 'the concurrency pool also reads the cache')
+
+const modelsListing = await tools.get('orchestrator_models').execute({}, { agent })
+assert.ok(modelsListing.providers.some(provider => provider.models.some(model => model.model === 'top-tier')))
+
+// 20. The preset restates Standard's complete inventory, so an accidental edit to
 // that list is a behaviour change: the snapshot in test/standard-plugins.json is
 // the reference, and adding or dropping a plugin must update it deliberately.
 // (The snapshot is committed rather than read from a sibling checkout so the
@@ -471,7 +497,7 @@ const orchStdPlugins = extractPluginNames(orchPatch)
 const snapshot = JSON.parse(readFileSync(new URL('./standard-plugins.json', import.meta.url), 'utf8'))
 assert.deepEqual(orchStdPlugins, snapshot, 'Standard preset inventory changed; update test/standard-plugins.json if deliberate')
 
-// 20. The Orchestrator runtime is mounted inside the preset, never at Host level,
+// 21. The Orchestrator runtime is mounted inside the preset, never at Host level,
 // so no other mode gains these tools or lifecycle hooks.
 assert.ok(
   /\n\s+- id: orchestrator\n\s+name: '@fuyu1993\/dsh-orchestrator-mode'/.test(orchPatch),

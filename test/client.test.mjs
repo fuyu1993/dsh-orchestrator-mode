@@ -144,6 +144,17 @@ function renderDeep(el) {
   return el
 }
 
+function collectNodes(el, predicate, out = []) {
+  if (el === null || el === undefined || typeof el !== 'object') return out
+  if (Array.isArray(el)) {
+    for (const child of el) collectNodes(child, predicate, out)
+    return out
+  }
+  if (predicate(el)) out.push(el)
+  if (Array.isArray(el.children)) collectNodes(el.children, predicate, out)
+  return out
+}
+
 function findByClass(el, className) {
   if (el === null || el === undefined || typeof el !== 'object') return undefined
   if (Array.isArray(el)) {
@@ -250,6 +261,48 @@ for (const text of [
 ]) {
   assert.ok(gatedPreviewText.includes(text), `gated preview shows ${text}`)
 }
+
+// 1g. Seats are actionable, failed steps expand, and long plans stay expandable
+const openedSettings = []
+const seatPreview = renderDeep(orchestrationBody.component.preview({
+  active: true,
+  turn: 1,
+  seats: [{ role: 'planner', provider: 'mock', model: 'top-tier', name: 'TopTier', calls: 1 }],
+  steps: [
+    { id: 's1', seat: 'planner', tool: 'orchestrator_plan', brief: 'plan', state: 'DONE' },
+    { id: 's2', seat: 'executor', tool: 'bash', brief: 'npm test', state: 'ERROR', detail: 'ENOENT package.json' },
+    { id: 's3', seat: 'executor', tool: 'read', brief: 'a.js', state: 'DONE' },
+    { id: 's4', seat: 'executor', tool: 'read', brief: 'b.js', state: 'DONE' },
+    { id: 's5', seat: 'executor', tool: 'read', brief: 'c.js', state: 'DONE' },
+    { id: 's6', seat: 'executor', tool: 'read', brief: 'd.js', state: 'DONE' },
+    { id: 's7', seat: 'executor', tool: 'read', brief: 'e.js', state: 'DONE' },
+  ],
+  todos: [],
+}, { onOpenSettings: tab => openedSettings.push(tab) }))
+const seatEl = findByClass(seatPreview, 'dsh-orch-seat')
+seatEl.props.onClick()
+assert.deepEqual(openedSettings, ['orchestrator'], 'clicking the planner seat opens its settings tab')
+assert.equal(seatEl.props.role, 'button', 'a seat is a button')
+assert.equal(seatEl.props['data-clickable'], true)
+const stepEl = findByClass(seatPreview, 'dsh-orch-step')
+assert.equal(stepEl.props['data-clickable'], false, 'a clean step is not clickable')
+const failingStep = collectNodes(seatPreview, el => el?.props?.['data-state'] === 'ERROR')[0]
+assert.ok(failingStep, 'the failed step rendered')
+assert.equal(failingStep.props['data-clickable'], true)
+const filterButtons = collectNodes(
+  seatPreview,
+  el => typeof el?.props?.className === 'string' && el.props.className.includes('dsh-orch-filter'),
+)
+assert.ok(filterButtons.length >= 3, 'step filters render for long or failing flows')
+
+const longPlanPreview = renderDeep(orchestrationBody.component.preview({
+  active: true,
+  seats: [],
+  steps: [],
+  todos: [],
+  plan: { text: 'A'.repeat(260) },
+}))
+assert.ok(JSON.stringify(longPlanPreview).includes('展开完整计划'), 'a long single paragraph is expandable')
 
 // 2. /orchestrator command availability respects active preset and excludes subagents
 const cmd = commands.get('orchestrator')

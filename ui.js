@@ -15,20 +15,20 @@ import {
   getRuntimeDefaults,
   getSessionOrchestration,
   getTaskUsage,
+  getTurnPlannerUsage,
   loadStore,
   normalizeBoolean,
   resolveEffectiveConfig,
   subscribeLiveStatus,
   writeOrchestratorPreference,
 } from './state.js'
+import { MODEL_INFO_CONCURRENCY, cachedModelInfo, mapWithConcurrency } from './model-catalogue.js'
 
 export const name = 'orchestrator-mode-api'
 export const inject = ['webServer']
 
 const MAX_BODY = 16 * 1024
 const CATALOGUE_TTL_MS = 60_000
-const MODEL_INFO_TIMEOUT_MS = 2000
-const MODEL_INFO_CONCURRENCY = 6
 
 function isLoopback(req) {
   const address = req.socket?.remoteAddress ?? ''
@@ -94,39 +94,89 @@ function rootSessionIdOf(ctx, session) {
 }
 
 /**
+ * Fold one session event into the inspection state.
+ * Shared by the cold full scan and the incremental tail scan.
+ */
+function applyInspectionEvent(state, event) {
+  if (event?.type === 'agent-preset/selected') {
+    const value = event.data?.agentPreset
+    if (typeof value === 'string' && value.length > 0) state.preset = value
+    return
+  }
+  if (event?.type === 'model/selection') {
+    const value = event.data
+    if (value !== null && typeof value === 'object' && typeof value.model === 'string') {
+      state.sessionModel = {
+        ...(typeof value.provider === 'string' ? { provider: value.provider } : {}),
+        model: value.model,
+        ...(typeof value.reasoningEffort === 'string' && value.reasoningEffort.length > 0
+          ? { reasoningEffort: value.reasoningEffort }
+          : {}),
+      }
+    }
+    return
+  }
+  if (event?.type === 'user/message' || event?.type === 'turn/start' || event?.type === 'assistant/message') {
+    state.isBlank = false
+  }
+}
+
+// Incremental inspection state per session: `{ seq, key, preset, isBlank, sessionModel }`.
+// A `/state` poll usually arrives with a handful of new events; folding only that
+// tail keeps a long conversation from re-copying its whole log every few seconds.
+const inspectionStates = new Map()
+const INSPECTION_STATE_LIMIT = 100
+
+function rememberInspection(key, state) {
+  inspectionStates.set(key, state)
+  if (inspectionStates.size > INSPECTION_STATE_LIMIT) {
+    const oldest = inspectionStates.keys().next().value
+    if (oldest !== undefined && oldest !== key) inspectionStates.delete(oldest)
+  }
+  return state
+}
+
+/**
  * Inspect session events to determine the active preset, whether the conversation
  * has started (`isBlank`), and the session's live native Executor model (`model/selection`).
+ *
+ * Production Sessions expose `seq` + `eventAt`, so only the events appended since
+ * the previous call are read; a Session without them falls back to one snapshot.
  */
 function inspectSession(session) {
   if (session === undefined) return { preset: undefined, isBlank: true, sessionModel: undefined }
-  let preset = session.header?.agentPreset
-  let isBlank = true
-  let sessionModel
-  try {
-    const events = session.snapshotEvents()
-    for (const event of events) {
-      if (event.type === 'agent-preset/selected') {
-        const value = event.data?.agentPreset
-        if (typeof value === 'string' && value.length > 0) preset = value
-      } else if (event.type === 'model/selection') {
-        const value = event.data
-        if (value !== null && typeof value === 'object' && typeof value.model === 'string') {
-          sessionModel = {
-            ...(typeof value.provider === 'string' ? { provider: value.provider } : {}),
-            model: value.model,
-            ...(typeof value.reasoningEffort === 'string' && value.reasoningEffort.length > 0
-              ? { reasoningEffort: value.reasoningEffort }
-              : {}),
-          }
-        }
-      } else if (event.type === 'user/message' || event.type === 'turn/start' || event.type === 'assistant/message') {
-        isBlank = false
-      }
+  const key = sessionKeyOf(session)
+  const headerPreset = session.header?.agentPreset
+
+  if (typeof session.eventAt === 'function' && typeof session.seq === 'number') {
+    const seq = session.seq
+    const cached = key === undefined ? undefined : inspectionStates.get(key)
+    if (cached !== undefined && cached.seq === seq && cached.headerPreset === headerPreset) {
+      return { preset: cached.preset, isBlank: cached.isBlank, sessionModel: cached.sessionModel }
     }
+    const state = cached === undefined || cached.headerPreset !== headerPreset || cached.seq > seq
+      ? { seq: 0, preset: headerPreset, isBlank: true, sessionModel: undefined }
+      : { ...cached }
+    try {
+      for (let cursor = state.seq; cursor < seq; cursor += 1) {
+        applyInspectionEvent(state, session.eventAt(cursor))
+      }
+      state.seq = seq
+      if (key !== undefined) rememberInspection(key, { ...state, headerPreset })
+      return { preset: state.preset, isBlank: state.isBlank, sessionModel: state.sessionModel }
+    } catch {
+      // Fall through to the snapshot reader.
+    }
+  }
+
+  const state = { preset: headerPreset, isBlank: true, sessionModel: undefined }
+  try {
+    const events = typeof session.snapshotEvents === 'function' ? session.snapshotEvents() : []
+    for (const event of events) applyInspectionEvent(state, event)
   } catch {
     // Fall back to header only.
   }
-  return { preset, isBlank, sessionModel }
+  return { preset: state.preset, isBlank: state.isBlank, sessionModel: state.sessionModel }
 }
 
 // ---------------------------------------------------------------------------
@@ -507,12 +557,14 @@ function buildSteps(windowEvents, turnEnded) {
       state,
       ...(call.startedAt === undefined ? {} : { startedAt: call.startedAt }),
       ...(typeof result?.time === 'number' ? { endedAt: result.time } : {}),
+      // Failed steps carry their error text so the panel can expand them.
+      ...(failed ? { detail: clipText(oneLine(toolResultText(result.data?.message), 400), 400) } : {}),
     }
   })
   return steps.slice(-ORCH_STEP_LIMIT)
 }
 
-function turnUsage(windowEvents) {
+function turnUsage(windowEvents, structuredPlanner) {
   const planner = { calls: 0, inputTokens: 0, outputTokens: 0 }
   const executor = { calls: 0, inputTokens: 0, outputTokens: 0 }
   const callNames = new Map()
@@ -545,6 +597,18 @@ function turnUsage(windowEvents) {
         executor.outputTokens += typeof usage.outputTokens === 'number' ? usage.outputTokens : 0
       }
     }
+  }
+  // The runtime records every Orchestrator call (including automatic stall
+  // interventions, which have no tool call) against the turn it ran in. Prefer
+  // that structured bucket; fall back to the event text for older records.
+  const pref = structuredPlanner
+  if (pref !== undefined && pref !== null && typeof pref.calls === 'number' && pref.calls > 0) {
+    planner.calls = pref.calls
+    planner.inputTokens = pref.input ?? 0
+    planner.outputTokens = pref.output ?? 0
+    planner.cachedTokens = pref.cached ?? 0
+    planner.thinkingTokens = pref.thinking ?? 0
+    planner.durationMs = pref.durationMs ?? 0
   }
   return { planner, executor }
 }
@@ -751,55 +815,24 @@ export function apply(ctx) {
   let catalogueAt = 0
   let cataloguePromise
 
-  async function resolveModelInfoWithin(llm, providerId, modelId) {
-    const controller = new AbortController()
-    let timer
-    try {
-      return await Promise.race([
-        llm.resolveModelInfo(providerId, modelId, controller.signal),
-        new Promise((resolve) => {
-          timer = setTimeout(() => {
-            controller.abort()
-            resolve(undefined)
-          }, MODEL_INFO_TIMEOUT_MS)
-          timer.unref?.()
-        }),
-      ])
-    } catch {
-      return undefined
-    } finally {
-      clearTimeout(timer)
-    }
-  }
-
   async function enrichModels(llm, providerId, models) {
-    const out = new Array(models.length)
-    let cursor = 0
-    async function worker() {
-      while (cursor < models.length) {
-        const index = cursor
-        cursor += 1
-        const model = models[index]
-        const info = await resolveModelInfoWithin(llm, providerId, model.id)
-        const efforts = (info?.reasoning?.efforts ?? []).map(effort => effort.id)
-        const defaultEffort = info?.reasoning?.defaultEffort
-        const contextWindow = info?.context?.contextWindow
-        const modalities = info?.inputModalities ?? model.inputModalities
-        const supportsImages = Array.isArray(modalities) && modalities.includes('image')
-        out[index] = {
-          model: model.id,
-          name: model.name ?? model.id,
-          ...(model.description === undefined ? {} : { description: model.description }),
-          ...(efforts.length === 0 ? {} : { efforts }),
-          ...(defaultEffort === undefined ? {} : { defaultEffort }),
-          ...(contextWindow === undefined ? {} : { contextWindow }),
-          ...(supportsImages ? { supportsImages: true } : {}),
-        }
+    return await mapWithConcurrency(models, MODEL_INFO_CONCURRENCY, async (model) => {
+      const info = await cachedModelInfo(llm, providerId, model.id)
+      const efforts = (info?.reasoning?.efforts ?? []).map(effort => effort.id)
+      const defaultEffort = info?.reasoning?.defaultEffort
+      const contextWindow = info?.context?.contextWindow
+      const modalities = info?.inputModalities ?? model.inputModalities
+      const supportsImages = Array.isArray(modalities) && modalities.includes('image')
+      return {
+        model: model.id,
+        name: model.name ?? model.id,
+        ...(model.description === undefined ? {} : { description: model.description }),
+        ...(efforts.length === 0 ? {} : { efforts }),
+        ...(defaultEffort === undefined ? {} : { defaultEffort }),
+        ...(contextWindow === undefined ? {} : { contextWindow }),
+        ...(supportsImages ? { supportsImages: true } : {}),
       }
-    }
-    const workers = Array.from({ length: Math.min(MODEL_INFO_CONCURRENCY, models.length) }, () => worker())
-    await Promise.all(workers)
-    return out
+    })
   }
 
   async function readCatalogue(forceRefresh = false) {
@@ -943,7 +976,16 @@ export function apply(ctx) {
       const taskUsage = getTaskUsage(rootId)
 
       const window = latestTurnWindow(events)
-      const usage = turnUsage(window.events)
+      // The planner bucket may be keyed by the runtime's per-turn marker; the
+      // route knows the turn id, so try it first and fall back to the marker
+      // carried on the shared record.
+      const turnMarker = typeof record?.turnMarker === 'number' || typeof record?.turnMarker === 'string'
+        ? record.turnMarker
+        : window.turn
+      const structuredPlanner = getTurnPlannerUsage(rootId, turnMarker)
+        ?? getTurnPlannerUsage(rootId, window.turn)
+        ?? getTurnPlannerUsage(rootId, record?.turnMarker)
+      const usage = turnUsage(window.events, structuredPlanner)
       const seats = await buildSeats(ctx, effective, sessionModel, usage, live, window.open)
 
       let facts

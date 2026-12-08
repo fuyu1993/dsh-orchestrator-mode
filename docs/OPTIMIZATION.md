@@ -5,7 +5,7 @@
 
 本文档按优先级梳理当前版本中发现的边界问题、编排面板体验缺口、性能开销与协议进阶方向，每一项均附对应代码定位、改造方案与验收标准，可直接作为后续 `v0.2.1` / `v0.3.0` 的迭代清单。
 
-> **实现状态（2026-12-07）**：第一批 **P0 #1–#5 + P1 #6–#7** 已在当前工作区落地，并由 `node --test` 全量回归覆盖；其余条目（#8–#13）待后续批次。
+> **实现状态（2026-12-08）**：第一批 **P0 #1–#5 + P1 #6–#7** 随 `0.2.1` 发布；第二批 **P1 #8 + P2 #9–#11** 已完成并通过 `node --test`；其余条目（#12–#13）待第三批。
 
 ---
 
@@ -134,7 +134,7 @@
 
 ---
 
-### 8. 面板交互细节增强
+### 8. ✅ 面板交互细节增强
 
 - **位置**：`client.js`（`SeatRow` L1618、`PlanBlock` L1736、`StepRow` L1762、`OrchestrationPanelView` L1796）
 - **优化方案**：
@@ -147,7 +147,7 @@
 
 ## P2 · 性能与后端稳定性
 
-### 9. `/api/orchestrator-mode/state` 避免每次轮询全量扫描事件日志
+### 9. ✅ `/api/orchestrator-mode/state` 避免每次轮询全量扫描事件日志
 
 - **位置**：`ui.js`（`inspectSession` L100–L130、`/state` L732、`/select` L911）
 - **现状问题**：
@@ -159,7 +159,7 @@
 
 ---
 
-### 10. `orchestrator_models` 工具补齐并发限流与单模型超时
+### 10. ✅ `orchestrator_models` 工具补齐并发限流与单模型超时
 
 - **位置**：`index.js`（`orchestrator_models.execute`，约 L1698–L1738）
 - **现状问题**：
@@ -172,7 +172,7 @@
 
 ---
 
-### 11. 缓存 `contextWindow` 与按轮结构化统计规划者用量
+### 11. ✅ 缓存 `contextWindow` 与按轮结构化统计规划者用量
 
 - **位置**：`index.js`（`resolveContextBudget` L868–L875、`runOrchestrator` L840）、`state.js`、`ui.js`（`turnUsage` L451–L486）
 - **现状问题**：
@@ -219,7 +219,7 @@
 
 1. **第一批（`v0.2.1` 稳定性与面板补完）· 已完成**：P0 #1–#5 + P1 #6–#7  
    解决新建文件送审盲区、长会话模式回退、跨轮计数错位，并把已在内存里的 `decisions` / `findings` / `reviewGate` 和 SSE 实时刷新接入编排面板。
-2. **第二批（`v0.2.2` 性能与交互打磨）**：P1 #8 + P2 #9–#11  
+2. **第二批（`v0.2.2` 性能与交互打磨）· 已完成**：P1 #8 + P2 #9–#11  
    消除长会话轮询扫描开销、统一模型目录缓存与并发超时、增强面板交互（席位点击切换、步骤筛选与展开）。
 3. **第三批（`v0.3.0` 审查质量进阶）**：P3 #12–#13  
    优化大仓库 Diff 预算分配与结构化审查容错率。
@@ -237,3 +237,14 @@
 | #5 | `index.js`：`extractConversationDigest`、`agent/pre-step` | 兼容 `message.toolCallId`，保留最近 3 条连续工具错误并标注工具名 | `orchestrator.test.mjs` #18 |
 | #6 | `ui.js`：`normalizeRecordedFindings`、`reviewGateForSession`、`decisionsForSession`、`decisionsFromEvents`；`client.js`：审查/决策区块与闸门徽标 | 面板展示最近审查摘要、blocker/major 清单、闸门状态与设计决策；宿主重启后可由事件回放 | `ui.test.mjs` 1d、1e；`client.test.mjs` 1f |
 | #7 | `client.js`：`liveSignature` + `store.subscribe`、`store.retainEvents` | 面板可见时订阅本会话 SSE，Orchestrator 开始/结束时立即刷新（120ms 防抖） | 预览渲染回归 + 代码路径覆盖（事件通道无浏览器桩） |
+
+---
+
+## 第二批实现对照（2026-12-08）
+
+| 编号 | 主要落点 | 行为变化 | 回归测试 |
+| --- | --- | --- | --- |
+| #8 | `client.js`：`SeatRow`、`StepRow`、`PlanBlock`、步骤过滤、`OrchestrationPanelView`、设置弹窗 | 席位可点击打开对应角色设置；步骤较多或含失败时出现 `全部 / 规划者步骤 / 失败步骤` 过滤；失败步骤可展开报错摘要；单段长计划也有展开入口；弹窗支持 ←/→ 切 Tab | `client.test.mjs` 1g |
+| #9 | `ui.js`：`applyInspectionEvent`、`inspectSession`、`inspectionStates` | `/state` 轮询按 `seq` 只扫描新增事件，无变化时不读事件；冷启动仍整段扫描一次 | `ui.test.mjs` 1g |
+| #10 | 新增 `model-catalogue.js`；`ui.js` / `index.js` 复用 | 元信息 60s TTL 缓存 + 2s 超时 + 最多 6 并发；`orchestrator_models` 改为并发解析，慢 provider 不再串行阻塞 | `orchestrator.test.mjs` #19 |
+| #11 | `state.js`：`recordTurnPlannerUsage` / `getTurnPlannerUsage`；`index.js`：`runOrchestrator` 记录；`ui.js`：路由读取 | 规划者用量按轮结构化记录（含缓存、思考 Token、耗时），覆盖无工具调用的自动卡点介入；`contextWindow` 解析走共享缓存 | `ui.test.mjs` 1h；`orchestrator.test.mjs` #19 |

@@ -28,6 +28,7 @@ import { execFile } from 'node:child_process'
 import { readFileSync, readdirSync, statSync } from 'node:fs'
 import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { apply as applyOrchestratorUi } from './ui.js'
+import { cachedModelInfo, mapWithConcurrency, MODEL_INFO_CONCURRENCY } from './model-catalogue.js'
 import {
   DEFAULT_AUTO_STALL_INTERVENTION,
   DEFAULT_REQUIRE_REVIEW,
@@ -39,6 +40,7 @@ import {
   patchSessionOrchestration,
   preferenceStamp,
   recordOrchestratorUsage,
+  recordTurnPlannerUsage,
   resolveEffectiveConfig,
   routeLabel,
   setLiveStatus,
@@ -947,6 +949,10 @@ function applyOrchestratorPreset(ctx, config = {}) {
 
     const rootId = rootIdOf(agent)
     const state = stateOf(rootId)
+    // Keep the turn marker current before recording usage: a plan or decide can
+    // run before the first review of a turn, and the panel keys planner usage by
+    // this marker.
+    syncReviewTurn(state, conversationUserMessageCount(agent))
     const startedAt = Date.now()
 
     const publishLive = (extra = {}) => {
@@ -1066,6 +1072,10 @@ function applyOrchestratorPreset(ctx, config = {}) {
     const durationMs = Date.now() - callStarted
     const unavailable = failure !== undefined && answer.trim().length === 0
     recordOrchestratorUsage(state.usage, { kind, usage, durationMs, truncated, unavailable })
+    recordTurnPlannerUsage(rootId, state.turnMarker, { usage, durationMs })
+    if (rootId !== undefined && state.turnMarker !== undefined) {
+      patchSessionOrchestration(rootId, { turnMarker: state.turnMarker })
+    }
     setTaskUsage(rootId, state.usage)
     state.calls += 1
 
@@ -1096,8 +1106,10 @@ function applyOrchestratorPreset(ctx, config = {}) {
   async function resolveContextBudget(selection, signal) {
     let contextWindow = 128_000
     try {
-      const info = await describeRoute(selection, signal)
-      contextWindow = info.context?.contextWindow ?? contextWindow
+      // The shared cache keeps a repeated plan/decide/review sequence from
+      // paying one metadata round-trip before every single call.
+      const info = await cachedModelInfo(ctx.get('llm'), selection.provider, selection.model)
+      contextWindow = info?.context?.contextWindow ?? contextWindow
     } catch {}
     return Math.max(8_000, Math.floor((contextWindow - 8_000) * 0.72))
   }
@@ -1948,32 +1960,41 @@ function applyOrchestratorPreset(ctx, config = {}) {
     timeoutMs: 120 * 1000,
     async execute(_args, exec) {
       const routes = await loadCatalogue()
-      const providers = []
+      const byProvider = new Map()
       for (const route of routes) {
-        let p = providers.find(candidate => candidate.provider === route.provider)
-        if (p === undefined) {
-          p = { provider: route.provider, name: route.providerName, models: [] }
-          providers.push(p)
+        let entry = byProvider.get(route.provider)
+        if (entry === undefined) {
+          entry = { provider: route.provider, name: route.providerName, models: [], routes: [] }
+          byProvider.set(route.provider, entry)
         }
         if (route.error !== undefined) {
-          p.error = route.error
+          entry.error = route.error
           continue
         }
-        if (p.models.some(m => m.model === route.model)) continue
-        let metadata
-        try {
-          metadata = await ctx.get('llm').resolveModelInfo(route.provider, route.model, exec.signal)
-        } catch {}
-        const modalities = metadata?.inputModalities ?? route.inputModalities
-        const supportsImages = Array.isArray(modalities) && modalities.includes('image')
-        p.models.push({
-          model: route.model,
-          name: route.modelName,
-          ...(metadata?.reasoning?.efforts ? { efforts: effortIds(metadata) } : {}),
-          ...(metadata?.context ? { contextWindow: metadata.context.contextWindow } : {}),
-          ...(supportsImages ? { supportsImages: true } : {}),
-        })
+        if (entry.routes.some(candidate => candidate.model === route.model)) continue
+        entry.routes.push(route)
       }
+      const providers = [...byProvider.values()]
+      const llm = ctx.get('llm')
+      // Resolve providers in parallel and each provider's models through the
+      // same bounded pool the picker uses, so one slow route cannot stall the
+      // whole listing behind a serial loop.
+      await mapWithConcurrency(providers, 2, async (entry) => {
+        if (entry.error !== undefined || entry.routes.length === 0) return
+        entry.models = await mapWithConcurrency(entry.routes, MODEL_INFO_CONCURRENCY, async (route) => {
+          const metadata = await cachedModelInfo(llm, route.provider, route.model)
+          const modalities = metadata?.inputModalities ?? route.inputModalities
+          const supportsImages = Array.isArray(modalities) && modalities.includes('image')
+          return {
+            model: route.model,
+            name: route.modelName,
+            ...(metadata?.reasoning?.efforts ? { efforts: effortIds(metadata) } : {}),
+            ...(metadata?.context ? { contextWindow: metadata.context.contextWindow } : {}),
+            ...(supportsImages ? { supportsImages: true } : {}),
+          }
+        })
+      })
+      for (const entry of providers) delete entry.routes
       const effective = effectiveFor(exec.agent)
       const spend = usageLine(stateOf(effective.rootId).usage)
       return {

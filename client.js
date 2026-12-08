@@ -133,6 +133,7 @@ window.__ModuleLoader__.load({
           spendOutput: '输出',
           spendCached: '缓存',
           spendElapsed: '耗时',
+          thinkingLabel: '思考',
           cmdLabel: 'Orchestrator',
           cmdDesc: '为当前对话或默认配置指定 Orchestrator / 执行器模型',
           cmdAdvanced: '打开 Orchestrator & 执行器完整设置…',
@@ -183,6 +184,11 @@ window.__ModuleLoader__.load({
           checklistEmpty: '尚未创建检查清单（todo_write）。',
           stepsSection: '步骤流',
           stepsEmpty: '本轮还没有工具步骤。',
+          stepsAll: '全部',
+          stepsPlanner: '规划者步骤',
+          stepsFailed: '失败步骤',
+          stepsFilterEmpty: '没有符合条件的步骤。',
+          openSettings: '点击打开 Orchestrator / 执行器设置',
           stepActive: '进行中',
           stepError: '失败',
           stepCanceled: '已取消',
@@ -249,6 +255,7 @@ window.__ModuleLoader__.load({
           spendOutput: 'out',
           spendCached: 'cached',
           spendElapsed: 'took',
+          thinkingLabel: 'thinking',
           cmdLabel: 'Orchestrator',
           cmdDesc: 'Set Orchestrator / Executor models for this chat or globally',
           cmdAdvanced: 'Open Orchestrator & Executor settings…',
@@ -299,6 +306,11 @@ window.__ModuleLoader__.load({
           checklistEmpty: 'No checklist yet (todo_write).',
           stepsSection: 'Step flow',
           stepsEmpty: 'No tool steps this turn yet.',
+          stepsAll: 'All',
+          stepsPlanner: 'Planner steps',
+          stepsFailed: 'Failed steps',
+          stepsFilterEmpty: 'No steps match this filter.',
+          openSettings: 'Open the Orchestrator / Executor settings',
           stepActive: 'running',
           stepError: 'error',
           stepCanceled: 'canceled',
@@ -437,6 +449,9 @@ window.__ModuleLoader__.load({
       .dsh-orch-seat[data-role=planner]{border-left-color:var(--dsw-alias-state-business-primary,#2ea8fb)}
       .dsh-orch-seat[data-role=executor]{border-left-color:#10b981}
       .dsh-orch-seat[data-active=true]{box-shadow:0 0 0 1px color-mix(in srgb,var(--dsw-alias-state-business-primary,#2ea8fb) 35%,transparent)}
+      .dsh-orch-seat[data-clickable=true]{cursor:pointer}
+      .dsh-orch-seat[data-clickable=true]:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.1))}
+      .dsh-orch-seat[data-clickable=true]:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary,#2ea8fb);outline-offset:2px}
       .dsh-orch-seat-chip{display:inline-flex;align-items:center;height:16px;padding:0 6px;border-radius:8px;color:#fff;font-size:10px;font-weight:700;line-height:16px;white-space:nowrap;flex:none}
       .dsh-orch-seat-chip[data-role=planner]{background:var(--dsw-alias-state-business-primary,#2ea8fb)}
       .dsh-orch-seat-chip[data-role=executor]{background:#10b981}
@@ -477,7 +492,7 @@ window.__ModuleLoader__.load({
       .dsh-orch-todo[data-state=completed] .dsh-orch-todo-glyph{color:#10b981}
       .dsh-orch-todo-text{min-width:0;word-break:break-word}
 
-      .dsh-orch-step{display:flex;gap:6px;align-items:baseline;padding:3px 0;border-bottom:1px dashed var(--dsw-alias-border-l1,rgba(127,127,127,.12));min-width:0}
+      .dsh-orch-step{display:flex;flex-wrap:wrap;gap:6px;align-items:baseline;padding:3px 0;border-bottom:1px dashed var(--dsw-alias-border-l1,rgba(127,127,127,.12));min-width:0}
       .dsh-orch-step:last-child{border-bottom:0}
       .dsh-orch-step[data-state=CANCELED]{opacity:.55}
       .dsh-orch-step-dot{width:8px;flex:0 0 8px;text-align:center;font-weight:700}
@@ -485,6 +500,12 @@ window.__ModuleLoader__.load({
       .dsh-orch-step[data-seat=executor] .dsh-orch-step-dot{color:#10b981}
       .dsh-orch-step-tool{font-family:ui-monospace,monospace;font-size:11px;white-space:nowrap;color:var(--dsw-alias-label-primary,inherit);flex:none;max-width:46%;overflow:hidden;text-overflow:ellipsis}
       .dsh-orch-step[data-state=ERROR] .dsh-orch-step-tool{color:#dc2626}
+      .dsh-orch-step[data-clickable=true]{cursor:pointer}
+      .dsh-orch-step[data-clickable=true]:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.08))}
+      .dsh-orch-step-detail{flex-basis:100%;margin:2px 0 2px 14px;color:var(--dsw-alias-label-secondary,#666);font-size:11px;line-height:1.5;white-space:pre-wrap;word-break:break-word}
+      .dsh-orch-filters{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+      .dsh-orch-filter{border:1px solid var(--dsw-alias-border-l2,rgba(127,127,127,.28));background:transparent;color:inherit;border-radius:999px;padding:1px 8px;font:inherit;font-size:11px;cursor:pointer}
+      .dsh-orch-filter[aria-pressed=true]{border-color:var(--dsw-alias-state-business-primary,#2ea8fb);color:var(--dsw-alias-state-business-primary,#2ea8fb)}
       .dsh-orch-step-brief{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--dsw-alias-label-secondary,#666);font-size:11px}
       .dsh-orch-step-dur{flex:none;white-space:nowrap;color:var(--dsw-alias-label-tertiary,#888);font-size:11px}
       .dsh-orch-step-dur[data-live=true]{color:var(--dsw-alias-state-business-primary,#2ea8fb)}
@@ -974,6 +995,10 @@ window.__ModuleLoader__.load({
       const state = useOrchestratorSession(store, ctx, sessionId)
 
       const [roleTab, setRoleTab] = useState('orchestrator')
+      // Arrow-key switching needs the live tab value; the dialog's key handler
+      // is registered once per open, so it reads a ref instead of a stale closure.
+      const roleTabRef = useRef('orchestrator')
+      roleTabRef.current = roleTab
       const [query, setQuery] = useState('')
       const [busy, setBusy] = useState(false)
       const [error, setError] = useState(undefined)
@@ -999,6 +1024,12 @@ window.__ModuleLoader__.load({
           if (event.key === 'Escape') {
             event.preventDefault()
             store.closeDialog()
+            return
+          }
+          // Basic arrow-key navigation between the two role tabs.
+          if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+            event.preventDefault()
+            setRoleTab(roleTabRef.current === 'orchestrator' ? 'executor' : 'orchestrator')
           }
         }
         window.addEventListener('keydown', onKey)
@@ -1683,16 +1714,32 @@ window.__ModuleLoader__.load({
       return copy.gateNeedsReview
     }
 
-    function SeatRow({ seat }) {
+    function SeatRow({ seat, onOpen }) {
       const role = seat.role === 'planner' ? 'planner' : 'executor'
       const modelLabel = seat.disabled === true
         ? copy.seatDisabled
         : (seat.name ?? seat.model ?? copy.seatUnset)
       const hasTokens = typeof seat.inputTokens === 'number' || typeof seat.outputTokens === 'number'
+      const clickable = typeof onOpen === 'function'
       return h('div', {
         className: 'dsh-orch-seat',
         'data-role': role,
         'data-active': seat.active === true,
+        'data-clickable': clickable,
+        ...(clickable
+          ? {
+              role: 'button',
+              tabIndex: 0,
+              title: copy.openSettings,
+              onClick: () => onOpen(role === 'planner' ? 'orchestrator' : 'executor'),
+              onKeyDown: (event) => {
+                if (event?.key === 'Enter' || event?.key === ' ') {
+                  event.preventDefault?.()
+                  onOpen(role === 'planner' ? 'orchestrator' : 'executor')
+                }
+              },
+            }
+          : {}),
       }, [
         h('span', { className: 'dsh-orch-seat-chip', 'data-role': role, key: 'chip' },
           role === 'planner' ? copy.seatPlanner : copy.seatExecutor),
@@ -1804,9 +1851,12 @@ window.__ModuleLoader__.load({
     function PlanBlock({ text }) {
       const [open, setOpen] = useState(false)
       const lines = String(text).split(/\r?\n/)
+      // A two-paragraph plan can still overflow the clamped preview; offer the
+      // toggle for long text as well as for many lines.
+      const expandable = lines.length > 3 || String(text).length > 220
       return h(React.Fragment, null,
         h('div', { className: 'dsh-orch-plan', 'data-open': open }, renderPlanMarkdown(text)),
-        lines.length > 3
+        expandable
           ? h('button', {
               type: 'button',
               className: 'dsh-orch-plan-link',
@@ -1828,6 +1878,7 @@ window.__ModuleLoader__.load({
     }
 
     function StepRow({ step, now }) {
+      const [open, setOpen] = useState(false)
       const state = step.state === 'ACTIVE' || step.state === 'ERROR' || step.state === 'CANCELED'
         ? step.state
         : 'DONE'
@@ -1839,10 +1890,26 @@ window.__ModuleLoader__.load({
       const duration = typeof step.startedAt === 'number' && typeof endedAt === 'number'
         ? formatStepDuration(Math.max(0, endedAt - step.startedAt))
         : ''
+      const detail = typeof step.detail === 'string' && step.detail.length > 0 ? step.detail : undefined
       return h('div', {
         className: 'dsh-orch-step',
         'data-seat': step.seat === 'planner' ? 'planner' : 'executor',
         'data-state': state,
+        'data-clickable': detail !== undefined,
+        ...(detail === undefined
+          ? {}
+          : {
+              role: 'button',
+              tabIndex: 0,
+              'aria-expanded': open,
+              onClick: () => setOpen(value => !value),
+              onKeyDown: (event) => {
+                if (event?.key === 'Enter' || event?.key === ' ') {
+                  event.preventDefault?.()
+                  setOpen(value => !value)
+                }
+              },
+            }),
       }, [
         h('span', {
           className: 'dsh-orch-step-dot',
@@ -1857,6 +1924,9 @@ window.__ModuleLoader__.load({
               key: 'dur',
               'data-live': state === 'ACTIVE',
             }, duration)
+          : null,
+        open && detail !== undefined
+          ? h('div', { className: 'dsh-orch-step-detail', key: 'detail' }, detail)
           : null,
       ])
     }
@@ -1890,7 +1960,7 @@ window.__ModuleLoader__.load({
       ])
     }
 
-    function OrchestrationPanelView({ snapshot, now }) {
+    function OrchestrationPanelView({ snapshot, now, onOpenSettings }) {
       const seats = Array.isArray(snapshot?.seats)
         ? snapshot.seats.filter(seat => seat !== null && typeof seat === 'object')
         : []
@@ -1898,6 +1968,7 @@ window.__ModuleLoader__.load({
       const todos = Array.isArray(snapshot?.todos) ? snapshot.todos : []
       const plan = snapshot?.plan
       const review = snapshot?.review ?? undefined
+      const [stepFilter, setStepFilter] = useState('all')
       const reviewGate = typeof snapshot?.reviewGate === 'string' && snapshot.reviewGate.length > 0
         ? snapshot.reviewGate
         : undefined
@@ -1950,7 +2021,7 @@ window.__ModuleLoader__.load({
           h('b', { key: 'b' }, copy.seatsSection),
           h('span', { className: 'dsh-orch-sec-count', key: 'c' }, String(seats.length)),
         ]),
-        ...seats.map(seat => h(SeatRow, { key: seat.role, seat })),
+        ...seats.map(seat => h(SeatRow, { key: seat.role, seat, onOpen: onOpenSettings })),
       ])
 
       const planSection = h('section', { className: 'dsh-orch-sec', key: 'plan' }, [
@@ -2001,20 +2072,49 @@ window.__ModuleLoader__.load({
           : h('div', { className: 'dsh-orch-panel-status', key: 'empty', style: { padding: 0 } }, copy.checklistEmpty),
       ])
 
+      const visibleSteps = stepFilter === 'planner'
+        ? steps.filter(step => step.seat === 'planner')
+        : stepFilter === 'failed'
+          ? steps.filter(step => step.state === 'ERROR' || step.state === 'CANCELED')
+          : steps
+      const stepFilters = steps.length > 6 || steps.some(step => step.state === 'ERROR')
+        ? h('div', { className: 'dsh-orch-filters', key: 'filters' }, [
+            [['all', copy.stepsAll], ['planner', copy.stepsPlanner], ['failed', copy.stepsFailed]]
+              .map(([id, label]) => h('button', {
+                key: id,
+                type: 'button',
+                className: 'dsh-orch-filter',
+                'aria-pressed': stepFilter === id,
+                onClick: () => setStepFilter(id),
+              }, label)),
+          ])
+        : null
       const stepsSection = h('section', { className: 'dsh-orch-sec', key: 'steps' }, [
         h('div', { className: 'dsh-orch-sec-head', key: 'head' }, [
           h('b', { key: 'b' }, copy.stepsSection),
-          h('span', { className: 'dsh-orch-sec-count', key: 'c' }, String(steps.length)),
+          h('span', { className: 'dsh-orch-sec-count', key: 'c' }, String(visibleSteps.length)),
         ]),
-        steps.length > 0
-          ? steps.map(step => h(StepRow, { key: step.id, step, now }))
-          : h('div', { className: 'dsh-orch-panel-status', key: 'empty', style: { padding: 0 } }, copy.stepsEmpty),
+        stepFilters,
+        steps.length === 0
+          ? h('div', { className: 'dsh-orch-panel-status', key: 'empty', style: { padding: 0 } }, copy.stepsEmpty)
+          : visibleSteps.length === 0
+            ? h('div', { className: 'dsh-orch-panel-status', key: 'filtered', style: { padding: 0 } }, copy.stepsFilterEmpty)
+            : visibleSteps.map(step => h(StepRow, { key: step.id, step, now })),
       ])
 
       const usageBits = []
       const plannerUsage = snapshot?.usage?.planner
       if (plannerUsage !== undefined && plannerUsage !== null && (plannerUsage.calls > 0 || plannerUsage.inputTokens > 0 || plannerUsage.outputTokens > 0)) {
-        usageBits.push(`${copy.seatPlanner} ↑${formatTokenCount(plannerUsage.inputTokens)} ↓${formatTokenCount(plannerUsage.outputTokens)}`)
+        const cachedShare = typeof plannerUsage.cachedTokens === 'number' && plannerUsage.cachedTokens > 0 && plannerUsage.inputTokens > 0
+          ? ` (${Math.min(100, Math.round((plannerUsage.cachedTokens / plannerUsage.inputTokens) * 100))}% ${copy.spendCached})`
+          : ''
+        const thinking = typeof plannerUsage.thinkingTokens === 'number' && plannerUsage.thinkingTokens > 0
+          ? ` · ${formatTokenCount(plannerUsage.thinkingTokens)} ${copy.thinkingLabel}`
+          : ''
+        const elapsed = typeof plannerUsage.durationMs === 'number' && plannerUsage.durationMs > 0
+          ? ` · ${formatStepDuration(plannerUsage.durationMs)}`
+          : ''
+        usageBits.push(`${copy.seatPlanner} ↑${formatTokenCount(plannerUsage.inputTokens)}${cachedShare} ↓${formatTokenCount(plannerUsage.outputTokens)}${thinking}${elapsed}`)
       }
       const executorUsage = snapshot?.usage?.executor
       if (executorUsage !== undefined && executorUsage !== null && (executorUsage.calls > 0 || executorUsage.inputTokens > 0 || executorUsage.outputTokens > 0)) {
@@ -2079,7 +2179,9 @@ window.__ModuleLoader__.load({
           h('div', { key: 'hint', style: { marginTop: '4px' } }, copy.orchEmptyHint),
         ])
       }
-      return h(OrchestrationPanelView, { snapshot, now })
+      // Clicking a seat opens the dual-model settings on that role's tab.
+      const openSettings = (tab) => store.openDialog(sessionId, null, tab)
+      return h(OrchestrationPanelView, { snapshot, now, onOpenSettings: openSettings })
     }
 
     function OrchestrationTabTitle() {
@@ -2146,7 +2248,13 @@ window.__ModuleLoader__.load({
             visible: props.tab?.visible !== false,
           })
           // A deterministic snapshot render for tests and debugging without a live host.
-          Body.preview = snapshot => h(OrchestrationPanelView, { snapshot, now: Date.now() })
+          // A deterministic snapshot render for tests and debugging without a
+          // live host. `options.onOpenSettings` makes the seats actionable.
+          Body.preview = (snapshot, options) => h(OrchestrationPanelView, {
+            snapshot,
+            now: Date.now(),
+            onOpenSettings: options?.onOpenSettings,
+          })
           const offBody = ctx.slots.inject('sidebar.right.pane.tab', () => ctx.slots.register({
             name: 'sidebar.right.pane.tab',
             key: ORCH_TAB_ID,

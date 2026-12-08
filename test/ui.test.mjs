@@ -9,6 +9,7 @@ const { apply } = await import('../ui.js')
 const {
   clearSessionOrchestration,
   patchSessionOrchestration,
+  recordTurnPlannerUsage,
   setLiveStatus,
   setTaskUsage,
 } = await import('../state.js')
@@ -138,6 +139,21 @@ sessions.set('session-events-only', {
   ],
 })
 sessions.set('session-other', { header: { id: 'session-other', agentPreset: 'standard' }, snapshotEvents: () => [] })
+
+// A Session that exposes the production tail API; `eventAt` counts calls so the
+// incremental inspection can be verified to read only the appended range.
+const liveEvents = [
+  { seq: 0, time: 10, type: 'agent-preset/selected', data: { agentPreset: 'orchestrator' } },
+  { seq: 1, time: 11, type: 'user/message', data: { id: 'u1' } },
+  { seq: 2, time: 12, type: 'model/selection', data: { provider: 'mock', model: 'fast-exec' } },
+]
+let liveEventReads = 0
+const liveSession = {
+  header: { id: 'session-live', agentPreset: 'standard' },
+  seq: liveEvents.length,
+  eventAt(index) { liveEventReads += 1; return liveEvents[index] },
+}
+sessions.set('session-live', liveSession)
 sessions.set('session-projected', {
   header: { id: 'session-projected', agentPreset: 'orchestrator' },
   snapshotEvents: () => [
@@ -438,6 +454,38 @@ assert.equal(stateSwitched.json.active, true)
 const stateSub = await call('/api/orchestrator-mode/state', request({ url: '/api/orchestrator-mode/state?sessionId=session-sub' }))
 assert.equal(stateSub.json.active, false)
 assert.equal(stateSub.json.isSubagent, true)
+
+// 1g. The /state route scans only appended events on repeated polls
+const stateLive1 = await call('/api/orchestrator-mode/state', request({ url: '/api/orchestrator-mode/state?sessionId=session-live&providers=0' }))
+assert.equal(stateLive1.json.active, true)
+assert.equal(stateLive1.json.isBlank, false)
+assert.equal(stateLive1.json.sessionModel.model, 'fast-exec')
+const firstReads = liveEventReads
+assert.equal(firstReads, liveEvents.length, 'the cold scan reads the whole log once')
+
+const stateLive2 = await call('/api/orchestrator-mode/state', request({ url: '/api/orchestrator-mode/state?sessionId=session-live&providers=0' }))
+assert.equal(stateLive2.json.active, true)
+assert.equal(liveEventReads, firstReads, 'an unchanged session reads no events')
+
+liveEvents.push({ seq: 3, time: 13, type: 'turn/start', data: { turn: 2 } })
+liveSession.seq = liveEvents.length
+const stateLive3 = await call('/api/orchestrator-mode/state', request({ url: '/api/orchestrator-mode/state?sessionId=session-live&providers=0' }))
+assert.equal(stateLive3.json.active, true)
+assert.equal(liveEventReads, firstReads + 1, 'only the appended event is read')
+
+// 1h. Structured per-turn planner usage wins over the tool-text fallback
+recordTurnPlannerUsage('session-live', 2, {
+  usage: { inputTokens: 900, outputTokens: 120, cacheReadTokens: 400, reasoningTokens: 60 },
+  durationMs: 1500,
+})
+const usageLive = await call('/api/orchestrator-mode/orchestration', request({
+  url: '/api/orchestrator-mode/orchestration?sessionId=session-live',
+}))
+assert.equal(usageLive.status, 200)
+assert.equal(usageLive.json.usage.planner.calls, 1)
+assert.equal(usageLive.json.usage.planner.inputTokens, 900)
+assert.equal(usageLive.json.usage.planner.cachedTokens, 400)
+assert.equal(usageLive.json.usage.planner.thinkingTokens, 60)
 
 // 2. Security guards: loopback + same-origin
 const nonLoopback = await call('/api/orchestrator-mode/state', request({ remote: '10.0.0.5' }))

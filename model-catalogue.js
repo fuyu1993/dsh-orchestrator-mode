@@ -1,0 +1,102 @@
+/*
+ * Orchestrator mode — shared model discovery helpers.
+ *
+ * Both halves of the plugin need model metadata: the Host routes (`ui.js`)
+ * build the model picker catalogue, and the preset runtime (`index.js`) prints
+ * `orchestrator_models`. Resolving metadata is a network round-trip per model,
+ * so the logic lives here once: a small TTL cache, a bounded concurrency pool
+ * and a per-model timeout keep a slow provider from stalling either side.
+ *
+ * @module dsh-orchestrator-mode/model-catalogue
+ */
+
+export const MODEL_INFO_TIMEOUT_MS = 2_000
+export const MODEL_INFO_CONCURRENCY = 6
+
+const INFO_CACHE_TTL_MS = 60_000
+// A failed lookup is cached only briefly: a provider coming back should be
+// retried soon, while repeated calls in one turn must not hammer it.
+const INFO_CACHE_FAILURE_TTL_MS = 10_000
+const INFO_CACHE_LIMIT = 200
+
+/** Last resolved metadata per `provider\0model`, with its own TTL. */
+const infoCache = new Map()
+
+/**
+ * Resolve one model's metadata, bounded by `timeoutMs`.
+ *
+ * The abort signal is only used to cancel the Host call; a timeout resolves
+ * `undefined` instead of throwing, because callers treat missing metadata as
+ * "unknown" rather than a hard failure.
+ */
+export async function resolveModelInfoWithin(llm, providerId, modelId, timeoutMs = MODEL_INFO_TIMEOUT_MS) {
+  if (llm === undefined || typeof llm.resolveModelInfo !== 'function') return undefined
+  const controller = new AbortController()
+  let timer
+  try {
+    return await Promise.race([
+      llm.resolveModelInfo(providerId, modelId, controller.signal),
+      new Promise((resolve) => {
+        timer = setTimeout(() => {
+          controller.abort()
+          resolve(undefined)
+        }, timeoutMs)
+        timer.unref?.()
+      }),
+    ])
+  } catch {
+    return undefined
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/** Resolve one model's metadata through the shared TTL cache. */
+export async function cachedModelInfo(llm, providerId, modelId, timeoutMs = MODEL_INFO_TIMEOUT_MS) {
+  const key = `${providerId}\u0000${modelId}`
+  const hit = infoCache.get(key)
+  if (hit !== undefined && Date.now() - hit.at < hit.ttl) return hit.value
+  const value = await resolveModelInfoWithin(llm, providerId, modelId, timeoutMs)
+  infoCache.set(key, {
+    at: Date.now(),
+    value,
+    ttl: value === undefined ? INFO_CACHE_FAILURE_TTL_MS : INFO_CACHE_TTL_MS,
+  })
+  if (infoCache.size > INFO_CACHE_LIMIT) {
+    const oldest = infoCache.keys().next().value
+    if (oldest !== undefined && oldest !== key) infoCache.delete(oldest)
+  }
+  return value
+}
+
+/** Run `worker` over `items` with at most `limit` in flight, preserving order. */
+export async function mapWithConcurrency(items, limit, worker) {
+  const list = Array.isArray(items) ? items : []
+  if (list.length === 0) return []
+  const requested = Number.isInteger(limit) && limit > 0 ? limit : MODEL_INFO_CONCURRENCY
+  const concurrency = Math.min(requested, list.length)
+  const out = new Array(list.length)
+  let cursor = 0
+  async function runner() {
+    while (cursor < list.length) {
+      const index = cursor
+      cursor += 1
+      out[index] = await worker(list[index], index)
+    }
+  }
+  await Promise.all(Array.from({ length: concurrency }, () => runner()))
+  return out
+}
+
+/**
+ * List one provider's models and resolve each model's metadata concurrently.
+ * Throws when `listModels` itself fails; missing metadata stays `undefined`.
+ */
+export async function describeProviderModels(llm, providerId, options = {}) {
+  const models = await llm.listModels(providerId)
+  const described = await mapWithConcurrency(models, options.concurrency ?? MODEL_INFO_CONCURRENCY, async (model) => ({
+    model,
+    info: await cachedModelInfo(llm, providerId, model.id, options.timeoutMs),
+  }))
+  return described
+}

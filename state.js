@@ -455,3 +455,60 @@ export function emptyUsage() {
     truncated: 0,
   }
 }
+
+// ---------------------------------------------------------------------------
+// Per-turn planner usage (structured, so the panel does not re-parse tool text)
+// ---------------------------------------------------------------------------
+//
+// The panel used to count planner tokens by regexing `usage:` out of each
+// `tool/result` render. That missed automatic stall interventions (no tool call)
+// and lost cached / reasoning tokens. `index.js` now records every Orchestrator
+// call against the turn it happened in, keyed by a marker that is stable while
+// the turn is open, and the host route reads the matching bucket.
+
+const TURN_USAGE_KEY = Symbol.for('dsh-orchestrator-mode.turn-usage')
+const MAX_TRACKED_TURNS = 400
+
+function turnUsageMap() {
+  if (globalThis[TURN_USAGE_KEY] === undefined) globalThis[TURN_USAGE_KEY] = new Map()
+  return globalThis[TURN_USAGE_KEY]
+}
+
+function usageKeyOf(sessionId, marker) {
+  return `${sessionId}\u0000${String(marker)}`
+}
+
+function emptyPlannerTurnUsage() {
+  return { calls: 0, input: 0, output: 0, cached: 0, thinking: 0, durationMs: 0 }
+}
+
+/** Record one Orchestrator call against the current turn of a session. */
+export function recordTurnPlannerUsage(sessionId, marker, call) {
+  if (typeof sessionId !== 'string' || sessionId.length === 0) return undefined
+  if (marker === undefined || marker === null) return undefined
+  if (typeof call !== 'object' || call === null) return undefined
+  const map = turnUsageMap()
+  const key = usageKeyOf(sessionId, marker)
+  const usage = map.get(key) ?? emptyPlannerTurnUsage()
+  const tokens = call.usage ?? {}
+  const num = value => (typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.round(value) : 0)
+  usage.calls += 1
+  usage.input += num(tokens.inputTokens)
+  usage.output += num(tokens.outputTokens)
+  usage.cached += num(tokens.cacheReadTokens)
+  usage.thinking += num(tokens.reasoningTokens)
+  usage.durationMs += num(call.durationMs)
+  map.set(key, usage)
+  if (map.size > MAX_TRACKED_TURNS) {
+    const oldest = map.keys().next().value
+    if (oldest !== undefined && oldest !== key) map.delete(oldest)
+  }
+  return usage
+}
+
+/** The planner usage recorded for one turn, or undefined when nothing ran. */
+export function getTurnPlannerUsage(sessionId, marker) {
+  if (typeof sessionId !== 'string' || sessionId.length === 0) return undefined
+  if (marker === undefined || marker === null) return undefined
+  return turnUsageMap().get(usageKeyOf(sessionId, marker))
+}
