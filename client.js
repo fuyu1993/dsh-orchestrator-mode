@@ -160,13 +160,13 @@ window.__ModuleLoader__.load({
           orchOpen: '编排',
           orchOpenTitle: '打开编排面板：规划者/执行者席位、计划、检查清单与步骤流',
           orchTab: '编排',
-          orchGuideDesc: '查看规划者/执行者席位、计划、检查清单与步骤流',
           orchLoading: '正在读取编排状态…',
           orchEmpty: '本轮还没有编排数据。',
           orchEmptyHint: '用 Orchestrator 模型发起一轮对话后，这里会显示规划者/执行者席位、计划、检查清单与步骤流。',
           orchUnavailable: '读取编排状态失败：当前宿主没有提供编排数据接口。这通常是插件已更新但 DSH 仍运行旧版本，请重启 DSH 后重试。',
           orchRetry: '重试',
           orchNoSession: '没有会话上下文。',
+          orchInactiveMode: '编排面板仅在 Orchestrator 模式下可用。',
           seatPlanner: '规划者',
           seatExecutor: '执行者',
           seatUnset: '未选择',
@@ -282,13 +282,13 @@ window.__ModuleLoader__.load({
           orchOpen: 'Orchestration',
           orchOpenTitle: 'Open the orchestration panel: planner/executor seats, plan, checklist and step flow',
           orchTab: 'Orchestration',
-          orchGuideDesc: 'Planner/executor seats, plan, checklist and step flow',
           orchLoading: 'Loading orchestration…',
           orchEmpty: 'No orchestration data this turn yet.',
           orchEmptyHint: 'Start a turn with an Orchestrator model and this page shows the planner/executor seats, plan, checklist and step flow.',
           orchUnavailable: 'Could not read orchestration state: this host does not serve the orchestration route. This usually means the plugin was updated while DSH is still running an older host build; restart DSH and retry.',
           orchRetry: 'Retry',
           orchNoSession: 'No session context.',
+          orchInactiveMode: 'The orchestration panel is only available in Orchestrator mode.',
           seatPlanner: 'Planner',
           seatExecutor: 'Executor',
           seatUnset: 'Not set',
@@ -734,6 +734,8 @@ window.__ModuleLoader__.load({
           active,
           isBlank,
           isSubagent: subagent,
+          // Whether `active` reflects a real preset rather than "not fetched yet".
+          presetKnown: typeof reactivePreset === 'string',
           ready: fetched !== undefined,
         }
       }
@@ -2137,13 +2139,23 @@ window.__ModuleLoader__.load({
         header, seatsSection, planSection, reviewSection, decisionsSection, checklistSection, stepsSection, footer)
     }
 
-    function OrchestrationPage({ store, ctx, sessionId, visible }) {
-      const data = useOrchestrationSnapshot(sessionId, visible, store)
+    function OrchestrationPage({ store, ctx, sessionId, visible, tab }) {
+      // The panel is an Orchestrator-mode surface. A session whose preset is
+      // known to be something else never polls, and a tab left behind by a mode
+      // switch closes itself instead of showing stale orchestration data.
+      const status = store.sessionStatus(sessionId)
+      const knownInactive = typeof sessionId === 'string' && sessionId.length > 0
+        && status.presetKnown === true && status.active === false
+      const data = useOrchestrationSnapshot(sessionId, knownInactive ? false : visible, store)
       const snapshot = data.current ? data.snapshot : undefined
+      const snapshotInactive = data.loaded === true && data.current === true
+        && snapshot !== null && snapshot !== undefined && snapshot.active === false
+      const inactive = knownInactive || snapshotInactive
       const live = snapshot?.live?.status === 'running'
       const turnOpen = snapshot?.turnOpen === true
       const activeSteps = Array.isArray(snapshot?.steps) && snapshot.steps.some(step => step.state === 'ACTIVE')
       const [now, setNow] = useState(() => Date.now())
+      const closedRef = useRef(false)
 
       useEffect(() => {
         if (!live && !turnOpen && !activeSteps) return () => {}
@@ -2155,11 +2167,23 @@ window.__ModuleLoader__.load({
       // Keep the per-session SSE channel open while this page is visible, so
       // the snapshot hook above receives live Orchestrator updates.
       useEffect(() => {
+        if (inactive) return () => {}
         if (store === undefined || typeof store.retainEvents !== 'function') return () => {}
         if (typeof sessionId !== 'string' || sessionId.length === 0 || visible === false) return () => {}
         return store.retainEvents(sessionId)
-      }, [store, sessionId, visible])
+      }, [store, sessionId, visible, inactive])
 
+      useEffect(() => {
+        if (!inactive || closedRef.current) return () => {}
+        closedRef.current = true
+        const close = tab?.actions?.close
+        if (typeof close === 'function') close()
+        return () => {}
+      }, [inactive, tab])
+
+      if (inactive) {
+        return h('div', { className: 'dsh-orch-panel-status' }, copy.orchInactiveMode)
+      }
       if (typeof sessionId !== 'string' || sessionId.length === 0) {
         return h('div', { className: 'dsh-orch-panel-status' }, copy.orchNoSession)
       }
@@ -2234,20 +2258,18 @@ window.__ModuleLoader__.load({
             id: ORCH_TAB_ID,
             kind: ORCH_TAB_KIND,
             title: () => copy.orchTab,
-            guide: [{
-              id: 'orchestration',
-              order: 80,
-              title: () => copy.orchTab,
-              description: () => copy.orchGuideDesc,
-            }],
+            // No guide entry: the right-Sidebar guide is global (not per
+            // session), so listing the panel there advertised it in every mode.
+            // Orchestrator-only entries (`◈ 编排`, the settings button and the
+            // `/orchestrator` command) open it instead.
           }))
           const Body = props => h(OrchestrationPage, {
             store,
             ctx,
             sessionId: props.sessionId,
             visible: props.tab?.visible !== false,
+            tab: props.tab,
           })
-          // A deterministic snapshot render for tests and debugging without a live host.
           // A deterministic snapshot render for tests and debugging without a
           // live host. `options.onOpenSettings` makes the seats actionable.
           Body.preview = (snapshot, options) => h(OrchestrationPanelView, {

@@ -183,7 +183,9 @@ assert.ok(commands.has('orchestrator'))
 const orchestrationTab = sidebarTabRegistrations.find(definition => definition.kind === 'orchestrator-mode/orchestration')
 assert.ok(orchestrationTab)
 assert.equal(orchestrationTab.id, '@fuyu1993/dsh-orchestrator-mode/orchestration')
-assert.equal(orchestrationTab.guide[0].id, 'orchestration')
+// The right-Sidebar guide is global, so the panel must not advertise itself
+// there; Orchestrator-only entries open it instead.
+assert.equal(orchestrationTab.guide, undefined, 'the panel stays out of the global guide')
 const orchestrationBody = findSlot('sidebar.right.pane.tab', '@fuyu1993/dsh-orchestrator-mode/orchestration')
 const orchestrationTitle = findSlot('sidebar.right.pane.tab.title', '@fuyu1993/dsh-orchestrator-mode/orchestration')
 assert.ok(orchestrationBody)
@@ -196,6 +198,16 @@ const entryButton = findByClass(headerTree, 'dsh-orch-pill-compact')
 assert.ok(entryButton, 'header orchestration entry button renders')
 entryButton.props.onClick()
 assert.deepEqual(openedTabs, ['orchestrator-mode/orchestration'])
+
+// 1d0. A standard-mode session gets no panel: it says so instead of loading
+const standardPanel = renderDeep(orchestrationBody.component({
+  sessionId: 'std-1',
+  tab: { visible: true, actions: { close: () => {} } },
+}))
+assert.ok(
+  JSON.stringify(standardPanel).includes('仅在 Orchestrator 模式下可用'),
+  'a non-Orchestrator session is refused',
+)
 
 // 1d. The panel body renders its loading state without the host route yet
 const panelTree = renderDeep(orchestrationBody.component({ sessionId: 'active-orch' }))
