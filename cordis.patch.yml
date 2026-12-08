@@ -164,3 +164,4 @@
               timeoutSeconds: 300
               diffMaxChars: 28000
               outputMaxChars: 14000
+              incrementalReview: true

@@ -350,6 +350,7 @@ function syncReviewTurn(state, marker) {
   state.nudges = 0
   state.lastFindings = []
   state.touchedFiles?.clear()
+  state.reviewEvidence = undefined
 }
 
 /**
@@ -469,6 +470,9 @@ function applyOrchestratorPreset(ctx, config = {}) {
   const maxNudges = Number.isInteger(config.maxNudges) && config.maxNudges >= 0 ? config.maxNudges : 2
   const diffMaxChars = Number.isInteger(config.diffMaxChars) && config.diffMaxChars > 0 ? config.diffMaxChars : 28000
   const outputMaxChars = Number.isInteger(config.outputMaxChars) && config.outputMaxChars > 0 ? config.outputMaxChars : 14000
+  // Re-reviews send only what changed since the previous review. Set false to
+  // always send the complete diff (for example when debugging the reviewer).
+  const incrementalReview = config.incrementalReview !== false
 
   const configDefaults = {
     selection: normalizeSelection(
@@ -517,6 +521,7 @@ function applyOrchestratorPreset(ctx, config = {}) {
         turnMarker: undefined,
         touchedFiles: new Set(),
         lastFindings: [],
+        reviewEvidence: undefined,
         lastUnavailable: false,
         nudges: 0,
         declined: false,
@@ -866,7 +871,7 @@ function applyOrchestratorPreset(ctx, config = {}) {
       paths.sort((a, b) => rank(a) - rank(b))
     }
 
-    const blocks = []
+    const blocks = new Map()
     let used = 0
     for (const path of paths.slice(0, UNTRACKED_MAX_FILES)) {
       let buffer
@@ -884,13 +889,16 @@ function applyOrchestratorPreset(ctx, config = {}) {
       if (remaining < header.length + 120) break
       const body = clip(buffer.toString('utf8'), Math.min(UNTRACKED_FILE_MAX_BYTES, remaining - header.length - 1))
       const block = `${header}\n${body}`
-      blocks.push(block)
+      blocks.set(path, block)
       used += block.length + 1
       if (used >= charBudget) break
     }
-    if (blocks.length === 0) return undefined
-    const omitted = paths.length - blocks.length
-    return `${blocks.join('\n')}${omitted > 0 ? `\n…[${omitted} more untracked file(s) omitted]` : ''}`
+    if (blocks.size === 0) return undefined
+    const omitted = paths.length - blocks.size
+    return {
+      text: `${[...blocks.values()].join('\n')}${omitted > 0 ? `\n…[${omitted} more untracked file(s) omitted]` : ''}`,
+      blocks,
+    }
   }
 
   /** Resolve one caller-supplied screenshot path, refusing paths outside `cwd`. */
@@ -1014,17 +1022,28 @@ function applyOrchestratorPreset(ctx, config = {}) {
     return { diff: `${kept.join('')}${suffix}`, omitted }
   }
 
+  /** The repository path a `diff --git` chunk belongs to. */
+  function diffChunkPath(chunk) {
+    const header = chunk.split('\n', 1)[0] ?? ''
+    const match = header.match(/^diff --git a\/.+ b\/(.+)$/)
+    return match?.[1] ?? ''
+  }
+
   async function collectRepositoryEvidence(cwd, signal, charBudget = diffMaxChars, priority) {
     if (typeof cwd !== 'string' || cwd.length === 0) return undefined
     const status = await runGit(['status', '--porcelain', '-uall'], cwd, signal)
     if (status === undefined) {
       const files = snapshotNonGitTree(cwd, 120)
       if (files.length === 0) return undefined
-      return [
-        '[workspace snapshot collected by runtime (non-git directory)]',
-        'Files (path:bytes:mtimeMs):',
-        ...files.map(line => `  ${line}`),
-      ].join('\n')
+      return {
+        text: [
+          '[workspace snapshot collected by runtime (non-git directory)]',
+          'Files (path:bytes:mtimeMs):',
+          ...files.map(line => `  ${line}`),
+        ].join('\n'),
+        chunks: new Map(),
+        untracked: new Map(),
+      }
     }
 
     const head = await runGit(['rev-parse', '--verify', 'HEAD'], cwd, signal)
@@ -1067,7 +1086,91 @@ function applyOrchestratorPreset(ctx, config = {}) {
         '',
         'Untracked new files (full contents; `git diff` cannot show them):',
         '```diff',
-        untracked,
+        untracked.text,
+        '```',
+      )
+    }
+    // Only the chunks that fit the budget count as reviewed; a file trimmed in
+    // this round must be treated as new in the next one, not "unchanged".
+    const omittedPaths = new Set()
+    for (const entry of prioritized.omitted) {
+      const match = /^a\/.+ b\/(.+)$/.exec(entry)
+      if (match !== null) omittedPaths.add(match[1])
+    }
+    const chunks = new Map()
+    for (const chunk of body.split(/^(?=diff --git )/m).filter(item => item.length > 0)) {
+      const path = diffChunkPath(chunk)
+      if (path.length > 0 && !omittedPaths.has(path)) chunks.set(path, chunk)
+    }
+    return {
+      text: sections.join('\n'),
+      chunks,
+      untracked: untracked?.blocks ?? new Map(),
+    }
+  }
+
+  /**
+   * Evidence for a re-review: only the files whose diff changed since the last
+   * review, plus an explicit list of the files that stayed identical. The
+   * Orchestrator already judged the unchanged code in the previous round, so
+   * resending it only burns tokens — which matters most for providers that do
+   * not reuse a conversation (and therefore never report cache hits).
+   */
+  function diffEvidenceSince(previous, current, charBudget, priority) {
+    if (previous === undefined || previous === null) return undefined
+    const changed = []
+    const added = []
+    const unchanged = []
+    for (const [path, chunk] of current.chunks) {
+      const before = previous.chunks.get(path)
+      if (before === chunk) unchanged.push(path)
+      else if (before === undefined) added.push(chunk)
+      else changed.push(chunk)
+    }
+    const removed = [...previous.chunks.keys()].filter(path => !current.chunks.has(path))
+    const changedUntracked = []
+    const unchangedUntracked = []
+    for (const [path, block] of current.untracked) {
+      if (previous.untracked.get(path) === block) unchangedUntracked.push(path)
+      else changedUntracked.push(block)
+    }
+    const removedUntracked = [...previous.untracked.keys()].filter(path => !current.untracked.has(path))
+
+    if (changed.length === 0 && added.length === 0 && removed.length === 0
+      && changedUntracked.length === 0 && removedUntracked.length === 0) {
+      return [
+        '[repository evidence for this re-review]',
+        'The working-tree diff is byte-identical to the previous review round; nothing changed since then.',
+        'Re-check the previous findings against the verification output above before deciding the verdict.',
+      ].join('\n')
+    }
+
+    const sections = ['[repository evidence since the previous review round]']
+    if (unchanged.length > 0) {
+      sections.push(`Unchanged since the previous review (already judged; do not review again): ${clip(unchanged.slice(0, 60).join(', '), 1500)}${unchanged.length > 60 ? ` …(+${unchanged.length - 60})` : ''}`)
+    }
+    if (unchangedUntracked.length > 0) {
+      sections.push(`Unchanged new files: ${clip(unchangedUntracked.slice(0, 60).join(', '), 1000)}`)
+    }
+    if (removed.length > 0) sections.push(`Removed since the previous review: ${clip(removed.slice(0, 60).join(', '), 1000)}`)
+    if (removedUntracked.length > 0) sections.push(`Removed new files: ${clip(removedUntracked.slice(0, 60).join(', '), 1000)}`)
+    const addedPaths = added.map(chunk => diffChunkPath(chunk)).filter(path => path.length > 0)
+    if (addedPaths.length > 0) sections.push(`New files: ${clip(addedPaths.join(', '), 1000)}`)
+
+    const diffText = [...added, ...changed].join('')
+    if (diffText.trim().length > 0) {
+      const rendered = diffText.length <= charBudget
+        ? diffText
+        : prioritizeDiff(diffText, charBudget, priority).diff
+      sections.push('', '```diff', clip(rendered.trim(), Math.max(1000, charBudget)), '```')
+    }
+    if (changedUntracked.length > 0) {
+      const untrackedBudget = Math.max(1000, charBudget - Math.min(diffText.length, charBudget))
+      sections.push(
+        '',
+        'New file contents changed since the previous review:',
+        '```diff',
+        clip(changedUntracked.join('\n'), untrackedBudget),
         '```',
       )
     }
@@ -1674,6 +1777,13 @@ function applyOrchestratorPreset(ctx, config = {}) {
       try {
         evidence = await collectRepositoryEvidence(cwd, exec.signal, diffMaxChars, priority)
       } catch {}
+      // A re-review only needs the files that changed since the last round; the
+      // unchanged ones were already judged and are listed by name instead.
+      const evidenceText = evidence === undefined
+        ? undefined
+        : (incrementalReview
+            ? (diffEvidenceSince(state.reviewEvidence, evidence, Math.max(2000, diffMaxChars - 4000), priority) ?? evidence.text)
+            : evidence.text)
 
       const sections = [
         '[user requirements]',
@@ -1704,7 +1814,7 @@ function applyOrchestratorPreset(ctx, config = {}) {
           ? [`Unattached screenshots: ${screenshots.notes.join('; ')}`]
           : []),
         ...(Array.isArray(args.focus) && args.focus.length > 0 ? [`Focus areas: ${args.focus.join(', ')}`] : []),
-        ...(evidence ? ['', evidence] : []),
+        ...(evidenceText ? ['', evidenceText] : []),
       ]
 
       const round = state.reviewRoundsInTurn + 1
@@ -1752,6 +1862,11 @@ function applyOrchestratorPreset(ctx, config = {}) {
           findings: [],
           unavailable: true,
         }
+      }
+
+      // This round saw the current evidence; the next round compares against it.
+      if (evidence !== undefined && incrementalReview) {
+        state.reviewEvidence = { chunks: evidence.chunks, untracked: evidence.untracked }
       }
 
       let parsed = parseReviewVerdict(res.text)
@@ -2207,12 +2322,17 @@ function applyOrchestratorPreset(ctx, config = {}) {
     const agent = execution.agent
     if (agent === undefined) return await next()
 
+    const rootId = rootIdOf(agent)
+    const state = stateOf(rootId)
+    // A new user turn must clear the previous turn's ledger before this turn's
+    // edits are recorded — syncing only inside the review would erase exactly
+    // the files it is about to review.
+    syncReviewTurn(state, conversationUserMessageCount(agent))
+
     if (NON_WORK_TOOLS.has(execution.name)) {
       return await next()
     }
 
-    const rootId = rootIdOf(agent)
-    const state = stateOf(rootId)
     const isWrite = FILE_MUTATING_TOOLS.has(execution.name)
     const isShell = SHELL_TOOLS.has(execution.name)
     const cwd = agent.session?.header?.cwd

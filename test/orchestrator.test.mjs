@@ -498,13 +498,14 @@ execFileSync('git', ['commit', '-m', 'init'], { cwd: budgetRepo })
 writeFileSync(join(budgetRepo, 'aaa-unrelated.js'), `// ${'A'.repeat(4000)}\nexport const BASE_A = 2\n`, 'utf8')
 writeFileSync(join(budgetRepo, 'zzz-touched.js'), `// ${'Z'.repeat(1500)}\nexport const TOUCHED_MARKER = 2\n`, 'utf8')
 
+const budgetMessages = [{ role: 'user', content: [{ type: 'text', text: 'Update both files' }] }]
 const budgetAgent = {
   id: 'session-budget',
   steered: [],
   steer(msg) { this.steered.push(msg) },
   session: {
     header: { id: 'session-budget', cwd: budgetRepo },
-    deriveMessages: () => [{ role: 'user', content: [{ type: 'text', text: 'Update both files' }] }],
+    deriveMessages: () => budgetMessages,
   },
 }
 await tools.get('orchestrator_select').execute({
@@ -525,7 +526,10 @@ const focusBody = lastStreamOptions.messages[0].content[0].text
 assert.ok(focusBody.includes('TOUCHED_MARKER'), 'a focus file stays inside the diff budget')
 assert.ok(!focusBody.includes('A'.repeat(200)), 'an unrelated pre-existing change is trimmed')
 
-// The same protection follows a file the Executor actually edited this turn.
+// The same protection follows a file the Executor actually edited this turn:
+// a re-review sends only what changed, and the edited file still wins the budget.
+writeFileSync(join(budgetRepo, 'aaa-unrelated.js'), `// ${'A'.repeat(4000)}\nexport const BASE_A = 3\n`, 'utf8')
+writeFileSync(join(budgetRepo, 'zzz-touched.js'), `// ${'Z'.repeat(1500)}\nexport const TOUCHED_MARKER = 3\n`, 'utf8')
 await runToolExec(
   { agent: budgetAgent, name: 'edit', args: { file_path: 'zzz-touched.js' } },
   async () => ({ isError: false }),
@@ -533,7 +537,29 @@ await runToolExec(
 nextLlmResponse = JSON.stringify({ verdict: 'pass', summary: 'Edited file reviewed.', findings: [] })
 await tools.get('orchestrator_review').execute({ summary: 'touched review', verification: 'none' }, { agent: budgetAgent })
 const touchedBody = lastStreamOptions.messages[0].content[0].text
+assert.ok(touchedBody.includes('since the previous review round'), 'a re-review sends incremental evidence')
 assert.ok(touchedBody.includes('TOUCHED_MARKER'), 'a file edited this turn stays inside the diff budget')
+assert.ok(!touchedBody.includes('A'.repeat(200)), 'an unchanged-by-priority file is trimmed on re-review')
+
+// With nothing changed at all, the re-review skips the diff entirely.
+nextLlmResponse = JSON.stringify({ verdict: 'pass', summary: 'Nothing changed.', findings: [] })
+await tools.get('orchestrator_review').execute({ summary: 'no-op review', verification: 'none' }, { agent: budgetAgent })
+const unchangedBody = lastStreamOptions.messages[0].content[0].text
+assert.ok(unchangedBody.includes('byte-identical'), 'an unchanged re-review sends no diff')
+
+// 20b. A new turn clears the ledger, yet an edit made before the first review
+// of that turn still counts as "edited this turn".
+budgetMessages.push({ role: 'user', content: [{ type: 'text', text: 'Now adjust zzz once more' }] })
+writeFileSync(join(budgetRepo, 'aaa-unrelated.js'), `// ${'A'.repeat(4000)}\nexport const BASE_A = 4\n`, 'utf8')
+writeFileSync(join(budgetRepo, 'zzz-touched.js'), `// ${'Z'.repeat(1500)}\nexport const TOUCHED_MARKER = 4\n`, 'utf8')
+await runToolExec(
+  { agent: budgetAgent, name: 'edit', args: { file_path: 'zzz-touched.js' } },
+  async () => ({ isError: false }),
+)
+nextLlmResponse = JSON.stringify({ verdict: 'pass', summary: 'Second turn reviewed.', findings: [] })
+await tools.get('orchestrator_review').execute({ summary: 'second turn', verification: 'none' }, { agent: budgetAgent })
+const secondTurnBody = lastStreamOptions.messages[0].content[0].text
+assert.ok(secondTurnBody.includes('TOUCHED_MARKER'), 'an edit before the first review of a turn keeps its priority')
 
 // 21. A malformed review reply is repaired once instead of failing the gate
 const repairAgent = {
