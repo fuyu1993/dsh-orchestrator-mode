@@ -668,6 +668,9 @@ function buildSteps(windowEvents, turnEnded) {
 function turnUsage(windowEvents, structuredPlanner) {
   const planner = { calls: 0, inputTokens: 0, outputTokens: 0 }
   const executor = { calls: 0, inputTokens: 0, outputTokens: 0 }
+  // Kept outside `executor` so it never leaks into the panel payload: the hit
+  // rate needs the uncached part, while `inputTokens` stays the total.
+  let executorUncachedTokens = 0
   const callNames = new Map()
   for (const event of windowEvents) {
     if (event?.type === 'tool/call') {
@@ -695,6 +698,10 @@ function turnUsage(windowEvents, structuredPlanner) {
       const usage = event.data?.usage
       if (usage !== undefined) {
         executor.inputTokens += totalInputTokens(usage)
+        const uncached = typeof usage.inputTokens === 'number' && Number.isFinite(usage.inputTokens) && usage.inputTokens > 0
+          ? Math.round(usage.inputTokens)
+          : (typeof usage.input === 'number' && Number.isFinite(usage.input) && usage.input > 0 ? Math.round(usage.input) : 0)
+        executorUncachedTokens += uncached
         executor.outputTokens += typeof usage.outputTokens === 'number' ? usage.outputTokens : 0
         if (typeof usage.cacheReadTokens === 'number' && Number.isFinite(usage.cacheReadTokens)) {
           executor.cachedTokens = (executor.cachedTokens ?? 0) + usage.cacheReadTokens
@@ -725,8 +732,19 @@ function turnUsage(windowEvents, structuredPlanner) {
     planner.thinkingTokens = pref.thinking ?? 0
     planner.durationMs = pref.durationMs ?? 0
   }
+  // `executor.inputTokens` is already the *total* prompt size: `totalInputTokens`
+  // folds uncached input, cache read and cache write into it. `cacheHitRate`
+  // builds that same total from its argument, so handing it this bucket counted
+  // the cached tokens twice and roughly halved the reported rate (a session at
+  // 97% surfaced as 49%). Pass the raw parts instead, which is what
+  // `cacheHitRate` expects.
   if (executor.calls > 0) {
-    const hitRate = cacheHitRate(executor)
+    const hitRate = cacheHitRate({
+      inputTokens: executorUncachedTokens,
+      ...(executor.cachedTokens === undefined ? {} : { cacheReadTokens: executor.cachedTokens }),
+      ...(executor.cacheWriteTokens === undefined ? {} : { cacheWriteTokens: executor.cacheWriteTokens }),
+      cacheReported: executor.cacheReported === true,
+    })
     if (hitRate !== undefined) executor.cacheHitRate = hitRate
   }
   return { planner, executor }

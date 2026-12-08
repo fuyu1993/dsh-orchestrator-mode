@@ -503,6 +503,34 @@ assert.equal(usageLive.json.usage.planner.cachedTokens, 400)
 assert.equal(usageLive.json.usage.planner.cacheHitRate, 31)
 assert.equal(usageLive.json.usage.planner.thinkingTokens, 60)
 
+// 1h-bis. Executor cache hit rate must use a total denominator, not a total
+// that already contains the cached tokens. `inputTokens` is the summed prompt
+// size (uncached + cacheRead + cacheWrite), so re-feeding it to `cacheHitRate`
+// counted the cache reads twice and halved the reported rate.
+const executorCacheEvents = [
+  { seq: 0, time: 10, type: 'agent-preset/selected', data: { agentPreset: 'orchestrator' } },
+  { seq: 1, time: 11, type: 'model/selection', data: { provider: 'mock', model: 'fast-exec', reasoningEffort: 'low' } },
+  { seq: 2, time: 12, type: 'user/message', data: { id: 'u1' } },
+  { seq: 3, time: 13, type: 'turn/start', data: { turn: 1 } },
+  { seq: 4, time: 14, type: 'assistant/message', data: { turn: 1, step: 1, message: { role: 'assistant', content: [] }, usage: { inputTokens: 90038, cacheReadTokens: 3391232, outputTokens: 87448 } } },
+]
+sessions.set('session-exec-cache', {
+  header: { id: 'session-exec-cache', agentPreset: 'orchestrator' },
+  seq: executorCacheEvents.length,
+  eventAt: index => executorCacheEvents[index],
+  snapshotEvents: () => executorCacheEvents,
+})
+const execCache = await call('/api/orchestrator-mode/orchestration', request({
+  url: '/api/orchestrator-mode/orchestration?sessionId=session-exec-cache',
+}))
+assert.equal(execCache.status, 200)
+const execSeat = execCache.json.seats.find(seat => seat.role === 'executor')
+assert.equal(execSeat.calls, 1)
+assert.equal(execSeat.inputTokens, 3481270, 'executor inputTokens is the summed prompt size')
+assert.equal(execSeat.cachedTokens, 3391232)
+assert.equal(execSeat.cacheHitRate, 97, 'cache hit rate divides by the total prompt, not total + cached')
+assert.equal(execCache.json.usage.executor.cacheHitRate, 97)
+
 // 1i. Entering a new user turn isolates planner usage even before any tool or Orchestrator runs
 const turnIsoEvents = [
   { seq: 0, time: 10, type: 'agent-preset/selected', data: { agentPreset: 'orchestrator' } },
