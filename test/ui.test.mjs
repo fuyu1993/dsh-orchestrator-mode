@@ -483,9 +483,49 @@ const usageLive = await call('/api/orchestrator-mode/orchestration', request({
 }))
 assert.equal(usageLive.status, 200)
 assert.equal(usageLive.json.usage.planner.calls, 1)
-assert.equal(usageLive.json.usage.planner.inputTokens, 900)
+assert.equal(usageLive.json.usage.planner.inputTokens, 1300)
 assert.equal(usageLive.json.usage.planner.cachedTokens, 400)
+assert.equal(usageLive.json.usage.planner.cacheHitRate, 31)
 assert.equal(usageLive.json.usage.planner.thinkingTokens, 60)
+
+// 1i. Entering a new user turn isolates planner usage even before any tool or Orchestrator runs
+const turnIsoEvents = [
+  { seq: 0, time: 10, type: 'agent-preset/selected', data: { agentPreset: 'orchestrator' } },
+  { seq: 1, time: 11, type: 'user/message', data: { id: 'u1' } },
+  { seq: 2, time: 12, type: 'turn/start', data: { turn: 1 } },
+  { seq: 3, time: 13, type: 'turn/end', data: { turn: 1 } },
+]
+const turnIsoSession = {
+  header: { id: 'session-turn-iso', agentPreset: 'orchestrator' },
+  seq: turnIsoEvents.length,
+  eventAt: index => turnIsoEvents[index],
+}
+sessions.set('session-turn-iso', turnIsoSession)
+recordTurnPlannerUsage('session-turn-iso', 1, {
+  usage: { inputTokens: 500, outputTokens: 80, cacheReadTokens: 500, cacheWriteTokens: 200 },
+  durationMs: 700,
+})
+patchSessionOrchestration('session-turn-iso', { turnMarker: 1 })
+const isoTurn1 = await call('/api/orchestrator-mode/orchestration', request({
+  url: '/api/orchestrator-mode/orchestration?sessionId=session-turn-iso',
+}))
+assert.equal(isoTurn1.json.usage.planner.calls, 1)
+assert.equal(isoTurn1.json.usage.planner.inputTokens, 1200)
+assert.equal(isoTurn1.json.usage.planner.cacheHitRate, 42)
+assert.equal(isoTurn1.json.usage.planner.cacheWriteTokens, 200)
+
+// User sends message #2 (before any tool/orchestrator runs in turn 2): planner usage must be 0
+turnIsoEvents.push(
+  { seq: 4, time: 20, type: 'user/message', data: { id: 'u2' } },
+  { seq: 5, time: 21, type: 'turn/start', data: { turn: 2 } },
+)
+turnIsoSession.seq = turnIsoEvents.length
+const isoTurn2 = await call('/api/orchestrator-mode/orchestration', request({
+  url: '/api/orchestrator-mode/orchestration?sessionId=session-turn-iso',
+}))
+assert.equal(isoTurn2.json.usage.planner.calls, 0, 'new turn isolates planner calls from turn 1')
+assert.equal(isoTurn2.json.usage.planner.inputTokens, 0, 'new turn isolates planner inputTokens from turn 1')
+assert.equal(isoTurn2.json.usage.planner.outputTokens, 0, 'new turn isolates planner outputTokens from turn 1')
 
 // 2. Security guards: loopback + same-origin
 const nonLoopback = await call('/api/orchestrator-mode/state', request({ remote: '10.0.0.5' }))

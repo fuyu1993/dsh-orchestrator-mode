@@ -132,6 +132,7 @@ window.__ModuleLoader__.load({
           spendInput: '输入',
           spendOutput: '输出',
           spendCached: '缓存',
+          spendCacheWrite: '写缓存',
           spendElapsed: '耗时',
           thinkingLabel: '思考',
           cmdLabel: 'Orchestrator',
@@ -254,6 +255,7 @@ window.__ModuleLoader__.load({
           spendInput: 'in',
           spendOutput: 'out',
           spendCached: 'cached',
+          spendCacheWrite: 'cache-write',
           spendElapsed: 'took',
           thinkingLabel: 'thinking',
           cmdLabel: 'Orchestrator',
@@ -555,19 +557,43 @@ window.__ModuleLoader__.load({
       return `${Math.round(ctxWin / 1000)}K`
     }
 
+    function totalInputOfLedger(usage) {
+      if (usage === undefined || usage === null) return 0
+      const input = typeof usage.input === 'number' && Number.isFinite(usage.input) && usage.input > 0 ? usage.input : 0
+      const cached = typeof usage.cached === 'number' && Number.isFinite(usage.cached) && usage.cached > 0 ? usage.cached : 0
+      const cacheWrite = typeof usage.cacheWrite === 'number' && Number.isFinite(usage.cacheWrite) && usage.cacheWrite > 0 ? usage.cacheWrite : 0
+      return input + cached + cacheWrite
+    }
+
+    function cacheHitRateOf(usage, totalInput, cachedTokens) {
+      if (typeof usage?.cacheHitRate === 'number' && Number.isFinite(usage.cacheHitRate)) {
+        return Math.min(100, Math.max(0, Math.round(usage.cacheHitRate)))
+      }
+      if (!(totalInput > 0)) return undefined
+      if (usage?.cacheReported === false) return undefined
+      if (usage?.cacheReported === true || (typeof cachedTokens === 'number' && cachedTokens > 0)) {
+        const safeCached = typeof cachedTokens === 'number' && Number.isFinite(cachedTokens) && cachedTokens > 0 ? cachedTokens : 0
+        return Math.min(100, Math.round((safeCached / totalInput) * 100))
+      }
+      return undefined
+    }
+
     function formatSpend(usage) {
       if (usage === undefined || typeof usage.calls !== 'number' || usage.calls === 0) return undefined
       const scaled = (value) => {
         if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return '0'
         return value >= 1000 ? `${(value / 1000).toFixed(1)}k` : String(Math.round(value))
       }
-      const cached = usage.input > 0 && typeof usage.cached === 'number' && usage.cached > 0
-        ? ` (${Math.min(100, Math.round((usage.cached / usage.input) * 100))}% ${copy.spendCached})`
+      const totalIn = totalInputOfLedger(usage)
+      const hit = cacheHitRateOf(usage, totalIn, usage.cached)
+      const cached = hit !== undefined ? ` (${hit}% ${copy.spendCached})` : ''
+      const cacheWrite = typeof usage.cacheWrite === 'number' && usage.cacheWrite > 0
+        ? ` · ${scaled(usage.cacheWrite)} ${copy.spendCacheWrite}`
         : ''
       const elapsed = typeof usage.durationMs === 'number' && usage.durationMs > 0
         ? ` · ${copy.spendElapsed} ${(usage.durationMs / 1000).toFixed(1)}s`
         : ''
-      return `${usage.calls} ${copy.spendCalls} · ${copy.spendInput} ${scaled(usage.input)}${cached} · ${copy.spendOutput} ${scaled(usage.output)}${elapsed}`
+      return `${usage.calls} ${copy.spendCalls} · ${copy.spendInput} ${scaled(totalIn)}${cached}${cacheWrite} · ${copy.spendOutput} ${scaled(usage.output)}${elapsed}`
     }
 
     async function fetchState(sessionId, refresh = false, withProviders = true) {
@@ -1006,6 +1032,8 @@ window.__ModuleLoader__.load({
       const [error, setError] = useState(undefined)
       const [alsoDefault, setAlsoDefault] = useState(false)
       const searchRef = useRef(null)
+      const orchTabRef = useRef(null)
+      const execTabRef = useRef(null)
 
       const isPrimary = store.isPrimaryDialogHost(hostId)
       const activeOpen = open && isPrimary
@@ -1028,10 +1056,20 @@ window.__ModuleLoader__.load({
             store.closeDialog()
             return
           }
-          // Basic arrow-key navigation between the two role tabs.
+          // Arrow-key tab switching only applies when a tab button itself has focus,
+          // so Left/Right continues to move the text cursor inside inputs.
           if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+            const target = event.target
+            const tag = typeof target?.tagName === 'string' ? target.tagName.toUpperCase() : ''
+            if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable === true) {
+              return
+            }
+            if (target?.getAttribute?.('role') !== 'tab') return
             event.preventDefault()
-            setRoleTab(roleTabRef.current === 'orchestrator' ? 'executor' : 'orchestrator')
+            const nextTab = roleTabRef.current === 'orchestrator' ? 'executor' : 'orchestrator'
+            setRoleTab(nextTab)
+            const nextEl = nextTab === 'orchestrator' ? orchTabRef.current : execTabRef.current
+            nextEl?.focus?.()
           }
         }
         window.addEventListener('keydown', onKey)
@@ -1138,6 +1176,7 @@ window.__ModuleLoader__.load({
           h('div', { className: 'dsh-orch-tabs', role: 'tablist', key: 'tabs' }, [
             h('button', {
               key: 'orch',
+              ref: orchTabRef,
               type: 'button',
               role: 'tab',
               className: 'dsh-orch-tab',
@@ -1152,6 +1191,7 @@ window.__ModuleLoader__.load({
             ]),
             h('button', {
               key: 'exec',
+              ref: execTabRef,
               type: 'button',
               role: 'tab',
               className: 'dsh-orch-tab',
@@ -2107,8 +2147,10 @@ window.__ModuleLoader__.load({
       const usageBits = []
       const plannerUsage = snapshot?.usage?.planner
       if (plannerUsage !== undefined && plannerUsage !== null && (plannerUsage.calls > 0 || plannerUsage.inputTokens > 0 || plannerUsage.outputTokens > 0)) {
-        const cachedShare = typeof plannerUsage.cachedTokens === 'number' && plannerUsage.cachedTokens > 0 && plannerUsage.inputTokens > 0
-          ? ` (${Math.min(100, Math.round((plannerUsage.cachedTokens / plannerUsage.inputTokens) * 100))}% ${copy.spendCached})`
+        const hitRate = cacheHitRateOf(plannerUsage, plannerUsage.inputTokens, plannerUsage.cachedTokens)
+        const cachedShare = hitRate !== undefined ? ` (${hitRate}% ${copy.spendCached})` : ''
+        const cacheWriteNote = typeof plannerUsage.cacheWriteTokens === 'number' && plannerUsage.cacheWriteTokens > 0
+          ? ` · ${formatTokenCount(plannerUsage.cacheWriteTokens)} ${copy.spendCacheWrite}`
           : ''
         const thinking = typeof plannerUsage.thinkingTokens === 'number' && plannerUsage.thinkingTokens > 0
           ? ` · ${formatTokenCount(plannerUsage.thinkingTokens)} ${copy.thinkingLabel}`
@@ -2116,16 +2158,23 @@ window.__ModuleLoader__.load({
         const elapsed = typeof plannerUsage.durationMs === 'number' && plannerUsage.durationMs > 0
           ? ` · ${formatStepDuration(plannerUsage.durationMs)}`
           : ''
-        usageBits.push(`${copy.seatPlanner} ↑${formatTokenCount(plannerUsage.inputTokens)}${cachedShare} ↓${formatTokenCount(plannerUsage.outputTokens)}${thinking}${elapsed}`)
+        usageBits.push(`${copy.seatPlanner} ↑${formatTokenCount(plannerUsage.inputTokens)}${cachedShare}${cacheWriteNote} ↓${formatTokenCount(plannerUsage.outputTokens)}${thinking}${elapsed}`)
       }
       const executorUsage = snapshot?.usage?.executor
       if (executorUsage !== undefined && executorUsage !== null && (executorUsage.calls > 0 || executorUsage.inputTokens > 0 || executorUsage.outputTokens > 0)) {
         usageBits.push(`${copy.seatExecutor} ↑${formatTokenCount(executorUsage.inputTokens)} ↓${formatTokenCount(executorUsage.outputTokens)}`)
       }
       const taskUsage = snapshot?.taskUsage
-      const taskLine = taskUsage !== undefined && taskUsage !== null && typeof taskUsage.calls === 'number' && taskUsage.calls > 0
-        ? `${copy.usageTask}: ${taskUsage.calls} ${copy.seatCalls} · ↑${formatTokenCount(taskUsage.input)} ↓${formatTokenCount(taskUsage.output)}`
-        : undefined
+      let taskLine
+      if (taskUsage !== undefined && taskUsage !== null && typeof taskUsage.calls === 'number' && taskUsage.calls > 0) {
+        const taskTotalIn = totalInputOfLedger(taskUsage)
+        const taskHit = cacheHitRateOf(taskUsage, taskTotalIn, taskUsage.cached)
+        const taskCached = taskHit !== undefined ? ` (${taskHit}% ${copy.spendCached})` : ''
+        const taskCacheWrite = typeof taskUsage.cacheWrite === 'number' && taskUsage.cacheWrite > 0
+          ? ` · ${formatTokenCount(taskUsage.cacheWrite)} ${copy.spendCacheWrite}`
+          : ''
+        taskLine = `${copy.usageTask}: ${taskUsage.calls} ${copy.seatCalls} · ↑${formatTokenCount(taskTotalIn)}${taskCached}${taskCacheWrite} ↓${formatTokenCount(taskUsage.output)}`
+      }
       const footer = usageBits.length > 0 || taskLine !== undefined
         ? h('div', { className: 'dsh-orch-panel-foot', key: 'foot' }, [
             usageBits.length > 0

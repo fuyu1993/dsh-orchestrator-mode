@@ -351,4 +351,153 @@ const reviewTree = renderEl(reviewSlot.component({
 }))
 assert.ok(JSON.stringify(reviewTree).includes('PASS'))
 
+// 5. v0.5.1 #1: Panel footer computes total input + cacheHitRate + cacheWrite without fabricating 0% when unreported
+{
+  const footerPreview = renderDeep(orchestrationBody.component.preview({
+    active: true,
+    seats: [],
+    steps: [],
+    todos: [],
+    usage: {
+      planner: { calls: 1, inputTokens: 400, cachedTokens: 100, cacheWriteTokens: 200, cacheHitRate: 25, outputTokens: 20 },
+      executor: { calls: 0, inputTokens: 0, outputTokens: 0 },
+    },
+    taskUsage: { calls: 1, input: 100, cached: 100, cacheWrite: 200, cacheReported: true, output: 20 },
+  }))
+  const footerText = JSON.stringify(footerPreview)
+  assert.ok(footerText.includes('25% 缓存'), 'panel footer shows denominator-corrected 25% cache hit rate')
+  assert.ok(footerText.includes('200 写缓存'), 'panel footer shows cacheWrite tokens')
+  assert.ok(footerText.includes('↑400'), 'taskUsage total input sums uncached + cacheRead + cacheWrite')
+
+  const unreportedFooter = renderDeep(orchestrationBody.component.preview({
+    active: true,
+    seats: [],
+    steps: [],
+    todos: [],
+    usage: {
+      planner: { calls: 1, inputTokens: 150, outputTokens: 20 },
+      executor: { calls: 0, inputTokens: 0, outputTokens: 0 },
+    },
+    taskUsage: { calls: 1, input: 150, cached: 0, cacheWrite: 0, cacheReported: false, output: 20 },
+  }))
+  const unreportedText = JSON.stringify(unreportedFooter)
+  assert.ok(!unreportedText.includes('% 缓存'), 'missing cacheReadTokens never shows 0% cached')
+}
+
+// 6. v0.5.1 #5: Dialog ArrowLeft/ArrowRight does not switch tabs inside search input; only switches & focuses when on a tab
+{
+  const listeners = new Map()
+  const keyWindow = {
+    __ModuleLoader__: { load(mod) { registeredModule = mod } },
+    setInterval: () => 1,
+    clearInterval: () => {},
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    addEventListener(type, fn) { listeners.set(type, fn) },
+    removeEventListener(type) { listeners.delete(type) },
+  }
+  globalThis.window = keyWindow
+  vm.runInThisContext(clientSource, { filename: 'client.js' })
+
+  const stateValues = []
+  let stateCursor = 0
+  let roleTabSet
+  const keyReact = {
+    Fragment: Symbol('Fragment'),
+    createElement: (type, props, ...children) => ({ type, props: props ?? {}, children }),
+    useState(init) {
+      const idx = stateCursor++
+      if (stateValues.length <= idx) stateValues.push(typeof init === 'function' ? init() : init)
+      const setter = (val) => {
+        stateValues[idx] = typeof val === 'function' ? val(stateValues[idx]) : val
+      }
+      if (stateValues[idx] === 'orchestrator' && idx > 0) roleTabSet = setter
+      return [stateValues[idx], setter]
+    },
+    useEffect(fn) { fn() },
+    useMemo: (fn) => fn(),
+    useRef: (init) => ({ current: init }),
+  }
+  const keyPlugin = registeredModule.factory((id) => {
+    if (id === 'react') return keyReact
+    if (id === 'react-dom') return ReactDOMStub
+    throw new Error(`Unexpected require: ${id}`)
+  })
+  const keySlots = []
+  const keyCtx = {
+    ...ctx,
+    slots: {
+      inject: (_n, f) => f(),
+      register: (opts, component) => { keySlots.push({ opts, component }); return () => {} },
+    },
+    inject() {},
+    get: (s) => (s === 'commandUi' ? undefined : ctx.get(s)),
+  }
+  keyPlugin.apply(keyCtx)
+
+  const heroComp = keySlots.find(s => s.opts.name === 'conversation.hero.options').component
+  const renderCollectHost = (el) => {
+    if (!el || typeof el !== 'object') return undefined
+    if (Array.isArray(el)) {
+      for (const c of el) { const h = renderCollectHost(c); if (h) return h }
+      return undefined
+    }
+    if (typeof el.type === 'function') {
+      if (el.props?.hostId) return el
+      return renderCollectHost(el.type(el.props))
+    }
+    return renderCollectHost(el.children)
+  }
+
+  const heroTree = heroComp({ sessionId: 'blank-orch' })
+  // Open the dialog via hero pill button click
+  const pillBtn = findByClass(renderDeep(heroTree), 'dsh-orch-pill')
+  pillBtn.props.onClick()
+  // Re-render Host cleanly so activeOpen is true and keydown listener is registered
+  stateCursor = 0
+  const hostEl = renderCollectHost(heroComp({ sessionId: 'blank-orch' }))
+  let focusedExec = false
+  const renderHostTree = (el) => {
+    if (!el || typeof el !== 'object') return el
+    if (Array.isArray(el)) return el.map(renderHostTree)
+    if (el.type === keyReact.Fragment) return (el.children ?? []).map(renderHostTree)
+    if (typeof el.type === 'function') return renderHostTree(el.type(el.props))
+    if (el.props?.role === 'tab' && el.props?.ref) {
+      el.props.ref.current = {
+        focus() {
+          if (el.props['aria-selected'] === false) focusedExec = true
+        },
+      }
+    }
+    if (Array.isArray(el.children)) return { ...el, children: el.children.map(renderHostTree) }
+    return el
+  }
+  renderHostTree(hostEl)
+
+  const onKey = listeners.get('keydown')
+  assert.ok(typeof onKey === 'function', 'dialog keydown handler registered')
+
+  // Case A: ArrowRight inside search input must NOT preventDefault or switch tab
+  let preventedInInput = false
+  const tabIdxBefore = stateValues.indexOf('orchestrator')
+  onKey({
+    key: 'ArrowRight',
+    target: { tagName: 'INPUT', getAttribute: () => null },
+    preventDefault() { preventedInInput = true },
+  })
+  assert.equal(preventedInInput, false, 'ArrowRight in search input is not intercepted')
+  assert.equal(stateValues[tabIdxBefore], 'orchestrator', 'tab stays on orchestrator when typing in search input')
+
+  // Case B: ArrowRight on a tab button switches tab and moves focus to target tab
+  let preventedOnTab = false
+  onKey({
+    key: 'ArrowRight',
+    target: { tagName: 'BUTTON', getAttribute: (k) => (k === 'role' ? 'tab' : null) },
+    preventDefault() { preventedOnTab = true },
+  })
+  assert.equal(preventedOnTab, true, 'ArrowRight on tab button is handled')
+  assert.equal(stateValues[tabIdxBefore], 'executor', 'tab switches to executor when focus is on tab button')
+  assert.equal(focusedExec, true, 'focus moves to the target tab button')
+}
+
 console.log('orchestrator-mode client tests passed')

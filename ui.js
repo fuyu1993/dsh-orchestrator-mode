@@ -11,6 +11,7 @@
  */
 
 import {
+  cacheHitRate,
   getLiveStatus,
   getRuntimeDefaults,
   getSessionOrchestration,
@@ -20,6 +21,7 @@ import {
   normalizeBoolean,
   resolveEffectiveConfig,
   subscribeLiveStatus,
+  totalInputTokens,
   writeOrchestratorPreference,
 } from './state.js'
 import { MODEL_INFO_CONCURRENCY, cachedModelInfo, mapWithConcurrency } from './model-catalogue.js'
@@ -116,12 +118,19 @@ function applyInspectionEvent(state, event) {
     }
     return
   }
-  if (event?.type === 'user/message' || event?.type === 'turn/start' || event?.type === 'assistant/message') {
+  if (event?.type === 'user/message') {
+    state.isBlank = false
+    if (event.data?.source?.form !== 'notice' && event.data?.message?.source?.form !== 'notice') {
+      state.userMessageCount = (state.userMessageCount ?? 0) + 1
+    }
+    return
+  }
+  if (event?.type === 'turn/start' || event?.type === 'assistant/message') {
     state.isBlank = false
   }
 }
 
-// Incremental inspection state per session: `{ seq, key, preset, isBlank, sessionModel }`.
+// Incremental inspection state per session: `{ seq, key, preset, isBlank, sessionModel, userMessageCount }`.
 // A `/state` poll usually arrives with a handful of new events; folding only that
 // tail keeps a long conversation from re-copying its whole log every few seconds.
 const inspectionStates = new Map()
@@ -138,13 +147,14 @@ function rememberInspection(key, state) {
 
 /**
  * Inspect session events to determine the active preset, whether the conversation
- * has started (`isBlank`), and the session's live native Executor model (`model/selection`).
+ * has started (`isBlank`), the session's live native Executor model (`model/selection`),
+ * and the count of real user-authored messages.
  *
  * Production Sessions expose `seq` + `eventAt`, so only the events appended since
  * the previous call are read; a Session without them falls back to one snapshot.
  */
 function inspectSession(session) {
-  if (session === undefined) return { preset: undefined, isBlank: true, sessionModel: undefined }
+  if (session === undefined) return { preset: undefined, isBlank: true, sessionModel: undefined, userMessageCount: 0 }
   const key = sessionKeyOf(session)
   const headerPreset = session.header?.agentPreset
 
@@ -152,31 +162,46 @@ function inspectSession(session) {
     const seq = session.seq
     const cached = key === undefined ? undefined : inspectionStates.get(key)
     if (cached !== undefined && cached.seq === seq && cached.headerPreset === headerPreset) {
-      return { preset: cached.preset, isBlank: cached.isBlank, sessionModel: cached.sessionModel }
+      return {
+        preset: cached.preset,
+        isBlank: cached.isBlank,
+        sessionModel: cached.sessionModel,
+        userMessageCount: cached.userMessageCount ?? 0,
+      }
     }
     const state = cached === undefined || cached.headerPreset !== headerPreset || cached.seq > seq
-      ? { seq: 0, preset: headerPreset, isBlank: true, sessionModel: undefined }
-      : { ...cached }
+      ? { seq: 0, preset: headerPreset, isBlank: true, sessionModel: undefined, userMessageCount: 0 }
+      : { ...cached, userMessageCount: cached.userMessageCount ?? 0 }
     try {
       for (let cursor = state.seq; cursor < seq; cursor += 1) {
         applyInspectionEvent(state, session.eventAt(cursor))
       }
       state.seq = seq
       if (key !== undefined) rememberInspection(key, { ...state, headerPreset })
-      return { preset: state.preset, isBlank: state.isBlank, sessionModel: state.sessionModel }
+      return {
+        preset: state.preset,
+        isBlank: state.isBlank,
+        sessionModel: state.sessionModel,
+        userMessageCount: state.userMessageCount,
+      }
     } catch {
       // Fall through to the snapshot reader.
     }
   }
 
-  const state = { preset: headerPreset, isBlank: true, sessionModel: undefined }
+  const state = { preset: headerPreset, isBlank: true, sessionModel: undefined, userMessageCount: 0 }
   try {
     const events = typeof session.snapshotEvents === 'function' ? session.snapshotEvents() : []
     for (const event of events) applyInspectionEvent(state, event)
   } catch {
     // Fall back to header only.
   }
-  return { preset: state.preset, isBlank: state.isBlank, sessionModel: state.sessionModel }
+  return {
+    preset: state.preset,
+    isBlank: state.isBlank,
+    sessionModel: state.sessionModel,
+    userMessageCount: state.userMessageCount,
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -593,7 +618,7 @@ function turnUsage(windowEvents, structuredPlanner) {
       executor.calls += 1
       const usage = event.data?.usage
       if (usage !== undefined) {
-        executor.inputTokens += typeof usage.inputTokens === 'number' ? usage.inputTokens : 0
+        executor.inputTokens += totalInputTokens(usage)
         executor.outputTokens += typeof usage.outputTokens === 'number' ? usage.outputTokens : 0
       }
     }
@@ -604,9 +629,12 @@ function turnUsage(windowEvents, structuredPlanner) {
   const pref = structuredPlanner
   if (pref !== undefined && pref !== null && typeof pref.calls === 'number' && pref.calls > 0) {
     planner.calls = pref.calls
-    planner.inputTokens = pref.input ?? 0
+    planner.inputTokens = totalInputTokens(pref)
     planner.outputTokens = pref.output ?? 0
     planner.cachedTokens = pref.cached ?? 0
+    if (typeof pref.cacheWrite === 'number' && pref.cacheWrite > 0) planner.cacheWriteTokens = pref.cacheWrite
+    const hitRate = cacheHitRate(pref)
+    if (hitRate !== undefined) planner.cacheHitRate = hitRate
     planner.thinkingTokens = pref.thinking ?? 0
     planner.durationMs = pref.durationMs ?? 0
   }
@@ -976,15 +1004,22 @@ export function apply(ctx) {
       const taskUsage = getTaskUsage(rootId)
 
       const window = latestTurnWindow(events)
-      // The planner bucket may be keyed by the runtime's per-turn marker; the
-      // route knows the turn id, so try it first and fall back to the marker
-      // carried on the shared record.
-      const turnMarker = typeof record?.turnMarker === 'number' || typeof record?.turnMarker === 'string'
-        ? record.turnMarker
-        : window.turn
-      const structuredPlanner = getTurnPlannerUsage(rootId, turnMarker)
-        ?? getTurnPlannerUsage(rootId, window.turn)
-        ?? getTurnPlannerUsage(rootId, record?.turnMarker)
+      // Isolate per-turn planner usage by the current user-message count: when a
+      // new user message arrives before any Orchestrator call runs in the new
+      // turn, `record.turnMarker` still holds the previous turn's count and must
+      // not leak previous-turn tokens into the fresh turn.
+      const currentUserMessageCount = inspectSession(rootSession).userMessageCount
+      let structuredPlanner
+      if (typeof record?.turnMarker === 'number' || typeof record?.turnMarker === 'string') {
+        structuredPlanner = record.turnMarker === currentUserMessageCount
+          ? getTurnPlannerUsage(rootId, record.turnMarker)
+          : undefined
+      } else if (currentUserMessageCount === 0) {
+        structuredPlanner = getTurnPlannerUsage(rootId, window.turn)
+      } else {
+        structuredPlanner = getTurnPlannerUsage(rootId, currentUserMessageCount)
+          ?? (record === undefined ? getTurnPlannerUsage(rootId, window.turn) : undefined)
+      }
       const usage = turnUsage(window.events, structuredPlanner)
       const seats = await buildSeats(ctx, effective, sessionModel, usage, live, window.open)
 
@@ -1012,6 +1047,7 @@ export function apply(ctx) {
         ...(todos === undefined ? {} : { todos }),
         ...(review === undefined ? {} : { review }),
         ...(reviewGate === undefined ? {} : { reviewGate }),
+        ...(typeof record?.reviewMode === 'string' ? { reviewMode: record.reviewMode } : {}),
         ...(decisions.length === 0 ? {} : { decisions }),
         usage,
         ...(taskUsage === undefined ? {} : { taskUsage }),

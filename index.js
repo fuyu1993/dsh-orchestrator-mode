@@ -33,7 +33,9 @@ import {
   DEFAULT_AUTO_STALL_INTERVENTION,
   DEFAULT_REQUIRE_REVIEW,
   appendSessionOrchestrationEntry,
+  cacheHitRate,
   emptyUsage,
+  getSessionOrchestration,
   loadStore,
   normalizeBoolean,
   normalizeSelection,
@@ -43,9 +45,11 @@ import {
   recordTurnPlannerUsage,
   resolveEffectiveConfig,
   routeLabel,
+  scaled,
   setLiveStatus,
   setRuntimeDefaults,
   setTaskUsage,
+  totalInputTokens,
   usageLine,
   writeOrchestratorPreference,
 } from './state.js'
@@ -276,20 +280,173 @@ function orchestratorSessionId(rootId, turnMarker, suffix) {
   return suffix ? `${rootId}#orch-${turnPart}-${suffix}` : `${rootId}#orch-${turnPart}`
 }
 
-function formatCallUsage(usage) {
+export function formatCallUsage(usage) {
   if (usage === undefined || usage === null) return undefined
-  const input = typeof usage.inputTokens === 'number' && Number.isFinite(usage.inputTokens)
-    ? Math.max(0, Math.round(usage.inputTokens))
-    : 0
+  const totalIn = totalInputTokens(usage)
   const output = typeof usage.outputTokens === 'number' && Number.isFinite(usage.outputTokens)
     ? Math.max(0, Math.round(usage.outputTokens))
     : 0
-  const base = `${input} in / ${output} out`
-  if (input > 0 && typeof usage.cacheReadTokens === 'number' && Number.isFinite(usage.cacheReadTokens)) {
-    const pct = Math.min(100, Math.round((Math.max(0, usage.cacheReadTokens) / input) * 100))
-    return `${base} (${pct}% cached)`
+  const base = `${totalIn} in / ${output} out`
+  const hit = cacheHitRate(usage)
+  const cacheWrite = typeof usage.cacheWriteTokens === 'number' && Number.isFinite(usage.cacheWriteTokens) && usage.cacheWriteTokens > 0
+    ? Math.round(usage.cacheWriteTokens)
+    : 0
+  const details = []
+  if (hit !== undefined) details.push(`${hit}% cached`)
+  if (cacheWrite > 0) details.push(`${scaled(cacheWrite)} cache-write`)
+  return details.length > 0 ? `${base} (${details.join(', ')})` : base
+}
+
+/** Undo git's `core.quotePath` C-style quoting for one porcelain or diff path. */
+export function unquoteGitPath(value) {
+  const raw = String(value ?? '').trim()
+  if (!(raw.startsWith('"') && raw.endsWith('"')) || raw.length < 2) return raw
+  const inner = raw.slice(1, -1)
+  const bytes = []
+  for (let index = 0; index < inner.length; index += 1) {
+    const current = inner[index]
+    if (current !== '\\') {
+      bytes.push(...Buffer.from(current, 'utf8'))
+      continue
+    }
+    const next = inner[index + 1]
+    index += 1
+    if (next === 'n') bytes.push(0x0a)
+    else if (next === 't') bytes.push(0x09)
+    else if (next === 'r') bytes.push(0x0d)
+    else if (next === 'b') bytes.push(0x08)
+    else if (next === 'f') bytes.push(0x0c)
+    else if (next === 'a') bytes.push(0x07)
+    else if (next === 'v') bytes.push(0x0b)
+    else if (next === '\\' || next === '"') bytes.push(next.charCodeAt(0))
+    else if (next !== undefined && /[0-7]/.test(next)) {
+      let octal = next
+      while (octal.length < 3 && index + 1 < inner.length && /[0-7]/.test(inner[index + 1])) {
+        octal += inner[index + 1]
+        index += 1
+      }
+      bytes.push(Number.parseInt(octal, 8))
+    } else if (next !== undefined) {
+      bytes.push(...Buffer.from(next, 'utf8'))
+    }
   }
-  return base
+  return Buffer.from(bytes).toString('utf8')
+}
+
+/** Whether one repository path is a focus area or was edited this turn. */
+function pathMatchesPriority(path, priority) {
+  if (priority === undefined || priority.size === 0) return false
+  if (priority.has(path)) return true
+  const base = path.split('/').pop()
+  for (const candidate of priority) {
+    if (candidate === path || candidate === base) return true
+    if (candidate.endsWith(`/${path}`) || path.endsWith(`/${candidate}`)) return true
+    // A bare basename focus (`app.js`) should match any directory.
+    if (!candidate.includes('/') && base === candidate) return true
+  }
+  return false
+}
+
+/** The repository path a `diff --git` chunk belongs to (handles quoted & space paths). */
+export function diffChunkPath(chunk) {
+  const unquoteToken = token => (token.startsWith('"') && token.endsWith('"') ? unquoteGitPath(token) : token)
+  const lines = String(chunk ?? '').split('\n')
+  let minusPath
+  for (let index = 1; index < Math.min(lines.length, 8); index += 1) {
+    const line = lines[index]
+    if (line.startsWith('+++ ')) {
+      const raw = line.slice(4).trim()
+      if (raw !== '/dev/null') {
+        const path = unquoteToken(raw)
+        if (path.startsWith('b/')) return path.slice(2)
+      }
+    } else if (line.startsWith('--- ') && minusPath === undefined) {
+      const raw = line.slice(4).trim()
+      if (raw !== '/dev/null') {
+        const path = unquoteToken(raw)
+        if (path.startsWith('a/')) minusPath = path.slice(2)
+      }
+    }
+  }
+  if (minusPath !== undefined) return minusPath
+
+  const header = lines[0] ?? ''
+  if (!header.startsWith('diff --git ')) return ''
+  const rest = header.slice('diff --git '.length).trim()
+  if (rest.length === 0) return ''
+
+  if (rest.endsWith('"')) {
+    let index = 0
+    if (rest[0] === '"') {
+      index = 1
+      while (index < rest.length) {
+        if (rest[index] === '\\') { index += 2; continue }
+        if (rest[index] === '"') { index += 1; break }
+        index += 1
+      }
+    } else {
+      const quotedAt = rest.indexOf(' "b/')
+      if (quotedAt >= 0) index = quotedAt
+    }
+    const second = rest.slice(index).trim()
+    if (second.startsWith('"') && second.endsWith('"')) {
+      const path = unquoteGitPath(second)
+      if (path.startsWith('b/')) return path.slice(2)
+    }
+  }
+
+  const half = (rest.length - 1) / 2
+  if (Number.isInteger(half) && rest[half] === ' ') {
+    const left = rest.slice(0, half)
+    const right = rest.slice(half + 1)
+    if (left.startsWith('a/') && right.startsWith('b/') && left.slice(2) === right.slice(2)) {
+      return right.slice(2)
+    }
+  }
+
+  const match = header.match(/^diff --git a\/.+ b\/(.+)$/)
+  return match?.[1] ?? ''
+}
+
+/**
+ * Keep the diff inside the character budget, in three tiers: paths the
+ * Executor named as focus areas or actually edited this turn, then ordinary
+ * changes, then lockfiles and build output. Without the first tier an
+ * unrelated pre-existing change could consume the whole review window.
+ */
+export function prioritizeDiff(diffText, charBudget, priority) {
+  if (diffText.length <= charBudget) return { diff: diffText, omitted: [], omittedPaths: new Set() }
+  const chunks = diffText.split(/^(?=diff --git )/m).filter(chunk => chunk.length > 0)
+  const urgent = []
+  const primary = []
+  const secondary = []
+  for (const chunk of chunks) {
+    const path = diffChunkPath(chunk)
+    if (pathMatchesPriority(path, priority)) urgent.push(chunk)
+    else if (LOW_PRIORITY_DIFF_RE.test(path)) secondary.push(chunk)
+    else primary.push(chunk)
+  }
+  const kept = []
+  const omitted = []
+  const omittedPaths = new Set()
+  let used = 0
+  for (const chunk of [...urgent, ...primary, ...secondary]) {
+    if (used + chunk.length <= charBudget) {
+      kept.push(chunk)
+      used += chunk.length
+      continue
+    }
+    if (kept.length === 0) {
+      kept.push(clip(chunk, charBudget))
+      used = charBudget
+    }
+    const header = chunk.split('\n', 1)[0] ?? ''
+    omitted.push(header.replace(/^diff --git /, ''))
+    const path = diffChunkPath(chunk)
+    if (path.length > 0) omittedPaths.add(path)
+  }
+  const suffix = omitted.length === 0 ? '' : `\n…[diff clipped to budget; omitted: ${clip(omitted.join(', '), 500)}]`
+  return { diff: `${kept.join('')}${suffix}`, omitted, omittedPaths }
 }
 
 function requirementsSignature(digest) {
@@ -398,6 +555,11 @@ function syncReviewTurn(state, marker) {
   state.reviewEvidence = undefined
   state.reviewThread = undefined
   state.reviewEpoch = 0
+  state.threadCacheIneffective = false
+  state.reviewRouteKey = undefined
+  state.reviewReqSig = undefined
+  state.reviewUnavailable = false
+  state.lastUnavailable = false
 }
 
 /**
@@ -520,6 +682,10 @@ function applyOrchestratorPreset(ctx, config = {}) {
   // Re-reviews send only what changed since the previous review. Set false to
   // always send the complete diff (for example when debugging the reviewer).
   const incrementalReview = config.incrementalReview !== false
+  const reviewThread = config.reviewThread === 'always' || config.reviewThread === 'off'
+    ? config.reviewThread
+    : 'auto'
+  const threadingAllowed = incrementalReview && reviewThread !== 'off'
 
   const configDefaults = {
     selection: normalizeSelection(
@@ -571,7 +737,11 @@ function applyOrchestratorPreset(ctx, config = {}) {
         reviewEvidence: undefined,
         reviewThread: undefined,
         reviewEpoch: 0,
+        threadCacheIneffective: false,
+        reviewRouteKey: undefined,
+        reviewReqSig: undefined,
         lastUnavailable: false,
+        reviewUnavailable: false,
         nudges: 0,
         declined: false,
         errorStreak: 0,
@@ -782,7 +952,8 @@ function applyOrchestratorPreset(ctx, config = {}) {
   function runGit(args, cwd, signal) {
     return new Promise(resolve => {
       try {
-        execFile('git', args, { cwd, maxBuffer: 8 * 1024 * 1024, signal, timeout: 20_000 }, (error, stdout) => {
+        const fullArgs = args[0] === '-c' ? args : ['-c', 'core.quotepath=false', ...args]
+        execFile('git', fullArgs, { cwd, maxBuffer: 8 * 1024 * 1024, signal, timeout: 20_000 }, (error, stdout) => {
           resolve(error === null ? String(stdout) : undefined)
         })
       } catch {
@@ -850,38 +1021,6 @@ function applyOrchestratorPreset(ctx, config = {}) {
     const hash = createHash('sha256')
     hash.update(snap.join('\n'))
     return `fs:${hash.digest('hex')}`
-  }
-
-  /** Undo git's `core.quotePath` C-style quoting for one porcelain path. */
-  function unquoteGitPath(value) {
-    const raw = value.trim()
-    if (!(raw.startsWith('"') && raw.endsWith('"'))) return raw
-    const inner = raw.slice(1, -1)
-    let out = ''
-    for (let index = 0; index < inner.length; index += 1) {
-      const current = inner[index]
-      if (current !== '\\') {
-        out += current
-        continue
-      }
-      const next = inner[index + 1]
-      index += 1
-      if (next === 'n') out += '\n'
-      else if (next === 't') out += '\t'
-      else if (next === 'r') out += '\r'
-      else if (next === '\\' || next === '"') out += next
-      else if (next !== undefined && /[0-7]/.test(next)) {
-        let octal = next
-        while (octal.length < 3 && index + 1 < inner.length && /[0-7]/.test(inner[index + 1])) {
-          octal += inner[index + 1]
-          index += 1
-        }
-        out += String.fromCharCode(Number.parseInt(octal, 8))
-      } else if (next !== undefined) {
-        out += next
-      }
-    }
-    return out
   }
 
   function sniffImageMediaType(buffer) {
@@ -960,16 +1099,15 @@ function applyOrchestratorPreset(ctx, config = {}) {
   }
 
   /**
-   * Turn local screenshot paths into durable image attachments the Orchestrator
-   * model can actually see. The model has no tools, so a path string alone made
-   * visual review useless. Falls back to a text note when the Host has no
-   * attachment service or the image is refused.
+   * Read and hash local screenshot files in memory before admitting attachments,
+   * so follow-up rounds in a multi-turn thread can skip unchanged screenshots
+   * without writing duplicate attachments or paying for identical images again.
    */
-  async function collectScreenshotImages(cwd, screenshots, capacity) {
+  function readScreenshotCandidates(cwd, screenshots, capacity) {
     if (capacity <= 0 || !Array.isArray(screenshots) || screenshots.length === 0) {
-      return { images: [], notes: [] }
+      return { candidates: [], notes: [] }
     }
-    const parts = []
+    const candidates = new Map()
     const notes = []
     for (const raw of screenshots.slice(0, capacity)) {
       if (typeof raw !== 'string' || raw.trim().length === 0) continue
@@ -979,6 +1117,7 @@ function applyOrchestratorPreset(ctx, config = {}) {
         notes.push(`${requested} (outside the working directory)`)
         continue
       }
+      if (candidates.has(full)) continue
       let buffer
       try {
         const stats = statSync(full)
@@ -996,86 +1135,55 @@ function applyOrchestratorPreset(ctx, config = {}) {
         notes.push(`${requested} (not a supported image)`)
         continue
       }
-      parts.push({ type: 'image', mediaType, data: buffer.toString('base64'), name: basename(full) })
+      const sha256 = createHash('sha256').update(buffer).digest('hex')
+      candidates.set(full, {
+        key: full,
+        requested,
+        name: basename(full),
+        mediaType,
+        buffer,
+        sha256,
+      })
     }
-    if (parts.length === 0) return { images: [], notes }
+    return { candidates: [...candidates.values()], notes }
+  }
 
+  async function admitScreenshotCandidates(candidates) {
+    if (!Array.isArray(candidates) || candidates.length === 0) {
+      return { images: [], admittedCandidates: [], notes: [] }
+    }
     const attachments = ctx.get('attachments')
     if (attachments === undefined || typeof attachments.admitPromptContent !== 'function') {
-      notes.push('(this Host cannot attach local images to the Orchestrator call)')
-      return { images: [], notes }
+      return {
+        images: [],
+        admittedCandidates: [],
+        notes: ['(this Host cannot attach local images to the Orchestrator call)'],
+      }
     }
+    const parts = candidates.map(c => ({
+      type: 'image',
+      mediaType: c.mediaType,
+      data: c.buffer.toString('base64'),
+      name: c.name,
+    }))
     try {
       const admitted = await attachments.admitPromptContent(parts)
-      const images = admitted
-        .filter(part => part?.type === 'image' && part.attachment !== undefined)
-        .map(part => part.attachment)
-      return { images, notes }
+      const images = []
+      const admittedCandidates = []
+      admitted.forEach((part, index) => {
+        if (part?.type === 'image' && part.attachment !== undefined) {
+          images.push(part.attachment)
+          if (index < candidates.length) admittedCandidates.push(candidates[index])
+        }
+      })
+      return { images, admittedCandidates, notes: [] }
     } catch (error) {
-      notes.push(`(image attachment refused: ${error instanceof Error ? error.message : String(error)})`)
-      return { images: [], notes }
-    }
-  }
-
-  /** Whether one repository path is a focus area or was edited this turn. */
-  function pathMatchesPriority(path, priority) {
-    if (priority === undefined || priority.size === 0) return false
-    if (priority.has(path)) return true
-    const base = path.split('/').pop()
-    for (const candidate of priority) {
-      if (candidate === path || candidate === base) return true
-      if (candidate.endsWith(`/${path}`) || path.endsWith(`/${candidate}`)) return true
-      // A bare basename focus (`app.js`) should match any directory.
-      if (!candidate.includes('/') && base === candidate) return true
-    }
-    return false
-  }
-
-  /**
-   * Keep the diff inside the character budget, in three tiers: paths the
-   * Executor named as focus areas or actually edited this turn, then ordinary
-   * changes, then lockfiles and build output. Without the first tier an
-   * unrelated pre-existing change could consume the whole review window.
-   */
-  function prioritizeDiff(diffText, charBudget, priority) {
-    if (diffText.length <= charBudget) return { diff: diffText, omitted: [] }
-    const chunks = diffText.split(/^(?=diff --git )/m).filter(chunk => chunk.length > 0)
-    const urgent = []
-    const primary = []
-    const secondary = []
-    for (const chunk of chunks) {
-      const header = chunk.split('\n', 1)[0] ?? ''
-      const match = header.match(/^diff --git a\/.+ b\/(.+)$/)
-      const path = match?.[1] ?? ''
-      if (pathMatchesPriority(path, priority)) urgent.push(chunk)
-      else if (LOW_PRIORITY_DIFF_RE.test(path)) secondary.push(chunk)
-      else primary.push(chunk)
-    }
-    const kept = []
-    const omitted = []
-    let used = 0
-    for (const chunk of [...urgent, ...primary, ...secondary]) {
-      if (used + chunk.length <= charBudget) {
-        kept.push(chunk)
-        used += chunk.length
-        continue
+      return {
+        images: [],
+        admittedCandidates: [],
+        notes: [`(image attachment refused: ${error instanceof Error ? error.message : String(error)})`],
       }
-      if (kept.length === 0) {
-        kept.push(clip(chunk, charBudget))
-        used = charBudget
-      }
-      const header = chunk.split('\n', 1)[0] ?? ''
-      omitted.push(header.replace(/^diff --git /, ''))
     }
-    const suffix = omitted.length === 0 ? '' : `\n…[diff clipped to budget; omitted: ${clip(omitted.join(', '), 500)}]`
-    return { diff: `${kept.join('')}${suffix}`, omitted }
-  }
-
-  /** The repository path a `diff --git` chunk belongs to. */
-  function diffChunkPath(chunk) {
-    const header = chunk.split('\n', 1)[0] ?? ''
-    const match = header.match(/^diff --git a\/.+ b\/(.+)$/)
-    return match?.[1] ?? ''
   }
 
   async function collectRepositoryEvidence(cwd, signal, charBudget = diffMaxChars, priority) {
@@ -1141,11 +1249,7 @@ function applyOrchestratorPreset(ctx, config = {}) {
     }
     // Only the chunks that fit the budget count as reviewed; a file trimmed in
     // this round must be treated as new in the next one, not "unchanged".
-    const omittedPaths = new Set()
-    for (const entry of prioritized.omitted) {
-      const match = /^a\/.+ b\/(.+)$/.exec(entry)
-      if (match !== null) omittedPaths.add(match[1])
-    }
+    const omittedPaths = prioritized.omittedPaths
     const chunks = new Map()
     for (const chunk of body.split(/^(?=diff --git )/m).filter(item => item.length > 0)) {
       const path = diffChunkPath(chunk)
@@ -1239,6 +1343,7 @@ function applyOrchestratorPreset(ctx, config = {}) {
     messages: explicitMessages,
     sessionId: explicitSessionId,
     kind,
+    trackReviewUnavailable = kind === 'review',
     signal,
     step,
   }) {
@@ -1300,6 +1405,7 @@ function applyOrchestratorPreset(ctx, config = {}) {
           untrack()
           const msg = retryError instanceof Error ? retryError.message : String(retryError)
           state.lastUnavailable = true
+          if (trackReviewUnavailable) state.reviewUnavailable = true
           publishLive({ status: 'unavailable', summary: msg })
           return { text: '', unavailable: true, interrupted: interruptedByUser, truncated: false, failure: msg }
         }
@@ -1309,6 +1415,7 @@ function applyOrchestratorPreset(ctx, config = {}) {
         untrack()
         const msg = error instanceof Error ? error.message : String(error)
         state.lastUnavailable = true
+        if (trackReviewUnavailable) state.reviewUnavailable = true
         publishLive({ status: 'unavailable', summary: msg })
         return { text: '', unavailable: true, interrupted: interruptedByUser, truncated: false, failure: msg }
       }
@@ -1401,11 +1508,13 @@ function applyOrchestratorPreset(ctx, config = {}) {
     }
     if (unavailable) {
       state.lastUnavailable = true
+      if (trackReviewUnavailable) state.reviewUnavailable = true
       publishLive({ status: 'unavailable', summary: failure })
       return { text: '', usage, interrupted: false, unavailable: true, truncated: false, failure }
     }
 
     state.lastUnavailable = false
+    if (trackReviewUnavailable) state.reviewUnavailable = false
     return {
       text: answer.trim(),
       usage,
@@ -1447,6 +1556,7 @@ function applyOrchestratorPreset(ctx, config = {}) {
         images: [],
         sessionId: orchestratorSessionId(rootId, state.turnMarker, `repair-${state.calls}`),
         kind: 'review',
+        trackReviewUnavailable: false,
         signal,
       })
       if (res.interrupted || res.unavailable || res.text.trim().length === 0) return undefined
@@ -1850,7 +1960,7 @@ function applyOrchestratorPreset(ctx, config = {}) {
       const budget = await resolveContextBudget(selection, exec.signal)
       const digest = extractConversationDigest(exec.agent.session.deriveMessages(), budget)
       const cwd = exec.agent.session.header.cwd
-      const screenshots = await collectScreenshotImages(
+      const screenshotRead = readScreenshotCandidates(
         cwd,
         args.screenshots,
         Math.max(0, MAX_FORWARDED_IMAGES - digest.images.length),
@@ -1858,13 +1968,20 @@ function applyOrchestratorPreset(ctx, config = {}) {
       const routeKey = routeKeyOf(selection)
       const reqSig = requirementsSignature(digest)
       // Reset the multi-turn review thread (and incremental diff baseline) if
-      // the Orchestrator model changed, requirements changed, or incremental
-      // review is disabled, so a fresh reviewer never receives partial diffs.
-      if (state.reviewThread !== undefined && (!incrementalReview || state.reviewThread.routeKey !== routeKey || state.reviewThread.reqSig !== reqSig)) {
+      // the Orchestrator model changed, requirements changed, or threading is
+      // disabled, so a fresh reviewer never receives partial diffs.
+      if (
+        (state.reviewRouteKey !== undefined && state.reviewRouteKey !== routeKey)
+        || (state.reviewReqSig !== undefined && state.reviewReqSig !== reqSig)
+        || (state.reviewThread !== undefined && (!threadingAllowed || state.reviewThread.routeKey !== routeKey || state.reviewThread.reqSig !== reqSig))
+      ) {
         state.reviewThread = undefined
         state.reviewEvidence = undefined
+        state.threadCacheIneffective = false
         state.reviewEpoch = (state.reviewEpoch ?? 0) + 1
       }
+      state.reviewRouteKey = routeKey
+      state.reviewReqSig = reqSig
 
       const priority = priorityPathsFor(state, cwd, args.focus)
       let evidence
@@ -1887,20 +2004,23 @@ function applyOrchestratorPreset(ctx, config = {}) {
         }
         return { role: 'user', content }
       }
-      const submissionEvidenceLines = [
+      const buildSubmissionLines = (attachedImages, extraNotes, unchangedList) => [
         `Verification commands & real outputs:\n${clip(args.verification ?? '(none provided by Executor)', 6000)}`,
         ...(Array.isArray(args.screenshots) && args.screenshots.length > 0
           ? [`Screenshots / visual artifacts:\n${args.screenshots.map(s => `- ${s}`).join('\n')}`]
           : []),
-        ...(screenshots.images.length > 0
-          ? [`Attached ${screenshots.images.length} screenshot image(s) from disk for visual review.`]
+        ...(attachedImages.length > 0
+          ? [`Attached ${attachedImages.length} screenshot image(s) from disk for visual review.`]
           : []),
-        ...(screenshots.notes.length > 0
-          ? [`Unattached screenshots: ${screenshots.notes.join('; ')}`]
+        ...(unchangedList.length > 0
+          ? [`Screenshots unchanged since earlier round: ${unchangedList.map(c => c.requested).join(', ')}`]
+          : []),
+        ...(extraNotes.length > 0
+          ? [`Unattached screenshots: ${extraNotes.join('; ')}`]
           : []),
         ...(Array.isArray(args.focus) && args.focus.length > 0 ? [`Focus areas: ${args.focus.join(', ')}`] : []),
       ]
-      const buildFullReviewMessage = () => {
+      const buildFullReviewMessage = (screenshotImages, screenshotNotes) => {
         // Static sections first (requirements, plan, decisions, submission header),
         // dynamic sections last (prior findings, diff evidence) to maximize prefix
         // cache hits whenever a single-turn fallback runs.
@@ -1915,7 +2035,7 @@ function applyOrchestratorPreset(ctx, config = {}) {
           '[final review submission from Executor]',
           ...(cwd === undefined ? [] : [`Working directory: ${cwd}`]),
           ...(args.summary ? [`Executor summary:\n${clip(args.summary, 4000)}`] : []),
-          ...submissionEvidenceLines,
+          ...buildSubmissionLines(screenshotImages, screenshotNotes, []),
           ...(state.lastFindings.length > 0
             ? [
                 '',
@@ -1925,13 +2045,32 @@ function applyOrchestratorPreset(ctx, config = {}) {
             : []),
           ...(evidenceText ? ['', evidenceText] : []),
         ]
-        return buildUserMessage(sections.join('\n'), [...digest.images, ...screenshots.images])
+        return buildUserMessage(sections.join('\n'), [...digest.images, ...screenshotImages])
       }
 
       let messagesToSend
       let pendingUserMsg
-      if (incrementalReview && state.reviewThread !== undefined && state.reviewThread.messages.length >= 2) {
+      let sentScreenshotCandidates = []
+      let activeReviewMode = !threadingAllowed
+        ? 'single_config'
+        : (state.threadCacheIneffective ? 'single_auto_no_cache' : 'threaded')
+
+      const canAttemptFollowUp = threadingAllowed
+        && !state.threadCacheIneffective
+        && state.reviewThread !== undefined
+        && state.reviewThread.messages.length >= 2
+
+      if (canAttemptFollowUp) {
         const thread = state.reviewThread
+        const sentBefore = thread.sentScreenshots ?? new Map()
+        const freshCandidates = []
+        const unchangedCandidates = []
+        for (const candidate of screenshotRead.candidates) {
+          if (sentBefore.get(candidate.key) === candidate.sha256) unchangedCandidates.push(candidate)
+          else freshCandidates.push(candidate)
+        }
+        const freshAdmitted = await admitScreenshotCandidates(freshCandidates)
+        const followUpNotes = [...screenshotRead.notes, ...freshAdmitted.notes]
         const followUpSections = [
           `[re-review round ${round} — incremental update]`,
           ...(state.plan && state.plan !== thread.planSnapshot
@@ -1946,27 +2085,38 @@ function applyOrchestratorPreset(ctx, config = {}) {
             : []),
           ...(args.summary ? ['', `Executor summary:\n${clip(args.summary, 4000)}`] : []),
           '',
-          ...submissionEvidenceLines,
+          ...buildSubmissionLines(freshAdmitted.images, followUpNotes, unchangedCandidates),
           ...(evidenceText ? ['', evidenceText] : []),
           '',
           'Re-check the findings from your earlier review against the updated evidence and verification outputs above, and reply with the updated JSON verdict.',
         ]
-        const followUpMsg = buildUserMessage(followUpSections.join('\n'), screenshots.images)
+        const followUpMsg = buildUserMessage(followUpSections.join('\n'), freshAdmitted.images)
         const candidateMessages = [...thread.messages, followUpMsg]
         if (estimateMessagesTokens(ORCHESTRATOR_REVIEW_PROMPT, candidateMessages) <= budget) {
           messagesToSend = candidateMessages
           pendingUserMsg = followUpMsg
+          sentScreenshotCandidates = freshAdmitted.admittedCandidates
+          activeReviewMode = 'threaded'
         } else {
           // Thread grew past the context budget: reset to a fresh single-turn
-          // incremental prompt instead of overflowing the context window.
+          // incremental prompt instead of overflowing the context window,
+          // re-admitting all screenshots so the fresh call sees them all.
           state.reviewThread = undefined
           state.reviewEpoch = (state.reviewEpoch ?? 0) + 1
-          pendingUserMsg = buildFullReviewMessage()
+          const restAdmitted = await admitScreenshotCandidates(unchangedCandidates)
+          const allImages = [...freshAdmitted.images, ...restAdmitted.images]
+          const allNotes = [...screenshotRead.notes, ...freshAdmitted.notes, ...restAdmitted.notes]
+          pendingUserMsg = buildFullReviewMessage(allImages, allNotes)
           messagesToSend = [pendingUserMsg]
+          sentScreenshotCandidates = [...freshAdmitted.admittedCandidates, ...restAdmitted.admittedCandidates]
+          activeReviewMode = 'single_budget'
         }
       } else {
-        pendingUserMsg = buildFullReviewMessage()
+        const allAdmitted = await admitScreenshotCandidates(screenshotRead.candidates)
+        const allNotes = [...screenshotRead.notes, ...allAdmitted.notes]
+        pendingUserMsg = buildFullReviewMessage(allAdmitted.images, allNotes)
         messagesToSend = [pendingUserMsg]
+        sentScreenshotCandidates = allAdmitted.admittedCandidates
       }
 
       const reviewSessionId = orchestratorSessionId(
@@ -1984,7 +2134,13 @@ function applyOrchestratorPreset(ctx, config = {}) {
         signal: exec.signal,
       })
 
+      const invalidateReviewSession = () => {
+        state.reviewThread = undefined
+        state.reviewEpoch = (state.reviewEpoch ?? 0) + 1
+      }
+
       if (res.interrupted) {
+        invalidateReviewSession()
         return {
           verdict: 'interrupted',
           summary: 'Orchestrator review was interrupted because the user sent a new message.',
@@ -1997,6 +2153,7 @@ function applyOrchestratorPreset(ctx, config = {}) {
       }
 
       if (res.unavailable) {
+        invalidateReviewSession()
         appendSessionOrchestrationEntry(rootId, 'reviews', {
           verdict: 'unavailable',
           summary: clip(res.failure ?? 'Orchestrator unavailable', 300),
@@ -2007,6 +2164,7 @@ function applyOrchestratorPreset(ctx, config = {}) {
         })
         patchSessionOrchestration(rootId, {
           reviewGate: state.reviewGate,
+          reviewMode: activeReviewMode,
           usage: { ...state.usage },
         })
         return {
@@ -2030,6 +2188,7 @@ function applyOrchestratorPreset(ctx, config = {}) {
         }
       }
       if (!parsed.ok) {
+        invalidateReviewSession()
         state.reviewGate = 'failed'
         state.reviewRoundsInTurn = round
         state.dirty = false
@@ -2049,6 +2208,7 @@ function applyOrchestratorPreset(ctx, config = {}) {
         })
         patchSessionOrchestration(rootId, {
           reviewGate: state.reviewGate,
+          reviewMode: activeReviewMode,
           usage: { ...state.usage },
         })
         res.publishLive?.({ status: 'review_fail', verdict: 'fail', summary: parsed.error })
@@ -2064,11 +2224,28 @@ function applyOrchestratorPreset(ctx, config = {}) {
       }
 
       // This round saw and parsed the current evidence; the next round diffs against
-      // it and continues the immutable [u1, a1, ...] prefix for cache hits.
+      // it and continues the immutable [u1, a1, ...] prefix when caching is effective.
       if (evidence !== undefined && incrementalReview) {
         state.reviewEvidence = { chunks: evidence.chunks, untracked: evidence.untracked }
       }
-      if (incrementalReview) {
+
+      const measuredPromptTokens = totalInputTokens(res.usage)
+      const roundPromptTokens = measuredPromptTokens > 0
+        ? measuredPromptTokens
+        : estimateMessagesTokens(ORCHESTRATOR_REVIEW_PROMPT, messagesToSend)
+      const prevPromptTokens = state.reviewThread?.lastPromptTokens ?? 0
+      const explicitZeroCache = typeof res.usage?.cacheReadTokens === 'number' && res.usage.cacheReadTokens === 0
+      const noCacheOnFollowUp = reviewThread === 'auto'
+        && messagesToSend.length >= 3
+        && explicitZeroCache
+        && prevPromptTokens >= 1500
+
+      if (noCacheOnFollowUp) {
+        state.threadCacheIneffective = true
+        state.reviewThread = undefined
+        state.reviewEpoch = (state.reviewEpoch ?? 0) + 1
+        activeReviewMode = 'single_auto_no_cache'
+      } else if (threadingAllowed && !state.threadCacheIneffective) {
         const sentUserMsg = res.sentMessages?.at(-1) ?? pendingUserMsg
         const assistantText = recoveredFrom === undefined
           ? res.text
@@ -2086,12 +2263,20 @@ function applyOrchestratorPreset(ctx, config = {}) {
             : { source: { provider: selection.provider, replayState: res.replayState } }),
         }
         const baseMessages = state.reviewThread !== undefined ? state.reviewThread.messages : []
+        const sentScreenshots = new Map(state.reviewThread?.sentScreenshots ?? [])
+        if (sentUserMsg?.content?.some(block => block?.type === 'image') === true) {
+          for (const candidate of sentScreenshotCandidates) {
+            sentScreenshots.set(candidate.key, candidate.sha256)
+          }
+        }
         state.reviewThread = {
           routeKey,
           reqSig,
           planSnapshot: state.plan,
           decisionsCount: state.decisions.length,
           messages: [...baseMessages, sentUserMsg, assistantMsg],
+          sentScreenshots,
+          lastPromptTokens: roundPromptTokens,
         }
       }
 
@@ -2117,6 +2302,7 @@ function applyOrchestratorPreset(ctx, config = {}) {
       })
       patchSessionOrchestration(rootId, {
         reviewGate: state.reviewGate,
+        reviewMode: activeReviewMode,
         usage: { ...state.usage },
       })
 
@@ -2340,7 +2526,10 @@ function applyOrchestratorPreset(ctx, config = {}) {
         }
       }
 
-      if (role === 'orchestrator') taskState.declined = false
+      if (role === 'orchestrator') {
+        taskState.declined = false
+        taskState.reviewUnavailable = false
+      }
       let warning
       try {
         cachedStore = writeOrchestratorPreference({
@@ -2535,28 +2724,33 @@ function applyOrchestratorPreset(ctx, config = {}) {
       return result
     }
 
+    const markWorkspaceDirty = () => {
+      state.dirty = true
+      state.reviewUnavailable = false
+      state.reviewGate = 'needs_review'
+      if (getSessionOrchestration(rootId)?.reviewGate !== state.reviewGate) {
+        patchSessionOrchestration(rootId, { reviewGate: state.reviewGate })
+      }
+    }
+
     if (isWrite) {
       noteTouchedFiles(state, cwd, writtenPathsOf(execution.args))
-      state.dirty = true
-      state.reviewGate = 'needs_review'
+      markWorkspaceDirty()
       return result
     }
 
     if (isShell && cwd !== undefined) {
       if (before === undefined) {
-        state.dirty = true
-        state.reviewGate = 'needs_review'
+        markWorkspaceDirty()
         return result
       }
       const after = await workspaceFingerprint(cwd, execution.signal).catch(() => undefined)
       if (after !== undefined && after === before) return result
-      state.dirty = true
-      state.reviewGate = 'needs_review'
+      markWorkspaceDirty()
       return result
     }
 
-    state.dirty = true
-    state.reviewGate = 'needs_review'
+    markWorkspaceDirty()
     return result
   }), 'orchestrator-mode.change-tracker')
 
@@ -2636,7 +2830,7 @@ function applyOrchestratorPreset(ctx, config = {}) {
     const selection = effective.activeSelection
     if (selection === undefined) return
     const state = stateOf(effective.rootId)
-    if (state.declined || state.lastUnavailable || state.calls >= maxCallsPerTask) return
+    if (state.declined || state.reviewUnavailable || state.calls >= maxCallsPerTask) return
 
     // A new turn resets the review budget. Prefer the user-message count (Tool
     // calls have no turn number); fall back to the turn id when unavailable.
@@ -2647,6 +2841,7 @@ function applyOrchestratorPreset(ctx, config = {}) {
     if (state.reviewGate === 'failed') {
       if (state.reviewRoundsInTurn >= maxReviewRounds) {
         state.reviewGate = 'clean'
+        patchSessionOrchestration(effective.rootId, { reviewGate: state.reviewGate })
         agent.steer(createNoticeMessage(
           `Orchestrator review failed ${maxReviewRounds} times in a row. Stop automatic retries and honestly report the remaining unresolved findings and trade-offs to the user.`,
           `Orchestrator 连续 ${maxReviewRounds} 轮未通过，请向用户如实汇报分歧`,

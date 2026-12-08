@@ -6,8 +6,18 @@ import { join } from 'node:path'
 
 process.env.DSH_HOME = mkdtempSync(join(tmpdir(), 'orch-mode-test-'))
 
-const { apply, inject: rootInject, parseReviewVerdict } = await import('../index.js')
-const { getLiveStatus, getTaskUsage, loadStore } = await import('../state.js')
+const { apply, inject: rootInject, parseReviewVerdict, formatCallUsage, unquoteGitPath, diffChunkPath, prioritizeDiff } = await import('../index.js')
+const {
+  cacheHitRate,
+  emptyUsage,
+  getLiveStatus,
+  getSessionOrchestration,
+  getTaskUsage,
+  loadStore,
+  recordOrchestratorUsage,
+  totalInputTokens,
+  usageLine,
+} = await import('../state.js')
 
 assert.deepEqual(rootInject, [])
 
@@ -281,7 +291,7 @@ const passReview = await tools.get('orchestrator_review').execute({
   verification: 'node --test -> 2 passed',
 }, { agent })
 assert.equal(passReview.verdict, 'pass')
-assert.equal(passReview.usage, '200 in / 60 out (50% cached)')
+assert.equal(passReview.usage, '300 in / 60 out (33% cached)')
 assert.equal(lastStreamOptions.sessionId, 'session-orch-1#orch-r1')
 assert.equal(lastStreamOptions.messages.length, 3, 're-review continues the multi-turn review thread')
 assert.equal(lastStreamOptions.messages[0].role, 'user')
@@ -748,7 +758,7 @@ assert.ok(
   nextCacheUsage = { inputTokens: 1400, outputTokens: 50, cacheReadTokens: 1190 }
   cacheResponses.push(JSON.stringify({ verdict: 'pass', summary: 'Looks good', findings: [] }))
   const r2 = await cacheTools.get('orchestrator_review').execute({ summary: 'v3', verification: 'ok' }, { agent: cacheAgent })
-  assert.equal(r2.usage, '1400 in / 50 out (85% cached)')
+  assert.equal(r2.usage, '2590 in / 50 out (46% cached)')
   assert.equal(capturedCalls[3].sessionId, 'session-cache-1#orch-r1')
   assert.equal(capturedCalls[3].messages.length, 3)
   assert.deepEqual(capturedCalls[3].messages[0], capturedCalls[2].messages[0], 'u1 stays byte-identical across review rounds')
@@ -807,6 +817,525 @@ assert.ok(
   const subIdx = overflowText.indexOf('[final review submission from Executor]')
   const findIdx = overflowText.indexOf('[previous round findings')
   assert.ok(reqIdx >= 0 && subIdx > reqIdx && findIdx > subIdx, 'static sections precede previous round findings in single-turn fallback')
+}
+
+// 25. v0.5.1 #1: Total input & cache hit rate include cacheReadTokens and cacheWriteTokens,
+// and missing cacheReadTokens never fabricates "0% cached".
+{
+  assert.equal(
+    formatCallUsage({ inputTokens: 100, cacheReadTokens: 100, outputTokens: 20 }),
+    '200 in / 20 out (50% cached)',
+  )
+  assert.equal(
+    formatCallUsage({ inputTokens: 100, cacheReadTokens: 100, cacheWriteTokens: 200, outputTokens: 20 }),
+    '400 in / 20 out (25% cached, 200 cache-write)',
+  )
+  assert.equal(
+    formatCallUsage({ inputTokens: 100, outputTokens: 20 }),
+    '100 in / 20 out',
+  )
+  assert.equal(
+    formatCallUsage({ inputTokens: 100, cacheReadTokens: 0, outputTokens: 20 }),
+    '100 in / 20 out (0% cached)',
+  )
+
+  const ledger = emptyUsage()
+  recordOrchestratorUsage(ledger, {
+    kind: 'review',
+    usage: { inputTokens: 100, cacheReadTokens: 100, cacheWriteTokens: 200, outputTokens: 20 },
+    durationMs: 500,
+  })
+  assert.equal(totalInputTokens(ledger), 400)
+  assert.equal(cacheHitRate(ledger), 25)
+  assert.equal(ledger.cacheWrite, 200)
+  assert.equal(ledger.cacheReported, true)
+  const line = usageLine(ledger)
+  assert.ok(line.includes('400 in (25% cached), 200 cache-write, 20 out'), `unexpected usageLine: ${line}`)
+
+  const unreported = emptyUsage()
+  recordOrchestratorUsage(unreported, {
+    kind: 'plan',
+    usage: { inputTokens: 150, outputTokens: 30 },
+    durationMs: 200,
+  })
+  assert.equal(unreported.cacheReported, false)
+  assert.equal(cacheHitRate(unreported), undefined)
+  assert.ok(!usageLine(unreported).includes('% cached'))
+}
+
+// 26. v0.5.1 #2: Follow-up screenshot deduplication by SHA-256 before attachment admission
+{
+  const shotTools = new Map()
+  let admitCallCount = 0
+  let lastAdmittedCount = 0
+  const shotCalls = []
+  let shotContextWindow = 64000
+  const shotLlm = {
+    listProviders: () => [{ id: 'mock', name: 'Mock' }],
+    listModels: async () => [{ id: 'vision', name: 'Vision', inputModalities: ['text', 'image'] }],
+    resolveModelInfo: async () => ({
+      provider: 'mock',
+      id: 'vision',
+      name: 'Vision',
+      context: { contextWindow: shotContextWindow },
+      inputModalities: ['text', 'image'],
+    }),
+    prepareCall: async (config) => ({
+      config,
+      context: { contextWindow: shotContextWindow },
+      inputModalities: ['text', 'image'],
+      stream: async function* (options) {
+        shotCalls.push(structuredClone(options.messages))
+        yield { type: 'text-delta', index: 0, text: JSON.stringify({ verdict: 'fail', summary: 'Check shots', findings: [{ severity: 'major', problem: 'Adjust layout' }] }) }
+        yield { type: 'usage', usage: { inputTokens: 500, outputTokens: 40, cacheReadTokens: 200 } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      },
+    }),
+  }
+  const shotCtx = {
+    tools: { register: def => shotTools.set(def.name, def) },
+    get(name) {
+      if (name === 'systemPrompt') return { section: () => () => {} }
+      if (name === 'llm') return shotLlm
+      if (name === 'attachments') {
+        return {
+          async admitPromptContent(parts) {
+            admitCallCount += 1
+            lastAdmittedCount = parts.length
+            return parts.map((p, idx) => ({
+              type: 'image',
+              attachment: { attachmentId: `sha256:shot-${admitCallCount}-${idx}`, mediaType: p.mediaType, bytes: 100 },
+            }))
+          },
+        }
+      }
+      return undefined
+    },
+    effect(fn) { fn(); return () => {} },
+    inject(deps, fn) { if (deps.includes('tools')) fn(shotCtx) },
+    on() { return () => {} },
+  }
+  apply(shotCtx, { maxReviewRounds: 5, reviewThread: 'always' })
+
+  const shotRepo = mkdtempSync(join(tmpdir(), 'orch-shots-'))
+  execFileSync('git', ['init'], { cwd: shotRepo })
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: shotRepo })
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: shotRepo })
+  writeFileSync(join(shotRepo, 'index.html'), '<h1>v1</h1>\n', 'utf8')
+  execFileSync('git', ['add', '.'], { cwd: shotRepo })
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: shotRepo })
+  const pngHeader = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+  writeFileSync(join(shotRepo, 'shot-a.png'), Buffer.from([...pngHeader, 1, 2, 3, 4]))
+  writeFileSync(join(shotRepo, 'shot-b.png'), Buffer.from([...pngHeader, 5, 6, 7, 8]))
+
+  const shotAgent = {
+    id: 'session-shot-dedup',
+    steered: [],
+    steer(msg) { this.steered.push(msg) },
+    session: {
+      header: { id: 'session-shot-dedup', cwd: shotRepo },
+      deriveMessages: () => [{ role: 'user', content: [{ type: 'text', text: 'Verify UI shots' }] }],
+    },
+  }
+  await shotTools.get('orchestrator_select').execute({
+    role: 'orchestrator', provider: 'mock', model: 'vision', scope: 'session', userNamed: true,
+  }, { agent: shotAgent, callId: 'shot-sel' })
+
+  // Round 1: both screenshots admitted and attached
+  await shotTools.get('orchestrator_review').execute({
+    summary: 'r1', verification: 'ok', screenshots: ['shot-a.png', 'shot-b.png'],
+  }, { agent: shotAgent })
+  assert.equal(admitCallCount, 1)
+  assert.equal(lastAdmittedCount, 2)
+  assert.equal(shotCalls[0][0].content.filter(b => b.type === 'image').length, 2)
+
+  // Round 2 & 3 with identical screenshots: zero admitPromptContent calls, no image blocks, text notes unchanged
+  await shotTools.get('orchestrator_review').execute({
+    summary: 'r2', verification: 'ok', screenshots: ['shot-a.png', 'shot-b.png'],
+  }, { agent: shotAgent })
+  assert.equal(admitCallCount, 1, 'round 2 does not re-admit identical screenshots')
+  const r2User = shotCalls[1].at(-1)
+  assert.equal(r2User.content.some(b => b.type === 'image'), false)
+  assert.ok(r2User.content[0].text.includes('Screenshots unchanged since earlier round:'))
+
+  await shotTools.get('orchestrator_review').execute({
+    summary: 'r3', verification: 'ok', screenshots: ['shot-a.png', 'shot-b.png'],
+  }, { agent: shotAgent })
+  assert.equal(admitCallCount, 1, 'round 3 does not re-admit identical screenshots')
+  assert.equal(shotCalls[2].at(-1).content.some(b => b.type === 'image'), false)
+
+  // Round 4: replace shot-b.png -> ONLY shot-b.png is admitted and attached
+  writeFileSync(join(shotRepo, 'shot-b.png'), Buffer.from([...pngHeader, 99, 98, 97, 96]))
+  await shotTools.get('orchestrator_review').execute({
+    summary: 'r4', verification: 'ok', screenshots: ['shot-a.png', 'shot-b.png'],
+  }, { agent: shotAgent })
+  assert.equal(admitCallCount, 2, 'only changed screenshot triggers admission')
+  assert.equal(lastAdmittedCount, 1)
+  const r4User = shotCalls[3].at(-1)
+  assert.equal(r4User.content.filter(b => b.type === 'image').length, 1)
+  assert.ok(r4User.content[0].text.includes('shot-a.png'))
+
+  // Budget overflow fallback re-attaches all screenshots in single-turn prompt
+  shotContextWindow = 1000 // forces budget fallback on next follow-up (budget = max(8000, ...)? wait: 8000 min, so make long summary)
+  // Actually resolveContextBudget has floor 8000; test overflow using a large diff or summary via a dedicated small-budget case
+}
+
+// 26b. Budget overflow fallback with unchanged screenshots re-admits all screenshots
+{
+  const ovTools = new Map()
+  let admitCalls = 0
+  let lastAdmitted = 0
+  const ovCalls = []
+  const ovLlm = {
+    listProviders: () => [{ id: 'mock', name: 'Mock' }],
+    listModels: async () => [{ id: 'vision-small', name: 'VisionSmall', inputModalities: ['text', 'image'] }],
+    resolveModelInfo: async () => ({
+      provider: 'mock', id: 'vision-small', name: 'VisionSmall', context: { contextWindow: 10000 }, inputModalities: ['text', 'image'],
+    }),
+    prepareCall: async (config) => ({
+      config,
+      context: { contextWindow: 10000 },
+      inputModalities: ['text', 'image'],
+      stream: async function* (options) {
+        ovCalls.push(structuredClone(options.messages))
+        yield { type: 'text-delta', index: 0, text: JSON.stringify({ verdict: 'fail', summary: 'S'.repeat(35000), findings: [{ severity: 'major', problem: 'Big' }] }) }
+        yield { type: 'usage', usage: { inputTokens: 500, outputTokens: 40, cacheReadTokens: 100 } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      },
+    }),
+  }
+  const ovCtx = {
+    tools: { register: def => ovTools.set(def.name, def) },
+    get(name) {
+      if (name === 'systemPrompt') return { section: () => () => {} }
+      if (name === 'llm') return ovLlm
+      if (name === 'attachments') {
+        return {
+          async admitPromptContent(parts) {
+            admitCalls += 1
+            lastAdmitted = parts.length
+            return parts.map((p, i) => ({ type: 'image', attachment: { attachmentId: `ov-${admitCalls}-${i}`, mediaType: p.mediaType } }))
+          },
+        }
+      }
+      return undefined
+    },
+    effect(fn) { fn(); return () => {} },
+    inject(deps, fn) { if (deps.includes('tools')) fn(ovCtx) },
+    on() { return () => {} },
+  }
+  apply(ovCtx, { reviewThread: 'always' })
+  const ovRepo = mkdtempSync(join(tmpdir(), 'orch-shot-ov-'))
+  execFileSync('git', ['init'], { cwd: ovRepo })
+  writeFileSync(join(ovRepo, 'shot.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2]))
+  const ovAgent = {
+    id: 'session-shot-ov',
+    steered: [],
+    steer() {},
+    session: { header: { id: 'session-shot-ov', cwd: ovRepo }, deriveMessages: () => [{ role: 'user', content: [{ type: 'text', text: 'UI' }] }] },
+  }
+  await ovTools.get('orchestrator_select').execute({
+    role: 'orchestrator', provider: 'mock', model: 'vision-small', scope: 'session', userNamed: true,
+  }, { agent: ovAgent, callId: 'ov-s-sel' })
+  await ovTools.get('orchestrator_review').execute({ summary: 'r1', verification: 'ok', screenshots: ['shot.png'] }, { agent: ovAgent })
+  assert.equal(admitCalls, 1)
+  await ovTools.get('orchestrator_review').execute({ summary: 'r2', verification: 'ok', screenshots: ['shot.png'] }, { agent: ovAgent })
+  assert.equal(admitCalls, 2, 'budget overflow re-admits unchanged screenshots for single-turn call')
+  assert.equal(lastAdmitted, 1)
+  assert.equal(ovCalls[1].length, 1)
+  assert.equal(ovCalls[1][0].content.filter(b => b.type === 'image').length, 1)
+  assert.equal(getSessionOrchestration('session-shot-ov')?.reviewMode, 'single_budget')
+}
+
+// 27. v0.5.1 #3: Adaptive single-turn fallback on no-cache routes + threshold/undefined protection
+{
+  const runAutoCase = async ({ reviewThread, usages }) => {
+    const tTools = new Map()
+    const calls = []
+    let callIdx = 0
+    const tLlm = {
+      listProviders: () => [{ id: 'mock', name: 'Mock' }],
+      listModels: async () => [{ id: 'm', name: 'M' }],
+      resolveModelInfo: async () => ({ provider: 'mock', id: 'm', name: 'M', context: { contextWindow: 64000 }, inputModalities: ['text'] }),
+      prepareCall: async (config) => ({
+        config,
+        context: { contextWindow: 64000 },
+        inputModalities: ['text'],
+        stream: async function* (options) {
+          calls.push({ sessionId: options.sessionId, messages: structuredClone(options.messages) })
+          const u = usages[Math.min(callIdx, usages.length - 1)]
+          callIdx += 1
+          yield { type: 'text-delta', index: 0, text: JSON.stringify({ verdict: 'fail', summary: 'retry', findings: [{ severity: 'major', problem: 'fix' }] }) }
+          if (u !== undefined) yield { type: 'usage', usage: u }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        },
+      }),
+    }
+    const tCtx = {
+      tools: { register: def => tTools.set(def.name, def) },
+      get(name) {
+        if (name === 'systemPrompt') return { section: () => () => {} }
+        if (name === 'llm') return tLlm
+        return undefined
+      },
+      effect(fn) { fn(); return () => {} },
+      inject(deps, fn) { if (deps.includes('tools')) fn(tCtx) },
+      on() { return () => {} },
+    }
+    apply(tCtx, { reviewThread, maxReviewRounds: 5 })
+    const dir = mkdtempSync(join(tmpdir(), 'orch-auto-'))
+    execFileSync('git', ['init'], { cwd: dir })
+    const sid = `session-auto-${Math.random()}`
+    const ag = {
+      id: sid,
+      steered: [],
+      steer() {},
+      session: { header: { id: sid, cwd: dir }, deriveMessages: () => [{ role: 'user', content: [{ type: 'text', text: 'Task' }] }] },
+    }
+    await tTools.get('orchestrator_select').execute({
+      role: 'orchestrator', provider: 'mock', model: 'm', scope: 'session', userNamed: true,
+    }, { agent: ag, callId: 'sel' })
+    for (let i = 0; i < 3; i += 1) {
+      writeFileSync(join(dir, 'f.js'), `export const r = ${i}\n`)
+      await tTools.get('orchestrator_review').execute({ summary: `round ${i + 1}`, verification: 'ok' }, { agent: ag })
+    }
+    return { calls, orch: getSessionOrchestration(sid) }
+  }
+
+  // auto + >=1500 first round + round 2 cacheReadTokens: 0 -> round 3 drops to single-turn with new sessionId
+  const autoFallback = await runAutoCase({
+    reviewThread: 'auto',
+    usages: [
+      { inputTokens: 1600, outputTokens: 40, cacheReadTokens: 0 },
+      { inputTokens: 2000, outputTokens: 40, cacheReadTokens: 0 },
+      { inputTokens: 1800, outputTokens: 40, cacheReadTokens: 0 },
+    ],
+  })
+  assert.equal(autoFallback.calls[1].messages.length, 3)
+  assert.equal(autoFallback.calls[2].messages.length, 1, 'round 3 switches back to single-turn')
+  assert.notEqual(autoFallback.calls[2].sessionId, autoFallback.calls[1].sessionId)
+  assert.equal(autoFallback.orch.reviewMode, 'single_auto_no_cache')
+
+  // auto + round 2 cacheReadTokens === undefined -> stays multi-turn
+  const unreportedCase = await runAutoCase({
+    reviewThread: 'auto',
+    usages: [
+      { inputTokens: 1600, outputTokens: 40 },
+      { inputTokens: 2000, outputTokens: 40 },
+      { inputTokens: 2400, outputTokens: 40 },
+    ],
+  })
+  assert.equal(unreportedCase.calls[2].messages.length, 5, 'undefined cacheReadTokens stays multi-turn')
+  assert.equal(unreportedCase.orch.reviewMode, 'threaded')
+
+  // auto + first round < 1500 tokens + round 2 cacheReadTokens: 0 -> stays multi-turn
+  const smallFirstCase = await runAutoCase({
+    reviewThread: 'auto',
+    usages: [
+      { inputTokens: 900, outputTokens: 40, cacheReadTokens: 0 },
+      { inputTokens: 1200, outputTokens: 40, cacheReadTokens: 0 },
+      { inputTokens: 1500, outputTokens: 40, cacheReadTokens: 0 },
+    ],
+  })
+  assert.equal(smallFirstCase.calls[2].messages.length, 5, 'sub-1500 first round does not trigger fallback')
+
+  // auto + round 2 cacheReadTokens > 0 -> stays multi-turn
+  const cachedCase = await runAutoCase({
+    reviewThread: 'auto',
+    usages: [
+      { inputTokens: 1600, outputTokens: 40, cacheReadTokens: 0 },
+      { inputTokens: 400, outputTokens: 40, cacheReadTokens: 1600 },
+      { inputTokens: 400, outputTokens: 40, cacheReadTokens: 2000 },
+    ],
+  })
+  assert.equal(cachedCase.calls[2].messages.length, 5)
+
+  // 'off' -> always single-turn
+  const offCase = await runAutoCase({
+    reviewThread: 'off',
+    usages: [{ inputTokens: 1600, outputTokens: 40, cacheReadTokens: 100 }],
+  })
+  assert.equal(offCase.calls[1].messages.length, 1)
+  assert.equal(offCase.orch.reviewMode, 'single_config')
+
+  // 'always' -> stays multi-turn even with 0 cache
+  const alwaysCase = await runAutoCase({
+    reviewThread: 'always',
+    usages: [
+      { inputTokens: 1600, outputTokens: 40, cacheReadTokens: 0 },
+      { inputTokens: 2000, outputTokens: 40, cacheReadTokens: 0 },
+      { inputTokens: 2400, outputTokens: 40, cacheReadTokens: 0 },
+    ],
+  })
+  assert.equal(alwaysCase.calls[2].messages.length, 5)
+}
+
+// 28. v0.5.1 #4: Chinese & space paths in unquoteGitPath, diffChunkPath, prioritizeDiff, untracked & incremental review
+{
+  assert.equal(
+    unquoteGitPath('"docs/\\344\\275\\277\\347\\224\\250\\350\\257\\264\\346\\230\\216.md"'),
+    'docs/使用说明.md',
+  )
+  assert.equal(
+    diffChunkPath('diff --git "a/docs/\\344\\275\\277\\347\\224\\250\\350\\257\\264\\346\\230\\216.md" "b/docs/\\344\\275\\277\\347\\224\\250\\350\\257\\264\\346\\230\\216.md"\nindex 1..2 100644\n--- "a/docs/\\344\\275\\277\\347\\224\\250\\350\\257\\264\\346\\230\\216.md"\n+++ "b/docs/\\344\\275\\277\\347\\224\\250\\350\\257\\264\\346\\230\\216.md"\n@@ -1 +1 @@\n-a\n+b'),
+    'docs/使用说明.md',
+  )
+  assert.equal(
+    diffChunkPath('diff --git a/src/my module.js b/src/my module.js\nindex 1..2 100644\n--- a/src/my module.js\n+++ b/src/my module.js\n@@ -1 +1 @@\n-1\n+2'),
+    'src/my module.js',
+  )
+  assert.equal(
+    diffChunkPath('diff --git a/a b/c.js b/a b/c.js\nnew file mode 100644'),
+    'a b/c.js',
+  )
+
+  const quotedNoise = `diff --git a/aaa-noise.js b/aaa-noise.js\n--- a/aaa-noise.js\n+++ b/aaa-noise.js\n@@ -1 +1 @@\n+${'X'.repeat(2000)}`
+  const quotedTarget = 'diff --git "a/docs/\\344\\275\\277\\347\\224\\250.md" "b/docs/\\344\\275\\277\\347\\224\\250.md"\n--- "a/docs/\\344\\275\\277\\347\\224\\250.md"\n+++ "b/docs/\\344\\275\\277\\347\\224\\250.md"\n@@ -1 +1 @@\n+ZH_MARKER'
+  const prioRes = prioritizeDiff(`${quotedNoise}\n${quotedTarget}`, 500, new Set(['docs/使用.md']))
+  assert.ok(prioRes.diff.includes('ZH_MARKER'), 'quoted Chinese focus path wins diff budget')
+  assert.ok(prioRes.omittedPaths.has('aaa-noise.js'))
+
+  // Real git repo with Chinese & space paths for tracked diff, untracked new files & incremental review
+  const zhRepo = mkdtempSync(join(tmpdir(), 'orch-zh-'))
+  execFileSync('git', ['init'], { cwd: zhRepo })
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: zhRepo })
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: zhRepo })
+  execFileSync('mkdir', ['-p', join(zhRepo, 'docs'), join(zhRepo, 'src')])
+  writeFileSync(join(zhRepo, 'docs/说明.md'), '初始\n', 'utf8')
+  writeFileSync(join(zhRepo, 'src/my module.js'), 'export const x = 1\n', 'utf8')
+  execFileSync('git', ['add', '.'], { cwd: zhRepo })
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: zhRepo })
+  writeFileSync(join(zhRepo, 'docs/说明.md'), '已修改中文内容\n', 'utf8')
+  writeFileSync(join(zhRepo, 'src/my module.js'), 'export const x = 2\n', 'utf8')
+  writeFileSync(join(zhRepo, 'docs/新文档.md'), 'UNTRACKED_ZH_CONTENT\n', 'utf8')
+
+  const zhAgent = {
+    id: 'session-zh',
+    steered: [],
+    steer() {},
+    session: { header: { id: 'session-zh', cwd: zhRepo }, deriveMessages: () => [{ role: 'user', content: [{ type: 'text', text: 'Check zh files' }] }] },
+  }
+  await tools.get('orchestrator_select').execute({
+    role: 'orchestrator', provider: 'mock', model: 'top-tier', scope: 'session', userNamed: true,
+  }, { agent: zhAgent, callId: 'zh-sel' })
+  nextLlmResponse = JSON.stringify({ verdict: 'fail', summary: 'Check again', findings: [{ severity: 'major', problem: 'Need v2' }] })
+  await tools.get('orchestrator_review').execute({ summary: 'zh r1', verification: 'ok' }, { agent: zhAgent })
+  const zhBody1 = lastStreamOptions.messages[0].content[0].text
+  assert.ok(zhBody1.includes('UNTRACKED_ZH_CONTENT'), 'untracked Chinese file content is read')
+  assert.ok(zhBody1.includes('已修改中文内容'), 'tracked Chinese diff is included')
+  assert.ok(zhBody1.includes('export const x = 2'), 'space path diff is included')
+
+  // Modify only the space-path file on round 2: incremental review lists docs/说明.md as unchanged
+  writeFileSync(join(zhRepo, 'src/my module.js'), 'export const x = 3\n', 'utf8')
+  nextLlmResponse = JSON.stringify({ verdict: 'pass', summary: 'Good', findings: [] })
+  await tools.get('orchestrator_review').execute({ summary: 'zh r2', verification: 'ok' }, { agent: zhAgent })
+  const zhBody2 = lastStreamOptions.messages.at(-1).content[0].text
+  assert.ok(zhBody2.includes('Unchanged since the previous review'), 'incremental review tracks unchanged Chinese file')
+  assert.ok(zhBody2.includes('docs/说明.md'), 'unchanged Chinese file is named properly')
+  assert.ok(zhBody2.includes('export const x = 3'), 'modified space-path file diff is sent')
+}
+
+// 29. v0.5.1 #6: Dirty reviewSessionId isolation after invalid JSON + repair failure, unavailable, and interrupt
+{
+  const dirtyAgent = {
+    id: 'session-dirty-id',
+    steered: [],
+    steer() {},
+    session: { header: { id: 'session-dirty-id', cwd: repoDir }, deriveMessages: () => [{ role: 'user', content: [{ type: 'text', text: 'Ship' }] }] },
+  }
+  await tools.get('orchestrator_select').execute({
+    role: 'orchestrator', provider: 'mock', model: 'top-tier', scope: 'session', userNamed: true,
+  }, { agent: dirtyAgent, callId: 'dirty-sel' })
+
+  responseQueue.push('not json at all', 'still invalid json')
+  const failParse = await tools.get('orchestrator_review').execute({ summary: 'r1', verification: 'ok' }, { agent: dirtyAgent })
+  assert.equal(failParse.verdict, 'fail')
+  // Repair call ran after main review; main review sessionId was captured before repair, let's check next round's sessionId!
+  nextLlmResponse = JSON.stringify({ verdict: 'pass', summary: 'Clean', findings: [] })
+  await tools.get('orchestrator_review').execute({ summary: 'r2', verification: 'ok' }, { agent: dirtyAgent })
+  assert.equal(lastStreamOptions.sessionId, 'session-dirty-id#orch-r1-e1', 'failed parse + repair increments reviewEpoch for clean retry sessionId')
+}
+
+// 30. v0.5.1 #7 & #8: real-time reviewGate sync + plan/stall unavailable does not skip quality gate
+{
+  const gateTools = new Map()
+  const gateHandlers = new Map()
+  let failPlan = false
+  let failReview = false
+  const gateLlm = {
+    listProviders: () => [{ id: 'mock', name: 'Mock' }],
+    listModels: async () => [{ id: 'm', name: 'M' }],
+    resolveModelInfo: async () => ({ provider: 'mock', id: 'm', name: 'M', context: { contextWindow: 64000 }, inputModalities: ['text'] }),
+    prepareCall: async (config) => ({
+      config,
+      context: { contextWindow: 64000 },
+      inputModalities: ['text'],
+      stream: async function* () {
+        if (failPlan || failReview) {
+          yield { type: 'finish', reason: { kind: 'error', failure: { message: 'upstream timeout' } } }
+          return
+        }
+        yield { type: 'text-delta', index: 0, text: JSON.stringify({ verdict: 'pass', summary: 'ok', findings: [] }) }
+        yield { type: 'usage', usage: { inputTokens: 100, outputTokens: 20, cacheReadTokens: 0 } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      },
+    }),
+  }
+  const gateCtx = {
+    tools: { register: def => gateTools.set(def.name, def) },
+    get(name) {
+      if (name === 'systemPrompt') return { section: () => () => {} }
+      if (name === 'llm') return gateLlm
+      return undefined
+    },
+    effect(fn) { fn(); return () => {} },
+    inject(deps, fn) { if (deps.includes('tools')) fn(gateCtx) },
+    on(ev, fn) {
+      if (!gateHandlers.has(ev)) gateHandlers.set(ev, [])
+      gateHandlers.get(ev).push(fn)
+      return () => {}
+    },
+  }
+  apply(gateCtx, { maxReviewRounds: 1 })
+  const gateAgent = {
+    id: 'session-gate-sync',
+    steered: [],
+    steer(m) { this.steered.push(m) },
+    session: { header: { id: 'session-gate-sync', cwd: repoDir }, deriveMessages: () => [{ role: 'user', content: [{ type: 'text', text: 'Work' }] }] },
+  }
+  await gateTools.get('orchestrator_select').execute({
+    role: 'orchestrator', provider: 'mock', model: 'm', scope: 'session', userNamed: true,
+  }, { agent: gateAgent, callId: 'g-sel' })
+
+  const gExec = gateHandlers.get('tools/execute')[0]
+  const gStop = gateHandlers.get('agent/turn-stopping')[0]
+
+  // #8: plan unavailable must NOT skip quality gate when files change afterwards
+  failPlan = true
+  const planFail = await gateTools.get('orchestrator_plan').execute({ summary: 'init' }, { agent: gateAgent })
+  assert.equal(planFail.unavailable, true)
+  failPlan = false
+  await gExec({ agent: gateAgent, name: 'edit', args: { file_path: 'app.js' } }, async () => ({ isError: false }))
+  assert.equal(getSessionOrchestration('session-gate-sync')?.reviewGate, 'needs_review', 'tools/execute syncs reviewGate immediately')
+  await gStop({ agent: gateAgent, turn: 1 })
+  assert.equal(gateAgent.steered.length, 1, 'early plan unavailable does not bypass turn-stopping quality gate')
+
+  // #7: review passes -> edit again -> reviewGate immediately flips to needs_review
+  await gateTools.get('orchestrator_review').execute({ summary: 'pass', verification: 'ok' }, { agent: gateAgent })
+  assert.equal(getSessionOrchestration('session-gate-sync')?.reviewGate, 'passed')
+  await gExec({ agent: gateAgent, name: 'edit', args: { file_path: 'app.js' } }, async () => ({ isError: false }))
+  assert.equal(getSessionOrchestration('session-gate-sync')?.reviewGate, 'needs_review')
+
+  // #8: review itself unavailable allows turn-stopping to proceed, until next edit resets reviewUnavailable
+  failReview = true
+  const revUnavail = await gateTools.get('orchestrator_review').execute({ summary: 'fail', verification: 'ok' }, { agent: gateAgent })
+  assert.equal(revUnavail.unavailable, true)
+  failReview = false
+  await gStop({ agent: gateAgent, turn: 1 })
+  assert.equal(gateAgent.steered.length, 1, 'review unavailable allows turn-stopping to proceed')
+  await gExec({ agent: gateAgent, name: 'edit', args: { file_path: 'app.js' } }, async () => ({ isError: false }))
+  await gStop({ agent: gateAgent, turn: 1 })
+  assert.equal(gateAgent.steered.length, 2, 'new edit resets reviewUnavailable and re-enables gate')
 }
 
 console.log('orchestrator-mode tests passed')

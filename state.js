@@ -404,24 +404,61 @@ export function routeLabel(provider, model) {
 // Per-task Orchestrator usage ledger (numbers only: no prompts, diffs, replies)
 // ---------------------------------------------------------------------------
 
-function scaled(value) {
+export function scaled(value) {
   if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return '0'
   return value >= 1000 ? `${(value / 1000).toFixed(1)}k` : String(Math.round(value))
 }
 
-export function recordOrchestratorUsage(usage, call) {
-  if (usage === undefined || call === undefined) return usage
-  const num = value => (typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.round(value) : 0)
+function nonNegativeInt(value) {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.round(value) : 0
+}
+
+/** Total prompt input tokens across uncached input, cache read, and cache write. */
+export function totalInputTokens(usage) {
+  if (usage === undefined || usage === null) return 0
+  const input = nonNegativeInt(usage.inputTokens ?? usage.input)
+  const cacheRead = nonNegativeInt(usage.cacheReadTokens ?? usage.cachedTokens ?? usage.cached)
+  const cacheWrite = nonNegativeInt(usage.cacheWriteTokens ?? usage.cacheWrite)
+  return input + cacheRead + cacheWrite
+}
+
+/**
+ * Cache hit percentage (0..100) relative to total input tokens, or `undefined`
+ * when the upstream route did not report cache read tokens.
+ */
+export function cacheHitRate(usage) {
+  if (usage === undefined || usage === null) return undefined
+  const total = totalInputTokens(usage)
+  if (total <= 0) return undefined
+  const hasRawCacheRead = typeof usage.cacheReadTokens === 'number' && Number.isFinite(usage.cacheReadTokens)
+  const cacheRead = nonNegativeInt(usage.cacheReadTokens ?? usage.cachedTokens ?? usage.cached)
+  const reported = hasRawCacheRead || usage.cacheReported === true || (usage.cacheReported !== false && cacheRead > 0)
+  if (!reported) return undefined
+  return Math.min(100, Math.round((cacheRead / total) * 100))
+}
+
+function accumulateTokenUsage(usage, call) {
   const tokens = call.usage ?? {}
   usage.calls = (usage.calls ?? 0) + 1
+  usage.input += nonNegativeInt(tokens.inputTokens)
+  usage.output += nonNegativeInt(tokens.outputTokens)
+  if (typeof tokens.cacheReadTokens === 'number' && Number.isFinite(tokens.cacheReadTokens)) {
+    usage.cached = (usage.cached ?? 0) + nonNegativeInt(tokens.cacheReadTokens)
+    usage.cacheReported = true
+  }
+  if (typeof tokens.cacheWriteTokens === 'number' && Number.isFinite(tokens.cacheWriteTokens)) {
+    usage.cacheWrite = (usage.cacheWrite ?? 0) + nonNegativeInt(tokens.cacheWriteTokens)
+  }
+  usage.thinking = (usage.thinking ?? 0) + nonNegativeInt(tokens.reasoningTokens)
+  usage.durationMs = (usage.durationMs ?? 0) + nonNegativeInt(call.durationMs)
+}
+
+export function recordOrchestratorUsage(usage, call) {
+  if (usage === undefined || call === undefined) return usage
+  accumulateTokenUsage(usage, call)
   if (call.kind === 'plan') usage.plans = (usage.plans ?? 0) + 1
   if (call.kind === 'decide' || call.kind === 'stall') usage.decisions = (usage.decisions ?? 0) + 1
   if (call.kind === 'review') usage.reviews = (usage.reviews ?? 0) + 1
-  usage.input += num(tokens.inputTokens)
-  usage.output += num(tokens.outputTokens)
-  usage.cached += num(tokens.cacheReadTokens)
-  usage.thinking += num(tokens.reasoningTokens)
-  usage.durationMs += num(call.durationMs)
   if (call.unavailable === true) usage.unavailable = (usage.unavailable ?? 0) + 1
   if (call.truncated === true) usage.truncated = (usage.truncated ?? 0) + 1
   usage.lastAt = Date.now()
@@ -430,14 +467,17 @@ export function recordOrchestratorUsage(usage, call) {
 
 export function usageLine(usage) {
   if (usage === undefined || typeof usage.calls !== 'number' || usage.calls === 0) return undefined
-  const cached = usage.input > 0 && typeof usage.cached === 'number' && usage.cached > 0
-    ? ` (${Math.min(100, Math.round((usage.cached / usage.input) * 100))}% cached)`
+  const totalIn = totalInputTokens(usage)
+  const hit = cacheHitRate(usage)
+  const cached = hit !== undefined ? ` (${hit}% cached)` : ''
+  const cacheWrite = typeof usage.cacheWrite === 'number' && usage.cacheWrite > 0
+    ? `, ${scaled(usage.cacheWrite)} cache-write`
     : ''
   const thinking = typeof usage.thinking === 'number' && usage.thinking > 0 ? `, ${scaled(usage.thinking)} thinking` : ''
   const elapsed = typeof usage.durationMs === 'number' && usage.durationMs > 0
     ? `, ${(usage.durationMs / 1000).toFixed(1)}s`
     : ''
-  return `orchestrator so far: ${usage.calls} call(s), ${scaled(usage.input)} in${cached}, ${scaled(usage.output)} out${thinking}${elapsed}`
+  return `orchestrator so far: ${usage.calls} call(s), ${scaled(totalIn)} in${cached}${cacheWrite}, ${scaled(usage.output)} out${thinking}${elapsed}`
 }
 
 export function emptyUsage() {
@@ -449,6 +489,8 @@ export function emptyUsage() {
     input: 0,
     output: 0,
     cached: 0,
+    cacheWrite: 0,
+    cacheReported: false,
     thinking: 0,
     durationMs: 0,
     unavailable: 0,
@@ -479,7 +521,7 @@ function usageKeyOf(sessionId, marker) {
 }
 
 function emptyPlannerTurnUsage() {
-  return { calls: 0, input: 0, output: 0, cached: 0, thinking: 0, durationMs: 0 }
+  return { calls: 0, input: 0, output: 0, cached: 0, cacheWrite: 0, cacheReported: false, thinking: 0, durationMs: 0 }
 }
 
 /** Record one Orchestrator call against the current turn of a session. */
@@ -490,14 +532,7 @@ export function recordTurnPlannerUsage(sessionId, marker, call) {
   const map = turnUsageMap()
   const key = usageKeyOf(sessionId, marker)
   const usage = map.get(key) ?? emptyPlannerTurnUsage()
-  const tokens = call.usage ?? {}
-  const num = value => (typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.round(value) : 0)
-  usage.calls += 1
-  usage.input += num(tokens.inputTokens)
-  usage.output += num(tokens.outputTokens)
-  usage.cached += num(tokens.cacheReadTokens)
-  usage.thinking += num(tokens.reasoningTokens)
-  usage.durationMs += num(call.durationMs)
+  accumulateTokenUsage(usage, call)
   map.set(key, usage)
   if (map.size > MAX_TRACKED_TURNS) {
     const oldest = map.keys().next().value

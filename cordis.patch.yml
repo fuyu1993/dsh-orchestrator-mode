@@ -165,3 +165,4 @@
               diffMaxChars: 28000
               outputMaxChars: 14000
               incrementalReview: true
+              reviewThread: auto
