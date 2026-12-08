@@ -500,4 +500,68 @@ assert.ok(JSON.stringify(reviewTree).includes('PASS'))
   assert.equal(focusedExec, true, 'focus moves to the target tab button')
 }
 
+// 7. v0.6.0 #11/#12: the panel shows the review trail, requirement checks and cache state
+{
+  const historySnapshot = {
+    active: true,
+    turn: 1,
+    seats: [],
+    steps: [],
+    todos: [],
+    reviewHistory: [
+      {
+        verdict: 'fail',
+        round: 1,
+        summary: 'Missing the test.',
+        findings: [{ severity: 'major', file: 'app.js', problem: 'No test covers subtract' }],
+        requirements: {
+          total: 2,
+          satisfied: 1,
+          issues: [{ requirement: 'Add a unit test', status: 'missing', evidence: 'no output' }],
+        },
+        cacheHitRate: 12,
+      },
+      {
+        verdict: 'pass',
+        round: 2,
+        summary: 'All requirements met.',
+        findings: [],
+        requirements: { total: 2, satisfied: 2, issues: [] },
+      },
+    ],
+    review: {
+      verdict: 'pass',
+      round: 2,
+      summary: 'All requirements met.',
+      findings: [],
+      requirements: { total: 2, satisfied: 2, issues: [] },
+    },
+    usage: {
+      planner: { calls: 1, inputTokens: 150, outputTokens: 20, cacheReported: false },
+      executor: { calls: 2, inputTokens: 1000, cachedTokens: 400, cacheReported: true, outputTokens: 200 },
+    },
+    taskUsage: { calls: 4, input: 1000, cached: 300, cacheWrite: 100, cacheReported: true, output: 200 },
+  }
+
+  const latestTree = renderDeep(orchestrationBody.component.preview(historySnapshot, {}))
+  const latestText = JSON.stringify(latestTree)
+  assert.ok(latestText.includes('审查轨迹'), 'the review trail label renders')
+  assert.ok(latestText.includes('R1 ✗1'), 'a failing round with one finding is summarized')
+  assert.ok(latestText.includes('R2 ✓'), 'a passing round is summarized')
+  assert.ok(latestText.includes('All requirements met.'), 'the newest round is selected by default')
+  assert.ok(!latestText.includes('No test covers subtract'), 'an older round keeps its findings out of the newest view')
+  assert.ok(latestText.includes('需求核对 2/2'), 'the requirement score for the newest round renders')
+  assert.ok(latestText.includes('40% 缓存'), 'executor cache hit rate renders with the corrected denominator')
+  assert.ok(latestText.includes('缓存未上报'), 'an unreported planner cache shows 未上报 instead of 0%')
+
+  const firstRoundTree = renderDeep(orchestrationBody.component.preview(historySnapshot, { reviewIndex: 0 }))
+  const firstRoundText = JSON.stringify(firstRoundTree)
+  assert.ok(firstRoundText.includes('Missing the test.'), 'selecting R1 shows its summary')
+  assert.ok(firstRoundText.includes('No test covers subtract'), 'selecting R1 shows its findings')
+  assert.ok(firstRoundText.includes('需求核对 1/2'), 'selecting R1 shows its requirement score')
+  assert.ok(firstRoundText.includes('Add a unit test'), 'a missing requirement is listed')
+  assert.ok(firstRoundText.includes('no output'), 'the missing requirement keeps its evidence')
+  assert.ok(!firstRoundText.includes('需求核对 2/2'), 'R1 does not show the newest requirement score')
+}
+
 console.log('orchestrator-mode client tests passed')

@@ -1338,4 +1338,151 @@ assert.ok(
   assert.equal(gateAgent.steered.length, 2, 'new edit resets reviewUnavailable and re-enables gate')
 }
 
+// 31. v0.6.0 #9: review evidence covers work committed during the turn
+// (normal repo, and an unborn repo whose first commit happens inside the turn).
+{
+  const commitRepo = mkdtempSync(join(tmpdir(), 'orch-commit-'))
+  execFileSync('git', ['init'], { cwd: commitRepo })
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: commitRepo })
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: commitRepo })
+  writeFileSync(join(commitRepo, 'base.js'), 'export const BASE = 1\n', 'utf8')
+  execFileSync('git', ['add', '.'], { cwd: commitRepo })
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: commitRepo })
+
+  const commitAgent = {
+    id: 'session-commit',
+    steered: [],
+    steer() {},
+    session: {
+      header: { id: 'session-commit', cwd: commitRepo },
+      deriveMessages: () => [{ role: 'user', content: [{ type: 'text', text: 'Commit the change' }] }],
+    },
+  }
+  await tools.get('orchestrator_select').execute({
+    role: 'orchestrator', provider: 'mock', model: 'top-tier', scope: 'session', userNamed: true,
+  }, { agent: commitAgent, callId: 'commit-sel' })
+
+  // The first work tool captures HEAD, then the Executor edits and commits.
+  await runToolExec({ agent: commitAgent, name: 'edit', args: { file_path: 'base.js' } }, async () => {
+    writeFileSync(join(commitRepo, 'base.js'), 'export const BASE = 2\nexport const COMMITTED_MARKER = 7\n', 'utf8')
+    execFileSync('git', ['add', '.'], { cwd: commitRepo })
+    execFileSync('git', ['commit', '-m', 'feat: committed work'], { cwd: commitRepo })
+    return { isError: false }
+  })
+  assert.equal(execFileSync('git', ['status', '--porcelain'], { cwd: commitRepo }).toString().trim(), '', 'the commit leaves a clean working tree')
+
+  nextLlmResponse = JSON.stringify({ verdict: 'pass', summary: 'Committed work reviewed.', findings: [] })
+  await tools.get('orchestrator_review').execute({ summary: 'commit', verification: 'git status' }, { agent: commitAgent })
+  const committedBody = lastStreamOptions.messages[0].content[0].text
+  assert.ok(committedBody.includes('COMMITTED_MARKER'), 'work committed during the turn still reaches the reviewer')
+  assert.ok(committedBody.includes('Commits made during this task:'), 'the commit log is included')
+  assert.ok(committedBody.includes('feat: committed work'), 'the commit subject is included')
+  assert.ok(committedBody.includes('Evidence baseline:'), 'the evidence states its baseline')
+
+  // Unborn repo: the first commit happens inside the turn, so review diffs the empty tree.
+  const unbornTurnDir = mkdtempSync(join(tmpdir(), 'orch-unborn-turn-'))
+  execFileSync('git', ['init'], { cwd: unbornTurnDir })
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: unbornTurnDir })
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: unbornTurnDir })
+  const unbornTurnAgent = {
+    id: 'session-unborn-turn',
+    steered: [],
+    steer() {},
+    session: {
+      header: { id: 'session-unborn-turn', cwd: unbornTurnDir },
+      deriveMessages: () => [{ role: 'user', content: [{ type: 'text', text: 'First commit' }] }],
+    },
+  }
+  await tools.get('orchestrator_select').execute({
+    role: 'orchestrator', provider: 'mock', model: 'top-tier', scope: 'session', userNamed: true,
+  }, { agent: unbornTurnAgent, callId: 'ub-sel' })
+  await runToolExec({ agent: unbornTurnAgent, name: 'edit', args: { file_path: 'first.js' } }, async () => {
+    writeFileSync(join(unbornTurnDir, 'first.js'), 'export const FIRST_COMMIT_MARKER = 1\n', 'utf8')
+    execFileSync('git', ['add', '.'], { cwd: unbornTurnDir })
+    execFileSync('git', ['commit', '-m', 'feat: first commit'], { cwd: unbornTurnDir })
+    return { isError: false }
+  })
+  nextLlmResponse = JSON.stringify({ verdict: 'pass', summary: 'First commit reviewed.', findings: [] })
+  await tools.get('orchestrator_review').execute({ summary: 'first commit', verification: 'git log' }, { agent: unbornTurnAgent })
+  const unbornTurnBody = lastStreamOptions.messages[0].content[0].text
+  assert.ok(unbornTurnBody.includes('FIRST_COMMIT_MARKER'), "an unborn repository's first commit is reviewed")
+  assert.ok(unbornTurnBody.includes('empty tree'), 'the unborn baseline is the empty tree')
+}
+
+// 32. v0.6.0 #10: an edit → failing-test loop still triggers stall intervention
+{
+  const loopAgent = {
+    id: 'session-loop',
+    steered: [],
+    steer(message) { this.steered.push(message) },
+    session: {
+      header: { id: 'session-loop', cwd: repoDir },
+      deriveMessages: () => [{ role: 'user', content: [{ type: 'text', text: 'Fix the failing tests' }] }],
+    },
+  }
+  await tools.get('orchestrator_select').execute({
+    role: 'orchestrator', provider: 'mock', model: 'top-tier', scope: 'session', userNamed: true,
+  }, { agent: loopAgent, callId: 'loop-sel' })
+
+  for (let round = 0; round < 3; round += 1) {
+    await runToolExec({ agent: loopAgent, name: 'edit', args: { file_path: 'app.js' } }, async () => ({ isError: false }))
+    await runToolExec({ agent: loopAgent, name: 'bash' }, async () => ({ isError: true }))
+  }
+  nextLlmResponse = 'Your test imports a stale fixture; inspect it before editing again.'
+  const loopDecision = await runPreStep({ agent: loopAgent, step: 8 }, async () => ({ kind: 'enter', messages: [] }))
+  assert.equal(loopDecision.messages.length, 1, 'edit → failing shell loop triggers stall intervention')
+  const loopBody = lastStreamOptions.messages[0].content[0].text
+  assert.ok(loopBody.includes('shell command failures'), 'the stall prompt names the shell failure loop')
+
+  // A successful shell call resets the shell streak, so two more failures do not trigger.
+  await runToolExec({ agent: loopAgent, name: 'bash' }, async () => ({ isError: false }))
+  await runToolExec({ agent: loopAgent, name: 'edit', args: { file_path: 'app.js' } }, async () => ({ isError: false }))
+  await runToolExec({ agent: loopAgent, name: 'bash' }, async () => ({ isError: true }))
+  nextLlmResponse = 'No concerns.'
+  const quietDecision = await runPreStep({ agent: loopAgent, step: 9 }, async () => ({ kind: 'enter', messages: [] }))
+  assert.equal(quietDecision.messages?.length ?? 0, 0, 'a successful shell call resets the streak')
+}
+
+// 33. v0.6.0 #11: requirementChecks are summarized in the result, render and shared record
+{
+  const reqAgent = {
+    id: 'session-req',
+    steered: [],
+    steer() {},
+    session: {
+      header: { id: 'session-req', cwd: repoDir },
+      deriveMessages: () => [{ role: 'user', content: [{ type: 'text', text: 'Add subtract and a test' }] }],
+    },
+  }
+  await tools.get('orchestrator_select').execute({
+    role: 'orchestrator', provider: 'mock', model: 'top-tier', scope: 'session', userNamed: true,
+  }, { agent: reqAgent, callId: 'req-sel' })
+  nextLlmResponse = JSON.stringify({
+    verdict: 'fail',
+    summary: 'Test is missing.',
+    requirementChecks: [
+      { requirement: 'Add subtract()', status: 'satisfied', evidence: 'app.js:2' },
+      { requirement: 'Add a unit test', status: 'missing', evidence: 'no test output' },
+      { requirement: 'Keep the named export', status: 'partial', evidence: 'only the default export exists' },
+    ],
+    findings: [{ severity: 'major', file: 'app.js', problem: 'No test covers subtract' }],
+  })
+  const reqReview = await tools.get('orchestrator_review').execute({ summary: 'wip', verification: 'none' }, { agent: reqAgent })
+  assert.equal(reqReview.requirementChecks.length, 3, 'the full checklist stays in the tool result')
+  assert.equal(reqReview.requirements.total, 3)
+  assert.equal(reqReview.requirements.satisfied, 1)
+  assert.deepEqual(reqReview.requirements.issues.map(item => item.status), ['missing', 'partial'])
+
+  const reqRecord = getSessionOrchestration('session-req')?.reviews?.at(-1)
+  assert.equal(reqRecord.requirements.total, 3, 'the shared record carries the compact overview')
+  assert.equal(reqRecord.requirements.satisfied, 1)
+  assert.equal(reqRecord.requirements.issues.length, 2)
+
+  const rendered = tools.get('orchestrator_review').output.render({}, reqReview)
+  const renderedText = rendered[0].text
+  assert.ok(renderedText.includes('Requirement checks: 1/3 satisfied'))
+  assert.ok(renderedText.includes('- [missing] Add a unit test — no test output'))
+  assert.ok(renderedText.includes('- [partial] Keep the named export'))
+}
+
 console.log('orchestrator-mode tests passed')

@@ -527,6 +527,108 @@ assert.equal(isoTurn2.json.usage.planner.calls, 0, 'new turn isolates planner ca
 assert.equal(isoTurn2.json.usage.planner.inputTokens, 0, 'new turn isolates planner inputTokens from turn 1')
 assert.equal(isoTurn2.json.usage.planner.outputTokens, 0, 'new turn isolates planner outputTokens from turn 1')
 
+// 1i0. v0.6.0 #11/#12: review history trail and the compact requirement checklist
+sessions.set('session-history', {
+  header: { id: 'session-history', agentPreset: 'orchestrator' },
+  snapshotEvents: () => [],
+})
+patchSessionOrchestration('session-history', {
+  reviews: [
+    {
+      verdict: 'fail',
+      round: 1,
+      summary: 'Missing the test.',
+      findings: [{ severity: 'major', file: 'app.js', problem: 'No test covers subtract' }],
+      requirements: { total: 2, satisfied: 1, issues: [{ requirement: 'Add a test', status: 'missing', evidence: 'no output' }] },
+      cacheHitRate: 12,
+      at: 1,
+    },
+    {
+      verdict: 'pass',
+      round: 2,
+      summary: 'All requirements met.',
+      findings: [],
+      requirements: { total: 2, satisfied: 2, issues: [] },
+      at: 2,
+    },
+  ],
+  reviewGate: 'passed',
+})
+const historySnapshot = await call('/api/orchestrator-mode/orchestration', request({
+  url: '/api/orchestrator-mode/orchestration?sessionId=session-history',
+}))
+assert.equal(historySnapshot.status, 200)
+assert.equal(historySnapshot.json.reviewHistory.length, 2, 'both review rounds reach the panel')
+assert.equal(historySnapshot.json.reviewHistory[0].round, 1)
+assert.equal(historySnapshot.json.reviewHistory[0].verdict, 'fail')
+assert.equal(historySnapshot.json.reviewHistory[0].cacheHitRate, 12)
+assert.deepEqual(historySnapshot.json.reviewHistory[0].requirements, {
+  total: 2,
+  satisfied: 1,
+  issues: [{ requirement: 'Add a test', status: 'missing', evidence: 'no output' }],
+})
+assert.equal(historySnapshot.json.reviewHistory[1].round, 2)
+assert.equal(historySnapshot.json.reviewHistory[1].verdict, 'pass')
+assert.equal(historySnapshot.json.review.verdict, 'pass', 'the latest round stays the primary review')
+assert.equal(historySnapshot.json.review.requirements.satisfied, 2)
+
+// 1i1. Without the shared record the trail and requirement checks replay from events
+sessions.set('session-review-log', {
+  header: { id: 'session-review-log', agentPreset: 'orchestrator' },
+  snapshotEvents: () => [
+    { seq: 0, time: 1, type: 'tool/call', data: { turn: 1, step: 1, callId: 'r1', name: 'orchestrator_review', arguments: '{}' } },
+    {
+      seq: 1,
+      time: 2,
+      type: 'tool/result',
+      data: {
+        turn: 1,
+        step: 1,
+        message: {
+          role: 'tool',
+          toolCallId: 'r1',
+          content: [{
+            type: 'text',
+            text: 'Orchestrator Review · mock / top-tier · round 1 · [FAIL]\n\nMissing the test.\n\nFindings:\n- [major] app.js No test covers subtract\n\nRequirement checks: 1/2 satisfied\n- [missing] Add a test — no output\n\nusage: 900 in / 40 out (25% cached)',
+          }],
+        },
+      },
+    },
+    { seq: 2, time: 3, type: 'tool/call', data: { turn: 1, step: 2, callId: 'r2', name: 'orchestrator_review', arguments: '{}' } },
+    {
+      seq: 3,
+      time: 4,
+      type: 'tool/result',
+      data: {
+        turn: 1,
+        step: 2,
+        message: {
+          role: 'tool',
+          toolCallId: 'r2',
+          content: [{
+            type: 'text',
+            text: 'Orchestrator Review · mock / top-tier · round 2 · [PASS]\n\nAll requirements met.\n\nRequirement checks: 2/2 satisfied\n\nusage: 950 in / 30 out (80% cached)',
+          }],
+        },
+      },
+    },
+  ],
+})
+const replayHistory = await call('/api/orchestrator-mode/orchestration', request({
+  url: '/api/orchestrator-mode/orchestration?sessionId=session-review-log',
+}))
+assert.equal(replayHistory.status, 200)
+assert.equal(replayHistory.json.reviewHistory.length, 2, 'the event log replays every review round')
+assert.equal(replayHistory.json.reviewHistory[0].verdict, 'fail')
+assert.equal(replayHistory.json.reviewHistory[0].round, 1)
+assert.equal(replayHistory.json.reviewHistory[0].cacheHitRate, 25)
+assert.equal(replayHistory.json.reviewHistory[0].requirements.satisfied, 1)
+assert.equal(replayHistory.json.reviewHistory[0].requirements.issues[0].status, 'missing')
+assert.equal(replayHistory.json.reviewHistory[1].verdict, 'pass')
+assert.equal(replayHistory.json.reviewHistory[1].requirements.total, 2)
+assert.equal(replayHistory.json.reviewHistory[1].requirements.satisfied, 2)
+assert.equal(replayHistory.json.review.summary, 'All requirements met.')
+
 // 2. Security guards: loopback + same-origin
 const nonLoopback = await call('/api/orchestrator-mode/state', request({ remote: '10.0.0.5' }))
 assert.equal(nonLoopback.status, 403)

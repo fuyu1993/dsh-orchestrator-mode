@@ -221,6 +221,7 @@ const ORCH_PLAN_MAX_CHARS = 8000
 const ORCH_DECISION_MAX_CHARS = 600
 const ORCH_DECISION_LIMIT = 4
 const ORCH_FINDING_LIMIT = 6
+const ORCH_REVIEW_HISTORY_LIMIT = 5
 const ORCH_BRIEF_MAX_CHARS = 120
 const ORCH_TODO_MAX_ITEMS = 60
 const ORCH_SCAN_CACHE_LIMIT = 40
@@ -371,7 +372,7 @@ function reviewSummaryFromText(text) {
   for (const line of lines.slice(1)) {
     const trimmed = line.trim()
     if (trimmed.length === 0) continue
-    if (/^(findings:|usage:|orchestrator so far:|note:)/i.test(trimmed)) break
+    if (/^(findings:|usage:|requirement checks:|orchestrator so far:|note:)/i.test(trimmed)) break
     summary.push(trimmed)
     if (summary.length >= 4) break
   }
@@ -406,23 +407,96 @@ function findingsFromReviewText(text) {
 }
 
 function latestReviewFromEvents(events) {
-  const found = latestToolResult(events, (name, text) => name === 'orchestrator_review' || /^Orchestrator Review\b/.test(text))
-  if (found === undefined) return undefined
-  const verdict = /\[PASS_WITH_NOTES\]/i.test(found.text)
+  const history = reviewHistoryFromEvents(events, 1)
+  return history.length === 0 ? undefined : history[history.length - 1]
+}
+
+/**
+ * Requirement checklist rendered by the runtime (`Requirement checks: 4/5 satisfied`
+ * followed by `- [partial|missing] …`). Parsed back so a host restart keeps it.
+ */
+function requirementsFromReviewText(text) {
+  const lines = String(text ?? '').split('\n')
+  let headerIndex = -1
+  let match
+  for (let index = 0; index < lines.length; index += 1) {
+    match = /^requirement checks:\s*(\d+)\s*\/\s*(\d+)\s+satisfied/i.exec(lines[index].trim())
+    if (match !== null) {
+      headerIndex = index
+      break
+    }
+  }
+  if (headerIndex < 0 || match === null) return undefined
+  const issues = []
+  for (const line of lines.slice(headerIndex + 1)) {
+    const item = /^\s*-\s*\[(partial|missing)\]\s*(.+)$/i.exec(line)
+    if (item === null) {
+      if (line.trim().length === 0) continue
+      break
+    }
+    const detail = item[2].trim()
+    const separator = detail.indexOf(' — ')
+    issues.push({
+      requirement: oneLine(separator < 0 ? detail : detail.slice(0, separator), 160),
+      status: item[1].toLowerCase(),
+      ...(separator < 0 ? {} : { evidence: oneLine(detail.slice(separator + 3), 200) }),
+    })
+    if (issues.length >= ORCH_FINDING_LIMIT) break
+  }
+  return {
+    total: Number(match[2]) || 0,
+    satisfied: Number(match[1]) || 0,
+    issues,
+  }
+}
+
+/** One review result parsed from its rendered tool text. */
+function reviewEntryFromText(text, at) {
+  const verdict = /\[PASS_WITH_NOTES\]/i.test(text)
     ? 'pass_with_notes'
-    : /\[PASS\]/i.test(found.text)
+    : /\[PASS\]/i.test(text)
       ? 'pass'
-      : /\[FAIL\]/i.test(found.text)
+      : /\[FAIL\]/i.test(text)
         ? 'fail'
         : 'unknown'
-  const summary = reviewSummaryFromText(found.text)
-  const findings = findingsFromReviewText(found.text)
+  const summary = reviewSummaryFromText(text)
+  const findings = findingsFromReviewText(text)
+  const requirements = requirementsFromReviewText(text)
+  const header = text.split('\n', 1)[0] ?? ''
+  const roundMatch = /·\s*round\s+(\d+)/i.exec(header)
+  const usageMatch = /usage:\s*(\d+)\s+in\s*\/\s*(\d+)\s*out(?:\s*\((\d+)%\s*cached)?/i.exec(text)
+  const cacheHitRate = usageMatch !== null && usageMatch[3] !== undefined
+    ? Math.min(100, Number(usageMatch[3]))
+    : undefined
   return {
     verdict,
     ...(summary.length === 0 ? {} : { summary }),
     ...(findings.length === 0 ? {} : { findings }),
-    ...(typeof found.event.time === 'number' ? { at: found.event.time } : {}),
+    ...(requirements === undefined ? {} : { requirements }),
+    ...(roundMatch === null ? {} : { round: Number(roundMatch[1]) }),
+    ...(cacheHitRate === undefined ? {} : { cacheHitRate }),
+    ...(typeof at === 'number' ? { at } : {}),
   }
+}
+
+/** Every `orchestrator_review` result in the log, oldest first (bounded). */
+function reviewHistoryFromEvents(events, limit = ORCH_REVIEW_HISTORY_LIMIT) {
+  const names = new Map()
+  const entries = []
+  for (const event of events) {
+    if (event?.type === 'tool/call') {
+      const data = event.data
+      if (typeof data?.callId === 'string' && typeof data?.name === 'string') names.set(data.callId, data.name)
+      continue
+    }
+    if (event?.type !== 'tool/result') continue
+    const callId = event.data?.message?.toolCallId
+    const name = typeof callId === 'string' ? names.get(callId) : undefined
+    const text = toolResultText(event.data?.message)
+    if (!(name === 'orchestrator_review' || /^Orchestrator Review\b/.test(text))) continue
+    entries.push(reviewEntryFromText(text, event.time))
+  }
+  return entries.slice(-limit)
 }
 
 /** The newest `orchestrator_decide` outcomes, in submission order. */
@@ -620,6 +694,16 @@ function turnUsage(windowEvents, structuredPlanner) {
       if (usage !== undefined) {
         executor.inputTokens += totalInputTokens(usage)
         executor.outputTokens += typeof usage.outputTokens === 'number' ? usage.outputTokens : 0
+        if (typeof usage.cacheReadTokens === 'number' && Number.isFinite(usage.cacheReadTokens)) {
+          executor.cachedTokens = (executor.cachedTokens ?? 0) + usage.cacheReadTokens
+          executor.cacheReported = true
+        }
+        if (typeof usage.cacheWriteTokens === 'number' && Number.isFinite(usage.cacheWriteTokens)) {
+          executor.cacheWriteTokens = (executor.cacheWriteTokens ?? 0) + usage.cacheWriteTokens
+        }
+        if (typeof usage.reasoningTokens === 'number' && Number.isFinite(usage.reasoningTokens)) {
+          executor.thinkingTokens = (executor.thinkingTokens ?? 0) + usage.reasoningTokens
+        }
       }
     }
   }
@@ -632,11 +716,16 @@ function turnUsage(windowEvents, structuredPlanner) {
     planner.inputTokens = totalInputTokens(pref)
     planner.outputTokens = pref.output ?? 0
     planner.cachedTokens = pref.cached ?? 0
+    planner.cacheReported = pref.cacheReported === true
     if (typeof pref.cacheWrite === 'number' && pref.cacheWrite > 0) planner.cacheWriteTokens = pref.cacheWrite
     const hitRate = cacheHitRate(pref)
     if (hitRate !== undefined) planner.cacheHitRate = hitRate
     planner.thinkingTokens = pref.thinking ?? 0
     planner.durationMs = pref.durationMs ?? 0
+  }
+  if (executor.calls > 0) {
+    const hitRate = cacheHitRate(executor)
+    if (hitRate !== undefined) executor.cacheHitRate = hitRate
   }
   return { planner, executor }
 }
@@ -702,6 +791,10 @@ async function buildSeats(ctx, effective, sessionModel, usage, live, turnOpen) {
       calls: usage.planner.calls,
       inputTokens: usage.planner.inputTokens,
       outputTokens: usage.planner.outputTokens,
+      ...(usage.planner.cachedTokens === undefined ? {} : { cachedTokens: usage.planner.cachedTokens }),
+      ...(usage.planner.cacheWriteTokens === undefined ? {} : { cacheWriteTokens: usage.planner.cacheWriteTokens }),
+      cacheReported: usage.planner.cacheReported === true,
+      ...(typeof usage.planner.cacheHitRate === 'number' ? { cacheHitRate: usage.planner.cacheHitRate } : {}),
       active: live?.status === 'running',
     })
   }
@@ -722,6 +815,10 @@ async function buildSeats(ctx, effective, sessionModel, usage, live, turnOpen) {
       calls: usage.executor.calls,
       inputTokens: usage.executor.inputTokens,
       outputTokens: usage.executor.outputTokens,
+      ...(usage.executor.cachedTokens === undefined ? {} : { cachedTokens: usage.executor.cachedTokens }),
+      ...(usage.executor.cacheWriteTokens === undefined ? {} : { cacheWriteTokens: usage.executor.cacheWriteTokens }),
+      cacheReported: usage.executor.cacheReported === true,
+      ...(typeof usage.executor.cacheHitRate === 'number' ? { cacheHitRate: usage.executor.cacheHitRate } : {}),
       active: idle && turnOpen,
     })
   }
@@ -746,13 +843,65 @@ function reviewForSession(record, tailEvents, getFacts) {
       verdict: recorded.verdict,
       ...(typeof recorded.summary === 'string' && recorded.summary.length > 0 ? { summary: recorded.summary } : {}),
       ...(findings.length === 0 ? {} : { findings }),
+      ...(normalizeRecordedRequirements(recorded.requirements) === undefined
+        ? {}
+        : { requirements: normalizeRecordedRequirements(recorded.requirements) }),
       ...(typeof recorded.round === 'number' ? { round: recorded.round } : {}),
+      ...(typeof recorded.cacheHitRate === 'number' ? { cacheHitRate: recorded.cacheHitRate } : {}),
       ...(typeof recorded.at === 'number' ? { at: recorded.at } : {}),
     }
   }
   const fromTail = latestReviewFromEvents(tailEvents)
   if (fromTail !== undefined) return fromTail
   return getFacts()?.review
+}
+
+/** Most recent review rounds for the panel's convergence trail (oldest first). */
+function reviewHistoryForSession(record, tailEvents, getFacts) {
+  const recorded = Array.isArray(record?.reviews) ? record.reviews : []
+  if (recorded.length > 0) {
+    return recorded.slice(-ORCH_REVIEW_HISTORY_LIMIT).map((entry) => {
+      if (entry === null || typeof entry !== 'object') return undefined
+      const findings = normalizeRecordedFindings(entry.findings)
+      const requirements = normalizeRecordedRequirements(entry.requirements)
+      return {
+        verdict: entry.verdict,
+        ...(typeof entry.summary === 'string' && entry.summary.length > 0 ? { summary: entry.summary } : {}),
+        ...(findings.length === 0 ? {} : { findings }),
+        ...(requirements === undefined ? {} : { requirements }),
+        ...(typeof entry.round === 'number' ? { round: entry.round } : {}),
+        ...(typeof entry.cacheHitRate === 'number' ? { cacheHitRate: entry.cacheHitRate } : {}),
+        ...(typeof entry.at === 'number' ? { at: entry.at } : {}),
+      }
+    }).filter(Boolean)
+  }
+  const fromTail = reviewHistoryFromEvents(tailEvents)
+  if (fromTail.length > 0) return fromTail
+  const latest = getFacts()?.review
+  return latest === undefined ? [] : [latest]
+}
+
+/** Compact requirement checklist stored by the runtime, kept panel-safe. */
+function normalizeRecordedRequirements(raw) {
+  if (raw === null || typeof raw !== 'object') return undefined
+  const total = typeof raw.total === 'number' && Number.isFinite(raw.total) ? raw.total : 0
+  if (total <= 0) return undefined
+  const satisfied = typeof raw.satisfied === 'number' && Number.isFinite(raw.satisfied) ? raw.satisfied : 0
+  const issues = []
+  for (const item of Array.isArray(raw.issues) ? raw.issues : []) {
+    if (item === null || typeof item !== 'object') continue
+    const requirement = typeof item.requirement === 'string' ? oneLine(item.requirement, 160) : ''
+    if (requirement.length === 0) continue
+    issues.push({
+      requirement,
+      status: item.status === 'missing' ? 'missing' : 'partial',
+      ...(typeof item.evidence === 'string' && item.evidence.length > 0
+        ? { evidence: oneLine(item.evidence, 200) }
+        : {}),
+    })
+    if (issues.length >= ORCH_FINDING_LIMIT) break
+  }
+  return { total, satisfied, issues }
 }
 
 /**
@@ -1031,6 +1180,7 @@ export function apply(ctx) {
 
       const plan = planForSession(record, events, getFacts)
       const review = reviewForSession(record, events, getFacts)
+      const reviewHistory = reviewHistoryForSession(record, events, getFacts)
       const reviewGate = reviewGateForSession(record, review)
       const decisions = decisionsForSession(record, events, getFacts)
       const todos = todosForSession(ctx, rootSession, events, getFacts)
@@ -1046,6 +1196,7 @@ export function apply(ctx) {
         ...(plan === undefined ? {} : { plan }),
         ...(todos === undefined ? {} : { todos }),
         ...(review === undefined ? {} : { review }),
+        ...(reviewHistory.length === 0 ? {} : { reviewHistory }),
         ...(reviewGate === undefined ? {} : { reviewGate }),
         ...(typeof record?.reviewMode === 'string' ? { reviewMode: record.reviewMode } : {}),
         ...(decisions.length === 0 ? {} : { decisions }),

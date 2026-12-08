@@ -65,6 +65,12 @@ const SHELL_TOOLS = new Set(['bash', 'pwsh', 'terminal_send'])
 
 const READ_TOOLS = new Set(['read', 'read_image', 'grep', 'glob', 'list_files', 'web_fetch', 'web_search'])
 
+/** The magic empty-tree object: diffing against it covers a repository's first commit. */
+const GIT_EMPTY_TREE_SHA = '4b825dc642cb6eb9a060e54bf8d69288fbee4904'
+
+/** Consecutive failing shell calls that mean the executor is stuck in an edit→test loop. */
+const SHELL_FAIL_STREAK_TRIGGER = 3
+
 const NON_WORK_TOOLS = new Set([
   'orchestrator_plan',
   'orchestrator_decide',
@@ -156,6 +162,7 @@ Evaluate STRICTLY against the user's requirements (not extra features you wish e
   - "minor": small non-blocking imperfection, slight edge-case gap not central to the request.
   - "nit": style/naming preference only.
 - On re-reviews (whether in a multi-turn review thread or with a previous findings list), verify whether each earlier finding was actually resolved in the updated diff/evidence.
+- Every requirementChecks item must quote one concrete requirement. For "satisfied" items keep \`evidence\` to a single short sentence (cite the file or check, not the whole diff); spend the detail only on "partial" and "missing" items.
 - Set verdict to:
   - "fail" if ANY blocker or major finding exists (or a required check failed / was skipped).
   - "pass_with_notes" if only minor or nit findings remain.
@@ -560,6 +567,8 @@ function syncReviewTurn(state, marker) {
   state.reviewReqSig = undefined
   state.reviewUnavailable = false
   state.lastUnavailable = false
+  state.turnBaseHead = undefined
+  state.shellFailStreak = 0
 }
 
 /**
@@ -653,6 +662,29 @@ export function parseReviewVerdict(rawText) {
   }
 }
 
+/**
+ * Compact requirement checklist for the tool render and the orchestration record.
+ * The full list stays in the tool output; the panel only needs the score plus the
+ * items that are not satisfied yet.
+ */
+export function summarizeRequirementChecks(checks) {
+  if (!Array.isArray(checks)) return undefined
+  const items = checks.filter(item => item !== null && typeof item === 'object')
+  if (items.length === 0) return undefined
+  const satisfied = items.filter(item => item.status === 'satisfied').length
+  const issues = items
+    .filter(item => item.status !== 'satisfied')
+    .slice(0, 6)
+    .map(item => ({
+      requirement: clip(String(item.requirement ?? '').trim(), 160),
+      status: item.status === 'missing' ? 'missing' : 'partial',
+      ...(typeof item.evidence === 'string' && item.evidence.trim().length > 0
+        ? { evidence: clip(item.evidence.trim(), 200) }
+        : {}),
+    }))
+  return { total: items.length, satisfied, issues }
+}
+
 export function apply(ctx, config = {}) {
   if (config.hostUi === true) {
     ctx.inject(['webServer'], (scope) => {
@@ -742,9 +774,11 @@ function applyOrchestratorPreset(ctx, config = {}) {
         reviewReqSig: undefined,
         lastUnavailable: false,
         reviewUnavailable: false,
+        turnBaseHead: undefined,
         nudges: 0,
         declined: false,
         errorStreak: 0,
+        shellFailStreak: 0,
         usage: emptyUsage(),
       }
       tasks.set(rootId, state)
@@ -960,6 +994,21 @@ function applyOrchestratorPreset(ctx, config = {}) {
         resolve(undefined)
       }
     })
+  }
+
+  /**
+   * Remember where HEAD stood when the turn first touched the repository.
+   *
+   * A review that sees only `git diff HEAD` goes blind once the Executor commits
+   * its work. Capture `{ captured: true, sha }` before the first mutating call so
+   * the reviewer can diff from the turn's starting point instead. `sha === undefined`
+   * means the repository was still unborn, which needs the empty-tree diff.
+   */
+  async function captureTurnBaseHead(state, cwd, signal) {
+    if (state.turnBaseHead !== undefined) return
+    if (typeof cwd !== 'string' || cwd.length === 0) return
+    const head = await runGit(['rev-parse', '--verify', 'HEAD'], cwd, signal)
+    state.turnBaseHead = { captured: true, sha: head === undefined ? undefined : head.trim() }
   }
 
   function snapshotNonGitTree(cwd, maxFiles = 250) {
@@ -1186,7 +1235,7 @@ function applyOrchestratorPreset(ctx, config = {}) {
     }
   }
 
-  async function collectRepositoryEvidence(cwd, signal, charBudget = diffMaxChars, priority) {
+  async function collectRepositoryEvidence(cwd, signal, charBudget = diffMaxChars, priority, turnBaseHead) {
     if (typeof cwd !== 'string' || cwd.length === 0) return undefined
     const status = await runGit(['status', '--porcelain', '-uall'], cwd, signal)
     if (status === undefined) {
@@ -1204,15 +1253,44 @@ function applyOrchestratorPreset(ctx, config = {}) {
     }
 
     const head = await runGit(['rev-parse', '--verify', 'HEAD'], cwd, signal)
-    const unborn = head === undefined
-    const workingDiff = unborn
-      ? await runGit(['--no-pager', 'diff'], cwd, signal)
-      : await runGit(['--no-pager', 'diff', 'HEAD'], cwd, signal)
-    // A repository without a first commit keeps everything staged, where
-    // `git diff` alone shows nothing; include the index as well.
-    const stagedDiff = unborn ? await runGit(['--no-pager', 'diff', '--cached'], cwd, signal) : undefined
-    const workingStat = await runGit(['--no-pager', 'diff', '--stat', unborn ? '' : 'HEAD'].filter(Boolean), cwd, signal)
-    const stagedStat = unborn ? await runGit(['--no-pager', 'diff', '--stat', '--cached'], cwd, signal) : undefined
+    const currentHead = head === undefined ? undefined : head.trim()
+    const unborn = currentHead === undefined
+    // A task whose Executor commits before submitting would otherwise hand the
+    // reviewer an empty diff. Capture the turn's starting HEAD and diff from it,
+    // falling back to the empty tree when the repository had no first commit.
+    const captured = turnBaseHead?.captured === true
+    const baseSha = captured ? turnBaseHead.sha : undefined
+    const emptyTreeDiff = captured && baseSha === undefined && currentHead !== undefined
+    const committedSinceTurn = captured && baseSha !== undefined && currentHead !== baseSha
+    const diffTarget = emptyTreeDiff
+      ? GIT_EMPTY_TREE_SHA
+      : committedSinceTurn
+        ? baseSha
+        : undefined
+
+    let workingDiff
+    let stagedDiff
+    let workingStat
+    let stagedStat
+    let commitLog
+    if (emptyTreeDiff) {
+      workingDiff = await runGit(['--no-pager', 'diff', GIT_EMPTY_TREE_SHA], cwd, signal)
+      workingStat = await runGit(['--no-pager', 'diff', '--stat', GIT_EMPTY_TREE_SHA], cwd, signal)
+      commitLog = await runGit(['--no-pager', 'log', '--oneline'], cwd, signal)
+    } else if (committedSinceTurn) {
+      workingDiff = await runGit(['--no-pager', 'diff', baseSha], cwd, signal)
+      workingStat = await runGit(['--no-pager', 'diff', '--stat', baseSha], cwd, signal)
+      commitLog = await runGit(['--no-pager', 'log', '--oneline', `${baseSha}..HEAD`], cwd, signal)
+    } else {
+      workingDiff = unborn
+        ? await runGit(['--no-pager', 'diff'], cwd, signal)
+        : await runGit(['--no-pager', 'diff', 'HEAD'], cwd, signal)
+      // A repository without a first commit keeps everything staged, where
+      // `git diff` alone shows nothing; include the index as well.
+      stagedDiff = unborn ? await runGit(['--no-pager', 'diff', '--cached'], cwd, signal) : undefined
+      workingStat = await runGit(['--no-pager', 'diff', '--stat', unborn ? '' : 'HEAD'].filter(Boolean), cwd, signal)
+      stagedStat = unborn ? await runGit(['--no-pager', 'diff', '--stat', '--cached'], cwd, signal) : undefined
+    }
 
     const files = status
       .split('\n')
@@ -1220,16 +1298,29 @@ function applyOrchestratorPreset(ctx, config = {}) {
       .filter(line => line.length > 0 && !UNTRACKED_NOISE_RE.test(line))
     const body = [workingDiff, stagedDiff].filter(chunk => typeof chunk === 'string' && chunk.trim().length > 0).join('\n')
     const stat = [workingStat, stagedStat].filter(chunk => typeof chunk === 'string' && chunk.trim().length > 0).join('\n')
-    if (body.trim().length === 0 && files.length === 0) return undefined
+    const log = typeof commitLog === 'string' ? commitLog.trim() : ''
+    if (body.trim().length === 0 && files.length === 0 && log.length === 0) return undefined
 
     const budget = Math.max(2000, charBudget - 4000)
     const prioritized = prioritizeDiff(body, budget, priority)
     const untracked = readUntrackedEvidence(cwd, status, Math.max(0, budget - prioritized.diff.length), priority)
+    const chunkPaths = body
+      .split(/^(?=diff --git )/m)
+      .filter(chunk => chunk.length > 0)
+      .map(chunk => diffChunkPath(chunk))
+      .filter(path => path.length > 0)
+    const changedPaths = [...new Set([...files, ...chunkPaths])]
     const sections = [
       '[repository evidence collected by runtime]',
+      ...(diffTarget !== undefined
+        ? [`Evidence baseline: ${emptyTreeDiff ? 'empty tree (repository had no first commit when this turn started)' : `HEAD ${diffTarget.slice(0, 12)} (captured at the start of this turn)`} — committed and uncommitted changes are both included.`]
+        : []),
       'Changed files:',
-      files.slice(0, 200).map(line => `  ${line}`).join('\n') || '  (none tracked)',
+      changedPaths.slice(0, 200).map(line => `  ${line}`).join('\n') || '  (none tracked)',
     ]
+    if (log.length > 0) {
+      sections.push('', 'Commits made during this task:', clip(log, 3000))
+    }
     if ((stat ?? '').trim().length > 0) {
       sections.push('', 'Diff stat:', clip(stat.trim(), 3000))
     }
@@ -1906,6 +1997,18 @@ function applyOrchestratorPreset(ctx, config = {}) {
             evidence: { type: 'string' },
           }),
         },
+        requirements: objectSchema({
+          total: { type: 'number' },
+          satisfied: { type: 'number' },
+          issues: {
+            type: 'array',
+            items: objectSchema({
+              requirement: { type: 'string' },
+              status: { type: 'string' },
+              evidence: { type: 'string' },
+            }),
+          },
+        }),
         findings: {
           type: 'array',
           items: objectSchema({
@@ -1933,6 +2036,14 @@ function applyOrchestratorPreset(ctx, config = {}) {
           for (const f of value.findings) {
             const loc = f.file ? `${f.file}${f.line === undefined ? '' : `:${f.line}`} ` : ''
             lines.push(`- [${f.severity}] ${loc}${f.problem}${f.fix ? ` -> Fix: ${f.fix}` : ''}`)
+          }
+        }
+        const requirements = value.requirements
+        if (requirements !== undefined && requirements !== null && typeof requirements.total === 'number' && requirements.total > 0) {
+          lines.push('', `Requirement checks: ${requirements.satisfied ?? 0}/${requirements.total} satisfied`)
+          for (const item of Array.isArray(requirements.issues) ? requirements.issues : []) {
+            if (typeof item?.requirement !== 'string' || item.requirement.length === 0) continue
+            lines.push(`- [${item.status}] ${item.requirement}${item.evidence ? ` — ${item.evidence}` : ''}`)
           }
         }
         if (value.note) lines.push('', value.note)
@@ -1986,7 +2097,7 @@ function applyOrchestratorPreset(ctx, config = {}) {
       const priority = priorityPathsFor(state, cwd, args.focus)
       let evidence
       try {
-        evidence = await collectRepositoryEvidence(cwd, exec.signal, diffMaxChars, priority)
+        evidence = await collectRepositoryEvidence(cwd, exec.signal, diffMaxChars, priority, state.turnBaseHead)
       } catch {}
       // A re-review only needs the files that changed since the last round; the
       // unchanged ones were already judged and are listed by name instead.
@@ -2283,9 +2394,12 @@ function applyOrchestratorPreset(ctx, config = {}) {
       state.dirty = false
       state.nudges = 0
       state.errorStreak = 0
+      state.shellFailStreak = 0
       state.reviewRoundsInTurn = round
       state.lastFindings = parsed.findings
       state.reviewGate = parsed.verdict === 'fail' ? 'failed' : 'passed'
+      const requirements = summarizeRequirementChecks(parsed.requirementChecks)
+      const reviewCacheHitRate = cacheHitRate(res.usage)
       appendSessionOrchestrationEntry(rootId, 'reviews', {
         verdict: parsed.verdict,
         summary: clip(parsed.summary, 300),
@@ -2296,6 +2410,8 @@ function applyOrchestratorPreset(ctx, config = {}) {
           problem: clip(f.problem, 200),
           ...(f.fix === undefined ? {} : { fix: clip(f.fix, 200) }),
         })),
+        ...(requirements === undefined ? {} : { requirements }),
+        ...(reviewCacheHitRate === undefined ? {} : { cacheHitRate: reviewCacheHitRate }),
         round,
         provider: selection.provider,
         model: selection.model,
@@ -2322,6 +2438,7 @@ function applyOrchestratorPreset(ctx, config = {}) {
         model: selection.model,
         round,
         requirementChecks: parsed.requirementChecks,
+        ...(requirements === undefined ? {} : { requirements }),
         findings: parsed.findings,
         ...(usage === undefined ? {} : { usage }),
         ...(spend === undefined ? {} : { spend }),
@@ -2709,6 +2826,12 @@ function applyOrchestratorPreset(ctx, config = {}) {
     const isShell = SHELL_TOOLS.has(execution.name)
     const cwd = agent.session?.header?.cwd
 
+    // Remember where HEAD stood before this turn mutates anything, so a review
+    // still sees work the Executor committed before submitting.
+    if (cwd !== undefined) {
+      await captureTurnBaseHead(state, cwd, execution.signal).catch(() => {})
+    }
+
     const sampleBefore = isShell && !state.dirty && cwd !== undefined
     const before = sampleBefore ? await workspaceFingerprint(cwd, execution.signal).catch(() => undefined) : undefined
 
@@ -2716,9 +2839,14 @@ function applyOrchestratorPreset(ctx, config = {}) {
 
     if (result?.isError === true) {
       state.errorStreak += 1
+      // A failing shell command independent of source edits is the classic
+      // "edit → run test → fail → edit again" loop; `errorStreak` alone misses it
+      // because every successful edit resets it.
+      if (isShell) state.shellFailStreak = (state.shellFailStreak ?? 0) + 1
       return result
     }
     state.errorStreak = 0
+    if (isShell) state.shellFailStreak = 0
 
     if (!isWrite && READ_TOOLS.has(execution.name)) {
       return result
@@ -2769,9 +2897,17 @@ function applyOrchestratorPreset(ctx, config = {}) {
 
       const state = stateOf(effective.rootId)
       if (state.declined || state.calls >= maxCallsPerTask) return decision
-      if (state.errorStreak < ERROR_STREAK_TRIGGER) return decision
+      // Tool failures cover "anything failed twice". A separate shell streak
+      // catches the edit→test→fail loop, whose successful edits would otherwise
+      // keep resetting `errorStreak`.
+      const shellLoop = (state.shellFailStreak ?? 0) >= SHELL_FAIL_STREAK_TRIGGER
+      if (state.errorStreak < ERROR_STREAK_TRIGGER && !shellLoop) return decision
 
+      const stallTrigger = shellLoop
+        ? `${state.shellFailStreak} consecutive shell command failures (edit → run test → fail loop)`
+        : `${state.errorStreak} consecutive tool failures`
       state.errorStreak = 0
+      state.shellFailStreak = 0
       const budget = await resolveContextBudget(selection, payload.signal)
       const digest = extractConversationDigest(agent.session.deriveMessages(), budget)
       const recentToolErrors = Array.isArray(digest.recentToolErrors) ? digest.recentToolErrors : []
@@ -2780,7 +2916,7 @@ function applyOrchestratorPreset(ctx, config = {}) {
         digest.userRequirements,
         ...(state.plan ? ['', '[active plan]', clip(state.plan, 2000)] : []),
         '',
-        `[automatic stall check at step ${payload.step}: consecutive tool failures detected]`,
+        `[automatic stall check at step ${payload.step}: ${stallTrigger} detected]`,
         ...(recentToolErrors.length > 0 ? ['[recent tool failures]', ...recentToolErrors] : []),
         ...(digest.recentAssistant ? ['', `Executor last message:\n${digest.recentAssistant}`] : []),
         '',

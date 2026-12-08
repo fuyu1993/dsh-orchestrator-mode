@@ -198,6 +198,9 @@ window.__ModuleLoader__.load({
           reviewSection: '审查',
           reviewFindings: '问题',
           reviewNoFindings: '没有遗留问题。',
+          reviewTrail: '审查轨迹',
+          requirementsCheck: '需求核对',
+          cacheUnreported: '缓存未上报',
           decisionsSection: '设计决策',
           gateNeedsReview: '待审查',
           gateFailed: '闸门锁定',
@@ -321,6 +324,9 @@ window.__ModuleLoader__.load({
           reviewSection: 'Review',
           reviewFindings: 'Findings',
           reviewNoFindings: 'No outstanding findings.',
+          reviewTrail: 'Review trail',
+          requirementsCheck: 'Requirements',
+          cacheUnreported: 'cache not reported',
           decisionsSection: 'Design decisions',
           gateNeedsReview: 'Needs review',
           gateFailed: 'Gate locked',
@@ -476,6 +482,18 @@ window.__ModuleLoader__.load({
       .dsh-orch-plan-link:hover{text-decoration:underline}
 
       .dsh-orch-review-summary{margin:0;color:var(--dsw-alias-label-secondary,#666);font-size:12px;line-height:1.55;word-break:break-word}
+      .dsh-orch-review-trail{display:flex;flex-wrap:wrap;gap:4px;align-items:center;margin:2px 0 4px}
+      .dsh-orch-review-round{display:inline-flex;align-items:center;gap:4px;height:18px;padding:0 6px;border-radius:9px;font-size:10px;line-height:18px;border:1px solid var(--dsw-alias-border-l2,rgba(127,127,127,.3));color:var(--dsw-alias-label-secondary,#666);background:transparent;cursor:pointer;font-family:inherit}
+      .dsh-orch-review-round[data-selected=true]{background:color-mix(in srgb,var(--dsw-alias-state-business-primary,#2ea8fb) 14%,transparent);border-color:color-mix(in srgb,var(--dsw-alias-state-business-primary,#2ea8fb) 55%,transparent);color:var(--dsw-alias-state-business-primary,#2ea8fb)}
+      .dsh-orch-review-round[data-tone=fail]{border-color:color-mix(in srgb,#dc2626 45%,transparent);color:#dc2626}
+      .dsh-orch-review-round[data-tone=pass]{border-color:color-mix(in srgb,#16a34a 45%,transparent);color:#15803d}
+      .dsh-orch-req-head{font-size:11px;color:var(--dsw-alias-label-secondary,#666);margin:2px 0 3px}
+      .dsh-orch-req{display:flex;gap:6px;align-items:baseline;font-size:12px;line-height:1.5}
+      .dsh-orch-req-sev{flex:none;display:inline-flex;align-items:center;height:16px;padding:0 5px;border-radius:7px;font-size:10px;font-weight:700;line-height:16px;text-transform:uppercase;border:1px solid var(--dsw-alias-border-l2,rgba(127,127,127,.3));color:var(--dsw-alias-label-secondary,#666)}
+      .dsh-orch-req-sev[data-sev=missing]{border-color:color-mix(in srgb,#dc2626 55%,transparent);color:#dc2626}
+      .dsh-orch-req-sev[data-sev=partial]{border-color:color-mix(in srgb,#d97706 55%,transparent);color:#b45309}
+      .dsh-orch-req-text{min-width:0;word-break:break-word}
+      .dsh-orch-req-evidence{color:var(--dsw-alias-label-tertiary,#888)}
       .dsh-orch-finding{display:flex;gap:6px;align-items:baseline;font-size:12px;line-height:1.5}
       .dsh-orch-finding-sev{flex:none;display:inline-flex;align-items:center;height:16px;padding:0 5px;border-radius:7px;font-size:10px;font-weight:700;line-height:16px;text-transform:uppercase;border:1px solid var(--dsw-alias-border-l2,rgba(127,127,127,.3));color:var(--dsw-alias-label-secondary,#666)}
       .dsh-orch-finding-sev[data-sev=blocker],.dsh-orch-finding-sev[data-sev=major]{border-color:color-mix(in srgb,#dc2626 55%,transparent);color:#dc2626}
@@ -1762,6 +1780,9 @@ window.__ModuleLoader__.load({
         ? copy.seatDisabled
         : (seat.name ?? seat.model ?? copy.seatUnset)
       const hasTokens = typeof seat.inputTokens === 'number' || typeof seat.outputTokens === 'number'
+      const cacheShare = typeof seat.cacheHitRate === 'number'
+        ? `${seat.cacheHitRate}% ${copy.spendCached}`
+        : (typeof seat.calls === 'number' && seat.calls > 0 && seat.cacheReported === false ? copy.cacheUnreported : undefined)
       const clickable = typeof onOpen === 'function'
       return h('div', {
         className: 'dsh-orch-seat',
@@ -1806,6 +1827,9 @@ window.__ModuleLoader__.load({
                 title: `${copy.tokenIn} / ${copy.tokenOut}`,
               }, `↑${formatTokenCount(seat.inputTokens)} ↓${formatTokenCount(seat.outputTokens)}`)
             : null,
+          cacheShare === undefined
+            ? null
+            : h('span', { key: 'cache', title: copy.spendCached }, cacheShare),
         ]),
       ])
     }
@@ -1973,6 +1997,15 @@ window.__ModuleLoader__.load({
       ])
     }
 
+    /** Compact glyph for one round of the review trail. */
+    function reviewTrailGlyph(entry) {
+      const findings = Array.isArray(entry?.findings) ? entry.findings.length : 0
+      if (entry?.verdict === 'fail') return findings > 0 ? `✗${findings}` : '✗'
+      if (entry?.verdict === 'pass_with_notes') return '✓·'
+      if (entry?.verdict === 'pass') return '✓'
+      return '?'
+    }
+
     function FindingRow({ finding }) {
       const severity = typeof finding?.severity === 'string' && finding.severity.length > 0
         ? finding.severity
@@ -2002,7 +2035,7 @@ window.__ModuleLoader__.load({
       ])
     }
 
-    function OrchestrationPanelView({ snapshot, now, onOpenSettings }) {
+    function OrchestrationPanelView({ snapshot, now, onOpenSettings, reviewIndex }) {
       const seats = Array.isArray(snapshot?.seats)
         ? snapshot.seats.filter(seat => seat !== null && typeof seat === 'object')
         : []
@@ -2010,11 +2043,21 @@ window.__ModuleLoader__.load({
       const todos = Array.isArray(snapshot?.todos) ? snapshot.todos : []
       const plan = snapshot?.plan
       const review = snapshot?.review ?? undefined
+      const reviewHistory = Array.isArray(snapshot?.reviewHistory)
+        ? snapshot.reviewHistory.filter(item => item !== null && typeof item === 'object')
+        : (review === undefined ? [] : [review])
+      const [selectedRound, setSelectedRound] = useState(undefined)
+      const trailSelection = typeof reviewIndex === 'number'
+        ? reviewIndex
+        : (typeof selectedRound === 'number' ? selectedRound : reviewHistory.length - 1)
+      const activeReview = reviewHistory[trailSelection] ?? review
       const [stepFilter, setStepFilter] = useState('all')
       const reviewGate = typeof snapshot?.reviewGate === 'string' && snapshot.reviewGate.length > 0
         ? snapshot.reviewGate
         : undefined
-      const reviewFindings = Array.isArray(review?.findings) ? review.findings : []
+      const reviewFindings = Array.isArray(activeReview?.findings) ? activeReview.findings : []
+      const reviewRequirements = activeReview?.requirements
+      const reviewIssues = Array.isArray(reviewRequirements?.issues) ? reviewRequirements.issues : []
       const decisions = Array.isArray(snapshot?.decisions)
         ? snapshot.decisions.filter(item => item !== null && typeof item === 'object')
         : []
@@ -2073,7 +2116,22 @@ window.__ModuleLoader__.load({
           : h('div', { className: 'dsh-orch-panel-status', key: 'empty', style: { padding: 0 } }, copy.planEmpty),
       ])
 
-      const reviewSection = review === undefined
+      const reviewTrail = reviewHistory.length > 1
+        ? h('div', { className: 'dsh-orch-review-trail', key: 'trail' }, [
+            h('span', { key: 'label' }, copy.reviewTrail),
+            ...reviewHistory.map((entry, index) => h('button', {
+              key: `r${index}`,
+              type: 'button',
+              className: 'dsh-orch-review-round',
+              'data-tone': reviewTone(entry.verdict),
+              'data-selected': index === trailSelection,
+              ...(typeof entry.summary === 'string' && entry.summary.length > 0 ? { title: entry.summary } : {}),
+              onClick: () => setSelectedRound(index),
+            }, `${typeof entry.round === 'number' ? `R${entry.round}` : `R${index + 1}`} ${reviewTrailGlyph(entry)}`)),
+          ])
+        : null
+
+      const reviewSection = reviewHistory.length === 0
         ? null
         : h('section', { className: 'dsh-orch-sec', key: 'review' }, [
             h('div', { className: 'dsh-orch-sec-head', key: 'head' }, [
@@ -2083,9 +2141,25 @@ window.__ModuleLoader__.load({
                     `${copy.reviewFindings} ${reviewFindings.length}`)
                 : null,
             ]),
-            typeof review.summary === 'string' && review.summary.length > 0
-              ? h('p', { className: 'dsh-orch-review-summary', key: 'summary' }, review.summary)
+            reviewTrail,
+            typeof activeReview?.summary === 'string' && activeReview.summary.length > 0
+              ? h('p', { className: 'dsh-orch-review-summary', key: 'summary' }, activeReview.summary)
               : null,
+            reviewRequirements === undefined
+              ? null
+              : h('div', { className: 'dsh-orch-req-head', key: 'req' },
+                  `${copy.requirementsCheck} ${reviewRequirements.satisfied ?? 0}/${reviewRequirements.total ?? 0}`),
+            ...(reviewIssues.length > 0
+              ? reviewIssues.slice(0, 6).map((item, index) => h('div', { className: 'dsh-orch-req', key: `req${index}` }, [
+                  h('span', { className: 'dsh-orch-req-sev', 'data-sev': item.status, key: 'sev' }, item.status),
+                  h('span', { className: 'dsh-orch-req-text', key: 'text' }, [
+                    h('span', { key: 'r' }, item.requirement ?? ''),
+                    typeof item.evidence === 'string' && item.evidence.length > 0
+                      ? h('span', { className: 'dsh-orch-req-evidence', key: 'ev' }, ` — ${item.evidence}`)
+                      : null,
+                  ]),
+                ]))
+              : []),
             ...(reviewFindings.length > 0
               ? reviewFindings.slice(0, 6).map((finding, index) => h(FindingRow, { key: `f${index}`, finding }))
               : [h('div', { className: 'dsh-orch-panel-status', key: 'none', style: { padding: 0 } },
@@ -2148,7 +2222,9 @@ window.__ModuleLoader__.load({
       const plannerUsage = snapshot?.usage?.planner
       if (plannerUsage !== undefined && plannerUsage !== null && (plannerUsage.calls > 0 || plannerUsage.inputTokens > 0 || plannerUsage.outputTokens > 0)) {
         const hitRate = cacheHitRateOf(plannerUsage, plannerUsage.inputTokens, plannerUsage.cachedTokens)
-        const cachedShare = hitRate !== undefined ? ` (${hitRate}% ${copy.spendCached})` : ''
+        const cachedShare = hitRate !== undefined
+          ? ` (${hitRate}% ${copy.spendCached})`
+          : (plannerUsage.calls > 0 && plannerUsage.cacheReported === false ? ` · ${copy.cacheUnreported}` : '')
         const cacheWriteNote = typeof plannerUsage.cacheWriteTokens === 'number' && plannerUsage.cacheWriteTokens > 0
           ? ` · ${formatTokenCount(plannerUsage.cacheWriteTokens)} ${copy.spendCacheWrite}`
           : ''
@@ -2162,14 +2238,23 @@ window.__ModuleLoader__.load({
       }
       const executorUsage = snapshot?.usage?.executor
       if (executorUsage !== undefined && executorUsage !== null && (executorUsage.calls > 0 || executorUsage.inputTokens > 0 || executorUsage.outputTokens > 0)) {
-        usageBits.push(`${copy.seatExecutor} ↑${formatTokenCount(executorUsage.inputTokens)} ↓${formatTokenCount(executorUsage.outputTokens)}`)
+        const executorHit = cacheHitRateOf(executorUsage, executorUsage.inputTokens, executorUsage.cachedTokens)
+        const executorCached = executorHit !== undefined
+          ? ` (${executorHit}% ${copy.spendCached})`
+          : (executorUsage.calls > 0 ? ` · ${copy.cacheUnreported}` : '')
+        const executorCacheWrite = typeof executorUsage.cacheWriteTokens === 'number' && executorUsage.cacheWriteTokens > 0
+          ? ` · ${formatTokenCount(executorUsage.cacheWriteTokens)} ${copy.spendCacheWrite}`
+          : ''
+        usageBits.push(`${copy.seatExecutor} ↑${formatTokenCount(executorUsage.inputTokens)}${executorCached}${executorCacheWrite} ↓${formatTokenCount(executorUsage.outputTokens)}`)
       }
       const taskUsage = snapshot?.taskUsage
       let taskLine
       if (taskUsage !== undefined && taskUsage !== null && typeof taskUsage.calls === 'number' && taskUsage.calls > 0) {
         const taskTotalIn = totalInputOfLedger(taskUsage)
         const taskHit = cacheHitRateOf(taskUsage, taskTotalIn, taskUsage.cached)
-        const taskCached = taskHit !== undefined ? ` (${taskHit}% ${copy.spendCached})` : ''
+        const taskCached = taskHit !== undefined
+          ? ` (${taskHit}% ${copy.spendCached})`
+          : (taskUsage.cacheReported === false ? ` · ${copy.cacheUnreported}` : '')
         const taskCacheWrite = typeof taskUsage.cacheWrite === 'number' && taskUsage.cacheWrite > 0
           ? ` · ${formatTokenCount(taskUsage.cacheWrite)} ${copy.spendCacheWrite}`
           : ''
@@ -2325,6 +2410,7 @@ window.__ModuleLoader__.load({
             snapshot,
             now: Date.now(),
             onOpenSettings: options?.onOpenSettings,
+            reviewIndex: options?.reviewIndex,
           })
           const offBody = ctx.slots.inject('sidebar.right.pane.tab', () => ctx.slots.register({
             name: 'sidebar.right.pane.tab',
