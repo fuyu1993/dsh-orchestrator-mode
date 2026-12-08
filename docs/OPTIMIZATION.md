@@ -5,7 +5,7 @@
 
 本文档按优先级梳理当前版本中发现的边界问题、编排面板体验缺口、性能开销与协议进阶方向，每一项均附对应代码定位、改造方案与验收标准，可直接作为后续 `v0.2.1` / `v0.3.0` 的迭代清单。
 
-> **实现状态（2026-12-08）**：第一批 **P0 #1–#5 + P1 #6–#7** 随 `0.2.1` 发布；第二批 **P1 #8 + P2 #9–#11** 已完成并通过 `node --test`；其余条目（#12–#13）待第三批。
+> **实现状态（2026-12-08）**：第一批 **P0 #1–#5 + P1 #6–#7** 随 `0.2.1` 发布；第二批 **P1 #8 + P2 #9–#11** 随 `0.2.2` 发布；第三批 **P3 #12–#13** 已完成并通过 `node --test`，随 `0.3.0` 发布。全部 13 项均已落地。
 
 ---
 
@@ -191,7 +191,7 @@
 
 ## P3 · 审查质量与 Token 效率进阶
 
-### 12. 按 `focus` / 本轮编辑文件优先排布 Diff 预算
+### 12. ✅ 按 `focus` / 本轮编辑文件优先排布 Diff 预算
 
 - **位置**：`index.js`（`prioritizeDiff` L636–L666、`tools/execute` L1752–L1803、`orchestrator_review` L1259）
 - **现状问题**：
@@ -203,7 +203,7 @@
 
 ---
 
-### 13. `orchestrator_review` 非法 JSON / 截断时的轻量修复重试
+### 13. ✅ `orchestrator_review` 非法 JSON / 截断时的轻量修复重试
 
 - **位置**：`index.js`（`orchestrator_review.execute`，约 L1335–L1364）
 - **现状问题**：
@@ -221,7 +221,7 @@
    解决新建文件送审盲区、长会话模式回退、跨轮计数错位，并把已在内存里的 `decisions` / `findings` / `reviewGate` 和 SSE 实时刷新接入编排面板。
 2. **第二批（`v0.2.2` 性能与交互打磨）· 已完成**：P1 #8 + P2 #9–#11  
    消除长会话轮询扫描开销、统一模型目录缓存与并发超时、增强面板交互（席位点击切换、步骤筛选与展开）。
-3. **第三批（`v0.3.0` 审查质量进阶）**：P3 #12–#13  
+3. **第三批（`v0.3.0` 审查质量进阶）· 已完成**：P3 #12–#13  
    优化大仓库 Diff 预算分配与结构化审查容错率。
 
 ---
@@ -248,3 +248,12 @@
 | #9 | `ui.js`：`applyInspectionEvent`、`inspectSession`、`inspectionStates` | `/state` 轮询按 `seq` 只扫描新增事件，无变化时不读事件；冷启动仍整段扫描一次 | `ui.test.mjs` 1g |
 | #10 | 新增 `model-catalogue.js`；`ui.js` / `index.js` 复用 | 元信息 60s TTL 缓存 + 2s 超时 + 最多 6 并发；`orchestrator_models` 改为并发解析，慢 provider 不再串行阻塞 | `orchestrator.test.mjs` #19 |
 | #11 | `state.js`：`recordTurnPlannerUsage` / `getTurnPlannerUsage`；`index.js`：`runOrchestrator` 记录；`ui.js`：路由读取 | 规划者用量按轮结构化记录（含缓存、思考 Token、耗时），覆盖无工具调用的自动卡点介入；`contextWindow` 解析走共享缓存 | `ui.test.mjs` 1h；`orchestrator.test.mjs` #19 |
+
+---
+
+## 第三批实现对照（2026-12-08）
+
+| 编号 | 主要落点 | 行为变化 | 回归测试 |
+| --- | --- | --- | --- |
+| #12 | `index.js`：`writtenPathsOf`、`noteTouchedFiles`、`priorityPathsFor`、`pathMatchesPriority`、`prioritizeDiff`、`readUntrackedEvidence`、`tools/execute` | 送审 diff 分三档：`focus` + 本轮编辑文件 → 普通改动 → lockfile/构建产物；未跟踪文件同样优先展示；新回合开始时清空本轮编辑台账 | `orchestrator.test.mjs` #20 |
+| #13 | `index.js`：`ORCHESTRATOR_REVIEW_REPAIR_PROMPT`、`repairReviewJson`、`orchestrator_review` | 审查回复不是合法 JSON 时，先发一次只含草稿摘录与 Schema 的修复请求；成功则正常返回并在 `note` 披露，失败才按原逻辑锁闸门 | `orchestrator.test.mjs` #21 |

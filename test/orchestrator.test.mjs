@@ -55,6 +55,7 @@ let mockSupportsImages = false
 let nextLlmResponse = '**Goal & Constraints**\nBuild retry.\n\n**Execution Plan**\n1. Edit upload.ts\n2. Run tests'
 let lastStreamOptions
 let streamDelayMs = 0
+const responseQueue = []
 
 const ctx = {
   tools: {
@@ -128,14 +129,15 @@ ctx.llm = {
           }, { once: true })
         })
       }
-      yield { type: 'text-delta', index: 0, text: nextLlmResponse }
+      const responseText = responseQueue.length > 0 ? responseQueue.shift() : nextLlmResponse
+      yield { type: 'text-delta', index: 0, text: responseText }
       yield { type: 'usage', usage: { inputTokens: 200, outputTokens: 60, cacheReadTokens: 100 } }
       yield { type: 'finish', reason: { kind: 'stop' } }
     },
   }),
 }
 
-apply(ctx, { maxReviewRounds: 3 })
+apply(ctx, { maxReviewRounds: 3, diffMaxChars: 4000 })
 
 for (const toolName of ['orchestrator_plan', 'orchestrator_decide', 'orchestrator_review', 'orchestrator_select', 'orchestrator_models']) {
   assert.ok(tools.has(toolName), `missing tool ${toolName}`)
@@ -484,7 +486,94 @@ assert.equal(infoCalls.length, 0, 'the concurrency pool also reads the cache')
 const modelsListing = await tools.get('orchestrator_models').execute({}, { agent })
 assert.ok(modelsListing.providers.some(provider => provider.models.some(model => model.model === 'top-tier')))
 
-// 20. The preset restates Standard's complete inventory, so an accidental edit to
+// 20. The review diff budget keeps focus areas and files edited this turn
+const budgetRepo = mkdtempSync(join(tmpdir(), 'orch-budget-'))
+execFileSync('git', ['init'], { cwd: budgetRepo })
+execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: budgetRepo })
+execFileSync('git', ['config', 'user.name', 'Test'], { cwd: budgetRepo })
+writeFileSync(join(budgetRepo, 'aaa-unrelated.js'), 'export const BASE_A = 1\n', 'utf8')
+writeFileSync(join(budgetRepo, 'zzz-touched.js'), 'export const BASE_Z = 1\n', 'utf8')
+execFileSync('git', ['add', '.'], { cwd: budgetRepo })
+execFileSync('git', ['commit', '-m', 'init'], { cwd: budgetRepo })
+writeFileSync(join(budgetRepo, 'aaa-unrelated.js'), `// ${'A'.repeat(4000)}\nexport const BASE_A = 2\n`, 'utf8')
+writeFileSync(join(budgetRepo, 'zzz-touched.js'), `// ${'Z'.repeat(1500)}\nexport const TOUCHED_MARKER = 2\n`, 'utf8')
+
+const budgetAgent = {
+  id: 'session-budget',
+  steered: [],
+  steer(msg) { this.steered.push(msg) },
+  session: {
+    header: { id: 'session-budget', cwd: budgetRepo },
+    deriveMessages: () => [{ role: 'user', content: [{ type: 'text', text: 'Update both files' }] }],
+  },
+}
+await tools.get('orchestrator_select').execute({
+  role: 'orchestrator',
+  provider: 'mock',
+  model: 'top-tier',
+  scope: 'session',
+  userNamed: true,
+}, { agent: budgetAgent, callId: 'budget-sel' })
+
+nextLlmResponse = JSON.stringify({ verdict: 'pass', summary: 'Focus reviewed.', findings: [] })
+await tools.get('orchestrator_review').execute({
+  summary: 'focus review',
+  verification: 'none',
+  focus: ['zzz-touched.js'],
+}, { agent: budgetAgent })
+const focusBody = lastStreamOptions.messages[0].content[0].text
+assert.ok(focusBody.includes('TOUCHED_MARKER'), 'a focus file stays inside the diff budget')
+assert.ok(!focusBody.includes('A'.repeat(200)), 'an unrelated pre-existing change is trimmed')
+
+// The same protection follows a file the Executor actually edited this turn.
+await runToolExec(
+  { agent: budgetAgent, name: 'edit', args: { file_path: 'zzz-touched.js' } },
+  async () => ({ isError: false }),
+)
+nextLlmResponse = JSON.stringify({ verdict: 'pass', summary: 'Edited file reviewed.', findings: [] })
+await tools.get('orchestrator_review').execute({ summary: 'touched review', verification: 'none' }, { agent: budgetAgent })
+const touchedBody = lastStreamOptions.messages[0].content[0].text
+assert.ok(touchedBody.includes('TOUCHED_MARKER'), 'a file edited this turn stays inside the diff budget')
+
+// 21. A malformed review reply is repaired once instead of failing the gate
+const repairAgent = {
+  id: 'session-repair',
+  steered: [],
+  steer(msg) { this.steered.push(msg) },
+  session: {
+    header: { id: 'session-repair', cwd: repoDir },
+    deriveMessages: () => [{ role: 'user', content: [{ type: 'text', text: 'Ship the change' }] }],
+  },
+}
+await tools.get('orchestrator_select').execute({
+  role: 'orchestrator',
+  provider: 'mock',
+  model: 'top-tier',
+  scope: 'session',
+  userNamed: true,
+}, { agent: repairAgent, callId: 'repair-sel' })
+
+responseQueue.push('Looks good to me!', JSON.stringify({ verdict: 'pass', summary: 'Repaired verdict.', findings: [] }))
+const repaired = await tools.get('orchestrator_review').execute(
+  { summary: 'repair me', verification: 'none' },
+  { agent: repairAgent },
+)
+assert.equal(repaired.verdict, 'pass')
+assert.equal(repaired.summary, 'Repaired verdict.')
+assert.ok(repaired.note.includes('malformed'), 'the repair is disclosed in the result')
+const repairBody = lastStreamOptions.messages[0].content[0].text
+assert.ok(repairBody.includes('draft review output to convert'), 'the repair sends the draft excerpt')
+assert.ok(!repairBody.includes('repository evidence'), 'the repair does not replay the diff')
+
+// A repair that also fails still locks the gate.
+responseQueue.push('still not json', 'no json here either')
+const unrepaired = await tools.get('orchestrator_review').execute(
+  { summary: 'repair fails', verification: 'none' },
+  { agent: repairAgent },
+)
+assert.equal(unrepaired.verdict, 'fail')
+
+// 22. The preset restates Standard's complete inventory, so an accidental edit to
 // that list is a behaviour change: the snapshot in test/standard-plugins.json is
 // the reference, and adding or dropping a plugin must update it deliberately.
 // (The snapshot is committed rather than read from a sibling checkout so the
@@ -497,7 +586,7 @@ const orchStdPlugins = extractPluginNames(orchPatch)
 const snapshot = JSON.parse(readFileSync(new URL('./standard-plugins.json', import.meta.url), 'utf8'))
 assert.deepEqual(orchStdPlugins, snapshot, 'Standard preset inventory changed; update test/standard-plugins.json if deliberate')
 
-// 21. The Orchestrator runtime is mounted inside the preset, never at Host level,
+// 23. The Orchestrator runtime is mounted inside the preset, never at Host level,
 // so no other mode gains these tools or lifecycle hooks.
 assert.ok(
   /\n\s+- id: orchestrator\n\s+name: '@fuyu1993\/dsh-orchestrator-mode'/.test(orchPatch),

@@ -17,8 +17,9 @@
 
 - **高频检索与试错留在廉价模型**：`grep`、`glob`、`read`、`edit`、`bash` 构建与单测循环全部由更快、更实惠的执行器模型完成，Orchestrator 不为每一步工具调用重复付费。
 - **摘要优先而非整段对话重放**：`orchestrator_plan` / `orchestrator_decide` / `orchestrator_review` 仅发送全部用户原始要求、相关文件摘要、真实 `git diff`（自动过滤 lockfile 与构建产物）以及实测输出，避免把数万 token 的原始读取日志灌给顶尖模型。
-- **结构化质量闸门（`orchestrator_review`）**：审查返回结构化 JSON（`pass` / `pass_with_notes` / `fail` + `blocker` / `major` / `minor` / `nit`）。存在任何 `blocker` 或 `major` 时，运行时自动锁住收尾闸门并要求执行器修复后复审（默认最多 3 轮防死循环）。
+- **结构化质量闸门（`orchestrator_review`）**：审查返回结构化 JSON（`pass` / `pass_with_notes` / `fail` + `blocker` / `major` / `minor` / `nit`）。存在任何 `blocker` 或 `major` 时，运行时自动锁住收尾闸门并要求执行器修复后复审（默认最多 3 轮防死循环）。若审查回复不是合法 JSON，会先做一次只重发草稿与 Schema 的轻量修复，仍失败才锁闸门。
 - **送审证据完整**：除 `git diff` 外，还会读取**未跟踪新文件**的源码内容；仓库尚未有首个提交（unborn `HEAD`）时同样包含暂存区改动，避免「只看到文件名、看不到新文件代码」。
+- **Diff 预算按本轮优先**：`focus` 指定的文件与本轮真正编辑过的文件始终排在送审 diff 最前面，普通改动其次，lockfile 与构建产物最后，工作区里无关的旧改动不会挤掉本轮变更。
 - **截图真的能「看」**：`orchestrator_review` 的 `screenshots` 会把工作区内的 PNG / JPEG / WebP / GIF 经 DSH 附件服务转为**真实图片附件**交给 Orchestrator；模型不支持图像或宿主缺少附件服务时自动退化为路径说明，绝不阻断审查。
 - **连续报错自动介入**：同一任务连续 2 次工具失败时，`agent/pre-step` 会触发 Orchestrator 轻量诊断（无异常输出 `NO_CONCERNS` 静默放行，有偏航则给出具体排查指令）。
 - **只读命令不误判脏状态**：Shell 工具通过 Git 仓库指纹（及非 Git 目录快照）比对前后变更，`ls` / `git status` / 跑单测不会误触发交付审查。

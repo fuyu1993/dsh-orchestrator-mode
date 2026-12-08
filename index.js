@@ -171,6 +171,24 @@ Return ONLY valid JSON matching this exact schema (no markdown commentary outsid
   ]
 }`
 
+const ORCHESTRATOR_REVIEW_REPAIR_PROMPT = `You convert a draft code-review response into its required JSON form.
+Reply with ONLY one valid JSON object — no prose, no markdown fences.
+
+Schema:
+{
+  "verdict": "pass" | "pass_with_notes" | "fail",
+  "summary": "1-3 sentences",
+  "requirementChecks": [
+    { "requirement": "short requirement quote", "status": "satisfied" | "partial" | "missing", "evidence": "concrete evidence" }
+  ],
+  "findings": [
+    { "severity": "blocker" | "major" | "minor" | "nit", "file": "optional/path", "line": 1, "problem": "concise issue", "fix": "concrete action" }
+  ]
+}
+
+Preserve the draft's meaning exactly: do not invent findings, do not add praise, and keep every severity the draft already stated.
+If the draft is truncated mid-object, close it with the findings it already contains.`
+
 const MODE_PROTOCOL = `Orchestrator mode protocol.
 
 You are the Executor model in a dual-model setup modeled on Antigravity's Orchestrator mode:
@@ -261,13 +279,77 @@ function conversationUserMessageCount(agent) {
   return count
 }
 
+/** File paths one mutating tool call intends to write (best effort). */
+function writtenPathsOf(args) {
+  const paths = []
+  // Hosts hand the tool execution parsed arguments, but a raw JSON string is
+  // accepted too so the ledger never silently misses an edit.
+  let parsed = args
+  if (typeof parsed === 'string') {
+    try {
+      parsed = JSON.parse(parsed)
+    } catch {
+      return paths
+    }
+  }
+  if (typeof parsed !== 'object' || parsed === null) return paths
+  for (const field of ['file_path', 'path', 'notebook_path']) {
+    const value = parsed[field]
+    if (typeof value === 'string' && value.trim().length > 0) paths.push(value.trim())
+  }
+  if (typeof parsed.input === 'string') {
+    const input = parsed.input
+    for (const match of input.matchAll(/^\*\*\* (?:Add|Update|Delete) File:\s*(.+)$/gm)) {
+      paths.push(match[1].trim())
+    }
+    for (const match of input.matchAll(/^\*\*\* Move to:\s*(.+)$/gm)) {
+      paths.push(match[1].trim())
+    }
+  }
+  return paths
+}
+
+/** Record the files an Executor write touched, as repo-relative paths. */
+function noteTouchedFiles(state, cwd, rawPaths) {
+  const set = state.touchedFiles
+  if (set === undefined || rawPaths.length === 0) return
+  for (const raw of rawPaths) {
+    let normalized = raw
+    if (typeof cwd === 'string' && cwd.length > 0) {
+      try {
+        const absolute = isAbsolute(raw) ? raw : resolve(cwd, raw)
+        const rel = relative(cwd, absolute)
+        if (!rel.startsWith('..')) normalized = rel
+      } catch {
+        // Keep the raw path when it cannot be resolved.
+      }
+    }
+    set.add(normalized.replace(/\\/g, '/'))
+  }
+  // Bounded: drop the oldest entries when a very long task edits many files.
+  if (set.size > 200) {
+    for (const value of set) {
+      set.delete(value)
+      if (set.size <= 200) break
+    }
+  }
+}
+
 /** Reset the per-turn review budget when the conversation entered a new turn. */
 function syncReviewTurn(state, marker) {
-  if (marker === undefined || state.turnMarker === marker) return
+  if (marker === undefined) return
+  // The first marker of a task must not wipe the files edited before the first
+  // review: they belong to the turn that is being reviewed.
+  if (state.turnMarker === undefined) {
+    state.turnMarker = marker
+    return
+  }
+  if (state.turnMarker === marker) return
   state.turnMarker = marker
   state.reviewRoundsInTurn = 0
   state.nudges = 0
   state.lastFindings = []
+  state.touchedFiles?.clear()
 }
 
 /**
@@ -433,6 +515,7 @@ function applyOrchestratorPreset(ctx, config = {}) {
         reviewGate: 'clean', // 'clean' | 'needs_review' | 'failed' | 'passed'
         reviewRoundsInTurn: 0,
         turnMarker: undefined,
+        touchedFiles: new Set(),
         lastFindings: [],
         lastUnavailable: false,
         nudges: 0,
@@ -469,6 +552,31 @@ function applyOrchestratorPreset(ctx, config = {}) {
     for (const entry of set) {
       try { entry.interruptByUser() } catch {}
     }
+  }
+
+  /**
+   * Diff-priority set for a review: files edited this turn plus the Executor's
+   * declared focus areas, normalized the same way as the touched-file ledger.
+   */
+  function priorityPathsFor(state, cwd, focus) {
+    const priority = new Set(state.touchedFiles ?? [])
+    if (!Array.isArray(focus)) return priority
+    for (const raw of focus) {
+      if (typeof raw !== 'string' || raw.trim().length === 0) continue
+      const value = raw.trim()
+      let normalized = value
+      if (typeof cwd === 'string' && cwd.length > 0) {
+        try {
+          const absolute = isAbsolute(value) ? value : resolve(cwd, value)
+          const rel = relative(cwd, absolute)
+          if (!rel.startsWith('..')) normalized = rel
+        } catch {
+          // Keep the raw value.
+        }
+      }
+      priority.add(normalized.replace(/\\/g, '/'))
+    }
+    return priority
   }
 
   const sessions = () => ctx.get('sessions')
@@ -740,7 +848,7 @@ function applyOrchestratorPreset(ctx, config = {}) {
    * files (bounded in count, size and remaining character budget) and hand it
    * over as one synthetic diff section.
    */
-  function readUntrackedEvidence(cwd, status, charBudget) {
+  function readUntrackedEvidence(cwd, status, charBudget, priority) {
     if (charBudget <= 0) return undefined
     const paths = []
     for (const line of status.split('\n')) {
@@ -752,6 +860,11 @@ function applyOrchestratorPreset(ctx, config = {}) {
       paths.push(path)
     }
     if (paths.length === 0) return undefined
+    // Review focus areas and files edited this turn go first even when untracked.
+    if (priority !== undefined && priority.size > 0) {
+      const rank = path => (pathMatchesPriority(path, priority) ? 0 : 1)
+      paths.sort((a, b) => rank(a) - rank(b))
+    }
 
     const blocks = []
     let used = 0
@@ -847,22 +960,44 @@ function applyOrchestratorPreset(ctx, config = {}) {
     }
   }
 
-  function prioritizeDiff(diffText, charBudget) {
+  /** Whether one repository path is a focus area or was edited this turn. */
+  function pathMatchesPriority(path, priority) {
+    if (priority === undefined || priority.size === 0) return false
+    if (priority.has(path)) return true
+    const base = path.split('/').pop()
+    for (const candidate of priority) {
+      if (candidate === path || candidate === base) return true
+      if (candidate.endsWith(`/${path}`) || path.endsWith(`/${candidate}`)) return true
+      // A bare basename focus (`app.js`) should match any directory.
+      if (!candidate.includes('/') && base === candidate) return true
+    }
+    return false
+  }
+
+  /**
+   * Keep the diff inside the character budget, in three tiers: paths the
+   * Executor named as focus areas or actually edited this turn, then ordinary
+   * changes, then lockfiles and build output. Without the first tier an
+   * unrelated pre-existing change could consume the whole review window.
+   */
+  function prioritizeDiff(diffText, charBudget, priority) {
     if (diffText.length <= charBudget) return { diff: diffText, omitted: [] }
     const chunks = diffText.split(/^(?=diff --git )/m).filter(chunk => chunk.length > 0)
+    const urgent = []
     const primary = []
     const secondary = []
     for (const chunk of chunks) {
       const header = chunk.split('\n', 1)[0] ?? ''
       const match = header.match(/^diff --git a\/.+ b\/(.+)$/)
       const path = match?.[1] ?? ''
-      if (LOW_PRIORITY_DIFF_RE.test(path)) secondary.push(chunk)
+      if (pathMatchesPriority(path, priority)) urgent.push(chunk)
+      else if (LOW_PRIORITY_DIFF_RE.test(path)) secondary.push(chunk)
       else primary.push(chunk)
     }
     const kept = []
     const omitted = []
     let used = 0
-    for (const chunk of [...primary, ...secondary]) {
+    for (const chunk of [...urgent, ...primary, ...secondary]) {
       if (used + chunk.length <= charBudget) {
         kept.push(chunk)
         used += chunk.length
@@ -879,7 +1014,7 @@ function applyOrchestratorPreset(ctx, config = {}) {
     return { diff: `${kept.join('')}${suffix}`, omitted }
   }
 
-  async function collectRepositoryEvidence(cwd, signal, charBudget = diffMaxChars) {
+  async function collectRepositoryEvidence(cwd, signal, charBudget = diffMaxChars, priority) {
     if (typeof cwd !== 'string' || cwd.length === 0) return undefined
     const status = await runGit(['status', '--porcelain', '-uall'], cwd, signal)
     if (status === undefined) {
@@ -912,8 +1047,8 @@ function applyOrchestratorPreset(ctx, config = {}) {
     if (body.trim().length === 0 && files.length === 0) return undefined
 
     const budget = Math.max(2000, charBudget - 4000)
-    const prioritized = prioritizeDiff(body, budget)
-    const untracked = readUntrackedEvidence(cwd, status, Math.max(0, budget - prioritized.diff.length))
+    const prioritized = prioritizeDiff(body, budget, priority)
+    const untracked = readUntrackedEvidence(cwd, status, Math.max(0, budget - prioritized.diff.length), priority)
     const sections = [
       '[repository evidence collected by runtime]',
       'Changed files:',
@@ -1100,6 +1235,39 @@ function applyOrchestratorPreset(ctx, config = {}) {
       durationMs,
       contextWindow: prepared.context?.contextWindow,
       publishLive,
+    }
+  }
+
+  /**
+   * One cheap recovery attempt when a review reply is not usable JSON.
+   *
+   * Only the draft excerpt and the schema are sent again — never the diff or the
+   * requirements — so a formatting hiccup costs a small call instead of a whole
+   * extra Executor round. The caller keeps the original failure if this returns
+   * undefined.
+   */
+  async function repairReviewJson(agent, selection, rawText, signal, budget) {
+    if (typeof rawText !== 'string' || rawText.trim().length === 0) return undefined
+    try {
+      const res = await runOrchestrator({
+        agent,
+        selection,
+        systemPrompt: ORCHESTRATOR_REVIEW_REPAIR_PROMPT,
+        body: clip([
+          '[draft review output to convert]',
+          clip(rawText, 12000),
+          '',
+          'Reply with ONLY the JSON object described by the system prompt.',
+        ].join('\n'), budget * 3),
+        images: [],
+        kind: 'review',
+        signal,
+      })
+      if (res.interrupted || res.unavailable || res.text.trim().length === 0) return undefined
+      const parsed = parseReviewVerdict(res.text)
+      return parsed.ok === true ? parsed : undefined
+    } catch {
+      return undefined
     }
   }
 
@@ -1501,9 +1669,10 @@ function applyOrchestratorPreset(ctx, config = {}) {
         args.screenshots,
         Math.max(0, MAX_FORWARDED_IMAGES - digest.images.length),
       )
+      const priority = priorityPathsFor(state, cwd, args.focus)
       let evidence
       try {
-        evidence = await collectRepositoryEvidence(cwd, exec.signal, diffMaxChars)
+        evidence = await collectRepositoryEvidence(cwd, exec.signal, diffMaxChars, priority)
       } catch {}
 
       const sections = [
@@ -1585,7 +1754,15 @@ function applyOrchestratorPreset(ctx, config = {}) {
         }
       }
 
-      const parsed = parseReviewVerdict(res.text)
+      let parsed = parseReviewVerdict(res.text)
+      let recoveredFrom = undefined
+      if (!parsed.ok && state.calls < maxCallsPerTask) {
+        const repaired = await repairReviewJson(exec.agent, selection, res.text, exec.signal, budget)
+        if (repaired !== undefined) {
+          recoveredFrom = parsed.error
+          parsed = repaired
+        }
+      }
       if (!parsed.ok) {
         state.reviewGate = 'failed'
         state.reviewRoundsInTurn = round
@@ -1664,7 +1841,12 @@ function applyOrchestratorPreset(ctx, config = {}) {
         findings: parsed.findings,
         ...(usage === undefined ? {} : { usage }),
         ...(spend === undefined ? {} : { spend }),
-        ...(res.truncated ? { note: 'Truncated at Orchestrator max output tokens.' } : {}),
+        ...(recoveredFrom === undefined
+          ? {}
+          : { note: 'Recovered from a malformed review response; the verdict JSON was repaired once.' }),
+        ...(recoveredFrom !== undefined || !res.truncated
+          ? {}
+          : { note: 'Truncated at Orchestrator max output tokens.' }),
       }
     },
   })
@@ -2051,6 +2233,7 @@ function applyOrchestratorPreset(ctx, config = {}) {
     }
 
     if (isWrite) {
+      noteTouchedFiles(state, cwd, writtenPathsOf(execution.args))
       state.dirty = true
       state.reviewGate = 'needs_review'
       return result
