@@ -281,6 +281,14 @@ const passReview = await tools.get('orchestrator_review').execute({
   verification: 'node --test -> 2 passed',
 }, { agent })
 assert.equal(passReview.verdict, 'pass')
+assert.equal(passReview.usage, '200 in / 60 out (50% cached)')
+assert.equal(lastStreamOptions.sessionId, 'session-orch-1#orch-r1')
+assert.equal(lastStreamOptions.messages.length, 3, 're-review continues the multi-turn review thread')
+assert.equal(lastStreamOptions.messages[0].role, 'user')
+assert.equal(lastStreamOptions.messages[1].role, 'assistant')
+assert.equal(lastStreamOptions.messages[2].role, 'user')
+assert.ok(!lastStreamOptions.messages[2].content[0].text.includes('[user requirements]'), 'follow-up u2 omits duplicated requirements')
+assert.ok(!lastStreamOptions.messages[2].content.some(c => c.type === 'image'), 'follow-up u2 does not re-attach digest images')
 assert.equal(getLiveStatus('session-orch-1').status, 'review_pass')
 
 await runTurnStopping({ agent, turn: 1 })
@@ -346,7 +354,8 @@ await tools.get('orchestrator_review').execute({
   summary: 'Added brand-new.js',
   verification: 'node --test',
 }, { agent })
-const untrackedBody = lastStreamOptions.messages[0].content[0].text
+const untrackedMsg = lastStreamOptions.messages.at(-1)
+const untrackedBody = untrackedMsg.content[0].text
 assert.ok(untrackedBody.includes('+++ b/brand-new.js'), 'untracked file header present')
 assert.ok(untrackedBody.includes('NEW_FILE_MARKER'), 'untracked file content present')
 
@@ -384,7 +393,7 @@ await tools.get('orchestrator_review').execute({
   verification: 'render check',
   screenshots: ['shot.png', '../outside.png'],
 }, { agent })
-const screenshotContent = lastStreamOptions.messages[0].content
+const screenshotContent = lastStreamOptions.messages.at(-1).content
 assert.ok(
   screenshotContent.some(part => part.type === 'image' && part.attachment?.attachmentId === 'sha256:attached-shot'),
   'screenshot becomes a durable image attachment',
@@ -536,7 +545,8 @@ await runToolExec(
 )
 nextLlmResponse = JSON.stringify({ verdict: 'pass', summary: 'Edited file reviewed.', findings: [] })
 await tools.get('orchestrator_review').execute({ summary: 'touched review', verification: 'none' }, { agent: budgetAgent })
-const touchedBody = lastStreamOptions.messages[0].content[0].text
+const touchedBody = lastStreamOptions.messages.at(-1).content[0].text
+assert.equal(lastStreamOptions.messages.length, 3, 're-review sends [u1, a1, u2]')
 assert.ok(touchedBody.includes('since the previous review round'), 'a re-review sends incremental evidence')
 assert.ok(touchedBody.includes('TOUCHED_MARKER'), 'a file edited this turn stays inside the diff budget')
 assert.ok(!touchedBody.includes('A'.repeat(200)), 'an unchanged-by-priority file is trimmed on re-review')
@@ -544,7 +554,8 @@ assert.ok(!touchedBody.includes('A'.repeat(200)), 'an unchanged-by-priority file
 // With nothing changed at all, the re-review skips the diff entirely.
 nextLlmResponse = JSON.stringify({ verdict: 'pass', summary: 'Nothing changed.', findings: [] })
 await tools.get('orchestrator_review').execute({ summary: 'no-op review', verification: 'none' }, { agent: budgetAgent })
-const unchangedBody = lastStreamOptions.messages[0].content[0].text
+const unchangedBody = lastStreamOptions.messages.at(-1).content[0].text
+assert.equal(lastStreamOptions.messages.length, 5, 'third review sends [u1, a1, u2, a2, u3]')
 assert.ok(unchangedBody.includes('byte-identical'), 'an unchanged re-review sends no diff')
 
 // 20b. A new turn clears the ledger, yet an edit made before the first review
@@ -590,6 +601,7 @@ assert.ok(repaired.note.includes('malformed'), 'the repair is disclosed in the r
 const repairBody = lastStreamOptions.messages[0].content[0].text
 assert.ok(repairBody.includes('draft review output to convert'), 'the repair sends the draft excerpt')
 assert.ok(!repairBody.includes('repository evidence'), 'the repair does not replay the diff')
+assert.equal(lastStreamOptions.sessionId, 'session-repair#orch-r1-repair-1', 'repair uses an isolated sessionId')
 
 // A repair that also fails still locks the gate.
 responseQueue.push('still not json', 'no json here either')
@@ -618,5 +630,183 @@ assert.ok(
   /\n\s+- id: orchestrator\n\s+name: '@fuyu1993\/dsh-orchestrator-mode'/.test(orchPatch),
   'the orchestrator row must sit inside the preset, not beside it',
 )
+
+// 24. Shared system prompt prefix across plan, decide, and review + multi-turn
+// thread preservation, model-switch reset, budget overflow fallback, and static-first ordering.
+{
+  const capturedCalls = []
+  const cacheTools = new Map()
+  const cacheCtx = {
+    tools: { register: def => cacheTools.set(def.name, def) },
+    get(name) {
+      if (name === 'systemPrompt') return { section: () => () => {} }
+      if (name === 'llm') return cacheLlm
+      return undefined
+    },
+    effect(fn) { fn(); return () => {} },
+    inject(deps, fn) { if (deps.includes('tools')) fn(cacheCtx) },
+    on() { return () => {} },
+  }
+  let nextCacheUsage = { inputTokens: 1000, outputTokens: 100, cacheReadTokens: 0 }
+  let nextContextWindow = 64000
+  let nextReplayState
+  const cacheResponses = []
+  const cacheLlm = {
+    listProviders: () => [{ id: 'mock', name: 'Mock' }],
+    listModels: async () => [
+      { id: 'model-a', name: 'ModelA' },
+      { id: 'model-b', name: 'ModelB' },
+      { id: 'model-small', name: 'ModelSmall' },
+    ],
+    resolveModelInfo: async (_p, m) => ({
+      provider: 'mock',
+      id: m,
+      name: m,
+      context: { contextWindow: nextContextWindow },
+      inputModalities: ['text'],
+    }),
+    prepareCall: async (config) => ({
+      config,
+      context: { contextWindow: nextContextWindow },
+      inputModalities: ['text'],
+      stream: async function* (options) {
+        capturedCalls.push({
+          system: options.system,
+          sessionId: options.sessionId,
+          messages: structuredClone(options.messages),
+        })
+        const textOut = cacheResponses.shift() ?? JSON.stringify({ verdict: 'pass', summary: 'ok', findings: [] })
+        yield { type: 'text-delta', index: 0, text: textOut }
+        yield { type: 'usage', usage: nextCacheUsage }
+        yield {
+          type: 'finish',
+          reason: { kind: 'stop' },
+          ...(nextReplayState === undefined ? {} : { replayState: nextReplayState }),
+        }
+      },
+    }),
+  }
+
+  apply(cacheCtx, { maxReviewRounds: 4, diffMaxChars: 4000 })
+
+  const cacheRepo = mkdtempSync(join(tmpdir(), 'orch-cache-'))
+  execFileSync('git', ['init'], { cwd: cacheRepo })
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: cacheRepo })
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: cacheRepo })
+  writeFileSync(join(cacheRepo, 'main.js'), 'export const v = 1\n', 'utf8')
+  execFileSync('git', ['add', '.'], { cwd: cacheRepo })
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: cacheRepo })
+  writeFileSync(join(cacheRepo, 'main.js'), 'export const v = 2\n', 'utf8')
+
+  const cacheMessages = [{ role: 'user', content: [{ type: 'text', text: 'Implement v2 cleanly' }] }]
+  const cacheAgent = {
+    id: 'session-cache-1',
+    steered: [],
+    steer(msg) { this.steered.push(msg) },
+    session: { header: { id: 'session-cache-1', cwd: cacheRepo }, deriveMessages: () => cacheMessages },
+  }
+
+  await cacheTools.get('orchestrator_select').execute({
+    role: 'orchestrator',
+    provider: 'mock',
+    model: 'model-a',
+    scope: 'session',
+    userNamed: true,
+  }, { agent: cacheAgent, callId: 'c-sel-1' })
+
+  cacheResponses.push('**Goal & Constraints**\nUpdate main.js')
+  await cacheTools.get('orchestrator_plan').execute({ summary: 'init' }, { agent: cacheAgent })
+  cacheResponses.push('Keep v exported.')
+  await cacheTools.get('orchestrator_decide').execute({ question: 'Export style?' }, { agent: cacheAgent })
+
+  // Round 1 review: fail (with replayState emitted on finish, like dsh-agy-link)
+  nextCacheUsage = { inputTokens: 1200, outputTokens: 80, cacheReadTokens: 0 }
+  nextReplayState = { response: { conversationId: 'conv-agy-1' } }
+  cacheResponses.push(JSON.stringify({
+    verdict: 'fail',
+    summary: 'Need v3',
+    findings: [{ severity: 'major', file: 'main.js', problem: 'Use 3' }],
+  }))
+  const r1 = await cacheTools.get('orchestrator_review').execute({ summary: 'v2', verification: 'none' }, { agent: cacheAgent })
+  assert.equal(r1.usage, '1200 in / 80 out (0% cached)')
+
+  // Plan, decide, and review share the same core system prompt prefix while keeping
+  // one-shot plan/decide sessionIds isolated from the review thread.
+  const planSys = capturedCalls[0].system
+  const decideSys = capturedCalls[1].system
+  const reviewSys = capturedCalls[2].system
+  const sharedPrefix = planSys.split('\n\n[Role:')[0]
+  assert.ok(sharedPrefix.length > 100)
+  assert.equal(decideSys.split('\n\n[Role:')[0], sharedPrefix)
+  assert.equal(reviewSys.split('\n\n[Role:')[0], sharedPrefix)
+  assert.equal(capturedCalls[0].sessionId, 'session-cache-1#orch-r1-plan-0')
+  assert.equal(capturedCalls[1].sessionId, 'session-cache-1#orch-r1-decide-1')
+  assert.equal(capturedCalls[2].sessionId, 'session-cache-1#orch-r1')
+
+  // Round 2 review: pass, preserving byte-identical [u1, a1] prefix and replayState source
+  writeFileSync(join(cacheRepo, 'main.js'), 'export const v = 3\n', 'utf8')
+  nextCacheUsage = { inputTokens: 1400, outputTokens: 50, cacheReadTokens: 1190 }
+  cacheResponses.push(JSON.stringify({ verdict: 'pass', summary: 'Looks good', findings: [] }))
+  const r2 = await cacheTools.get('orchestrator_review').execute({ summary: 'v3', verification: 'ok' }, { agent: cacheAgent })
+  assert.equal(r2.usage, '1400 in / 50 out (85% cached)')
+  assert.equal(capturedCalls[3].sessionId, 'session-cache-1#orch-r1')
+  assert.equal(capturedCalls[3].messages.length, 3)
+  assert.deepEqual(capturedCalls[3].messages[0], capturedCalls[2].messages[0], 'u1 stays byte-identical across review rounds')
+  assert.deepEqual(
+    capturedCalls[3].messages[1].source,
+    { provider: 'mock', replayState: { response: { conversationId: 'conv-agy-1' } } },
+    'assistant reply carries replayState source for upstream session-binding deduplication',
+  )
+  assert.ok(capturedCalls[3].messages[2].content[0].text.includes('export const v = 3'))
+  nextReplayState = undefined
+
+  // Switching the Orchestrator model mid-turn resets reviewThread + reviewEvidence
+  // so the new model sees the full diff instead of an incremental snippet.
+  await cacheTools.get('orchestrator_select').execute({
+    role: 'orchestrator',
+    provider: 'mock',
+    model: 'model-b',
+    scope: 'session',
+    userNamed: true,
+  }, { agent: cacheAgent, callId: 'c-sel-2' })
+  cacheResponses.push(JSON.stringify({ verdict: 'pass', summary: 'Fresh model reviewed full diff', findings: [] }))
+  await cacheTools.get('orchestrator_review').execute({ summary: 'verify with model-b', verification: 'ok' }, { agent: cacheAgent })
+  assert.equal(capturedCalls[4].messages.length, 1, 'model switch resets multi-turn thread')
+  assert.equal(capturedCalls[4].sessionId, 'session-cache-1#orch-r1-e1')
+  assert.ok(capturedCalls[4].messages[0].content[0].text.includes('[repository evidence collected by runtime]'), 'model switch sends full repo diff')
+
+  // Budget overflow falls back to single-turn incremental prompt with static sections before lastFindings
+  nextContextWindow = 10000 // budget = max(8000, floor((10000 - 8000)*0.72)) = 8000 tokens
+  const hugeSummary = 'F'.repeat(35000) // > 8000 tokens once stored in a1
+  cacheResponses.push(JSON.stringify({
+    verdict: 'fail',
+    summary: hugeSummary,
+    findings: [{ severity: 'major', file: 'main.js', problem: 'Overflow finding' }],
+  }))
+  const overflowAgent = {
+    id: 'session-overflow',
+    steered: [],
+    steer(msg) { this.steered.push(msg) },
+    session: { header: { id: 'session-overflow', cwd: cacheRepo }, deriveMessages: () => cacheMessages },
+  }
+  await cacheTools.get('orchestrator_select').execute({
+    role: 'orchestrator',
+    provider: 'mock',
+    model: 'model-small',
+    scope: 'session',
+    userNamed: true,
+  }, { agent: overflowAgent, callId: 'ov-sel' })
+  await cacheTools.get('orchestrator_review').execute({ summary: 'first', verification: 'none' }, { agent: overflowAgent })
+  cacheResponses.push(JSON.stringify({ verdict: 'pass', summary: 'Recovered via single-turn fallback', findings: [] }))
+  await cacheTools.get('orchestrator_review').execute({ summary: 'second', verification: 'ok' }, { agent: overflowAgent })
+  const overflowCall = capturedCalls.at(-1)
+  assert.equal(overflowCall.messages.length, 1, 'overflow falls back to single-turn')
+  assert.equal(overflowCall.sessionId, 'session-overflow#orch-r1-e1')
+  const overflowText = overflowCall.messages[0].content[0].text
+  const reqIdx = overflowText.indexOf('[user requirements]')
+  const subIdx = overflowText.indexOf('[final review submission from Executor]')
+  const findIdx = overflowText.indexOf('[previous round findings')
+  assert.ok(reqIdx >= 0 && subIdx > reqIdx && findIdx > subIdx, 'static sections precede previous round findings in single-turn fallback')
+}
 
 console.log('orchestrator-mode tests passed')

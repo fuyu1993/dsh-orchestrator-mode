@@ -96,7 +96,7 @@ const activeEvents = [
       message: {
         role: 'tool',
         toolCallId: 'c3',
-        content: [{ type: 'text', text: 'Orchestrator Review · mock / top-tier · round 1 · [PASS]\n\nAll tests passed.\n\nusage: 900 in / 120 out' }],
+        content: [{ type: 'text', text: 'Orchestrator Review · mock / top-tier · round 1 · [PASS]\n\nAll tests passed.\n\nusage: 900 in / 120 out (85% cached)' }],
       },
     },
   },
