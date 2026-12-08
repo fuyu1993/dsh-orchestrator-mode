@@ -543,7 +543,14 @@ assert.ok(JSON.stringify(reviewTree).includes('PASS'))
     taskUsage: { calls: 4, input: 1000, cached: 300, cacheWrite: 100, cacheReported: true, output: 200 },
   }
 
+  // v0.6.1 #17: the panel shows which review mode is in force.
+  historySnapshot.reviewMode = 'single_auto_no_cache'
   const latestTree = renderDeep(orchestrationBody.component.preview(historySnapshot, {}))
+  assert.ok(JSON.stringify(latestTree).includes('单轮 · 无缓存'), 'reviewMode is shown in the panel')
+
+  historySnapshot.reviewMode = 'threaded'
+  const threadedTree = renderDeep(orchestrationBody.component.preview(historySnapshot, {}))
+  assert.ok(JSON.stringify(threadedTree).includes('多轮复核'), 'a threaded review is labelled')
   const latestText = JSON.stringify(latestTree)
   assert.ok(latestText.includes('审查轨迹'), 'the review trail label renders')
   assert.ok(latestText.includes('R1 ✗1'), 'a failing round with one finding is summarized')

@@ -201,6 +201,11 @@ window.__ModuleLoader__.load({
           reviewTrail: '审查轨迹',
           requirementsCheck: '需求核对',
           cacheUnreported: '缓存未上报',
+          reviewModeThreaded: '多轮复核',
+          reviewModeNoCache: '单轮 · 无缓存',
+          reviewModeBudget: '单轮 · 超预算',
+          reviewModeLongThread: '单轮 · 线程重建',
+          reviewModeSingle: '单轮复核',
           decisionsSection: '设计决策',
           gateNeedsReview: '待审查',
           gateFailed: '闸门锁定',
@@ -327,6 +332,11 @@ window.__ModuleLoader__.load({
           reviewTrail: 'Review trail',
           requirementsCheck: 'Requirements',
           cacheUnreported: 'cache not reported',
+          reviewModeThreaded: 'Threaded',
+          reviewModeNoCache: 'Single · no cache',
+          reviewModeBudget: 'Single · budget',
+          reviewModeLongThread: 'Single · rebuilt thread',
+          reviewModeSingle: 'Single',
           decisionsSection: 'Design decisions',
           gateNeedsReview: 'Needs review',
           gateFailed: 'Gate locked',
@@ -1762,6 +1772,14 @@ window.__ModuleLoader__.load({
       return copy.reviewUnavailableShort
     }
 
+    function reviewModeLabel(mode) {
+      if (mode === 'threaded') return copy.reviewModeThreaded
+      if (mode === 'single_auto_no_cache') return copy.reviewModeNoCache
+      if (mode === 'single_budget') return copy.reviewModeBudget
+      if (mode === 'single_long_thread') return copy.reviewModeLongThread
+      return copy.reviewModeSingle
+    }
+
     function gateTone(gate) {
       if (gate === 'failed') return 'fail'
       if (gate === 'passed') return 'pass'
@@ -2097,6 +2115,13 @@ window.__ModuleLoader__.load({
               key: 'gate',
               'data-tone': gateTone(reviewGate),
             }, gateLabel(reviewGate)),
+        typeof snapshot?.reviewMode === 'string'
+          ? h('span', {
+              className: 'dsh-orch-chip',
+              key: 'rmode',
+              'data-tone': 'muted',
+            }, reviewModeLabel(snapshot.reviewMode))
+          : null,
         h('span', { className: 'dsh-orch-panel-meta', key: 'meta' },
           runningSteps > 0 ? copy.runningCount(runningSteps) : copy.idle),
       ])

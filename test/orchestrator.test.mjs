@@ -1264,8 +1264,8 @@ assert.ok(
   let failReview = false
   const gateLlm = {
     listProviders: () => [{ id: 'mock', name: 'Mock' }],
-    listModels: async () => [{ id: 'm', name: 'M' }],
-    resolveModelInfo: async () => ({ provider: 'mock', id: 'm', name: 'M', context: { contextWindow: 64000 }, inputModalities: ['text'] }),
+    listModels: async () => [{ id: 'long-probe', name: 'LongProbe' }],
+    resolveModelInfo: async () => ({ provider: 'mock', id: 'long-probe', name: 'LongProbe', context: { contextWindow: 64000 }, inputModalities: ['text'] }),
     prepareCall: async (config) => ({
       config,
       context: { contextWindow: 64000 },
@@ -1485,4 +1485,254 @@ assert.ok(
   assert.ok(renderedText.includes('- [partial] Keep the named export'))
 }
 
+
+// 34. v0.6.1 #14: the preference store is cached by mtime, and concurrent model
+// metadata lookups share one in-flight request.
+{
+  const { adoptStore, freshStore, loadStore, writeOrchestratorPreference } = await import('../state.js')
+  const first = freshStore()
+  assert.equal(freshStore(), first, 'an unchanged preference file is not re-read')
+  const written = writeOrchestratorPreference({
+    scope: 'global',
+    hasSelection: true,
+    selection: { provider: 'mock', model: 'store-probe' },
+  })
+  assert.equal(adoptStore(written), written)
+  assert.equal(freshStore(), written, 'a write is adopted without re-reading the file')
+  assert.equal(loadStore().selection.model, 'store-probe')
+
+  let resolveCalls = 0
+  const slowLlm = {
+    resolveModelInfo: async () => {
+      resolveCalls += 1
+      await new Promise(resolve => setTimeout(resolve, 20))
+      return { context: { contextWindow: 4096 } }
+    },
+  }
+  const [one, two] = await Promise.all([
+    cachedModelInfo(slowLlm, 'probe-provider', 'probe-model'),
+    cachedModelInfo(slowLlm, 'probe-provider', 'probe-model'),
+  ])
+  assert.equal(resolveCalls, 1, 'concurrent lookups share one in-flight request')
+  assert.equal(one, two)
+  assert.equal(one.context.contextWindow, 4096)
+}
+
+// 35. v0.6.1 #15: the evidence diff stat is computed in memory from the diff text
+{
+  const { formatDiffStat } = await import('../evidence.js')
+  const stat = formatDiffStat('diff --git a/a.js b/a.js\n--- a/a.js\n+++ b/a.js\n@@ -1 +1,2 @@\n-old\n+new\n+extra\n')
+  assert.equal(stat.added, 2)
+  assert.equal(stat.removed, 1)
+  assert.equal(stat.files, 1)
+  assert.ok(stat.text.includes('a.js | +2 -1'))
+
+  const statRepo = mkdtempSync(join(tmpdir(), 'orch-stat-'))
+  execFileSync('git', ['init'], { cwd: statRepo })
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: statRepo })
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: statRepo })
+  writeFileSync(join(statRepo, 'stat.js'), 'export const ONE = 1\nexport const TWO = 2\nexport const THREE = 3\n', 'utf8')
+  execFileSync('git', ['add', '.'], { cwd: statRepo })
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: statRepo })
+  writeFileSync(join(statRepo, 'stat.js'), 'export const ONE = 1\nexport const TWO = 22\nexport const THREE = 3\nexport const FOUR = 4\n', 'utf8')
+
+  const statAgent = {
+    id: 'session-stat',
+    steered: [],
+    steer() {},
+    session: {
+      header: { id: 'session-stat', cwd: statRepo },
+      deriveMessages: () => [{ role: 'user', content: [{ type: 'text', text: 'Change stat.js' }] }],
+    },
+  }
+  await tools.get('orchestrator_select').execute({
+    role: 'orchestrator', provider: 'mock', model: 'top-tier', scope: 'session', userNamed: true,
+  }, { agent: statAgent, callId: 'stat-sel' })
+  nextLlmResponse = JSON.stringify({ verdict: 'pass', summary: 'Stat reviewed.', findings: [] })
+  await tools.get('orchestrator_review').execute({ summary: 'stat', verification: 'none' }, { agent: statAgent })
+  const statBody = lastStreamOptions.messages[0].content[0].text
+  assert.ok(statBody.includes('Diff stat: +2 -1 across 1 file(s)'), 'the stat is computed from the diff text')
+  assert.ok(statBody.includes('stat.js | +2 -1'), 'per-file counts are listed')
+}
+
+// 36. v0.6.1 #13: a rewrite of an already-untracked file flips the fingerprint,
+// while a read-only command leaves it untouched.
+{
+  const fpRepo = mkdtempSync(join(tmpdir(), 'orch-fp-'))
+  execFileSync('git', ['init'], { cwd: fpRepo })
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: fpRepo })
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: fpRepo })
+  writeFileSync(join(fpRepo, 'tracked.js'), 'export const V = 1\n', 'utf8')
+  execFileSync('git', ['add', '.'], { cwd: fpRepo })
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: fpRepo })
+  writeFileSync(join(fpRepo, 'untracked.js'), 'export const U = 1\n', 'utf8')
+
+  const fpAgent = {
+    id: 'session-fp',
+    steered: [],
+    steer(message) { this.steered.push(message) },
+    session: {
+      header: { id: 'session-fp', cwd: fpRepo },
+      deriveMessages: () => [{ role: 'user', content: [{ type: 'text', text: 'Touch the untracked file' }] }],
+    },
+  }
+  await tools.get('orchestrator_select').execute({
+    role: 'orchestrator', provider: 'mock', model: 'top-tier', scope: 'session', userNamed: true,
+  }, { agent: fpAgent, callId: 'fp-sel' })
+
+  await runToolExec({ agent: fpAgent, name: 'bash' }, async () => ({ isError: false }))
+  await runTurnStopping({ agent: fpAgent, turn: 1 })
+  assert.equal(fpAgent.steered.length, 0, 'a read-only shell call does not dirty the workspace')
+
+  await runToolExec({ agent: fpAgent, name: 'bash' }, async () => {
+    writeFileSync(join(fpRepo, 'untracked.js'), 'export const U = 2\n', 'utf8')
+    return { isError: false }
+  })
+  await runTurnStopping({ agent: fpAgent, turn: 1 })
+  assert.equal(fpAgent.steered.length, 1, 'rewriting an already-untracked file is detected')
+}
+
+// 37. v0.6.1 #16: the thread budget is calibrated by the last round's real usage
+{
+  const budgetTools = new Map()
+  const budgetCalls = []
+  let contextWindow = 10000 // budget = max(8000, floor((10000 - 8000) * 0.72)) = 8000
+  let firstUsage = { inputTokens: 9000, outputTokens: 40, cacheReadTokens: 0 }
+  const budgetLlm = {
+    listProviders: () => [{ id: 'mock', name: 'Mock' }],
+    listModels: async () => [{ id: 'budget-probe', name: 'BudgetProbe' }],
+    resolveModelInfo: async () => ({ provider: 'mock', id: 'budget-probe', name: 'BudgetProbe', context: { contextWindow }, inputModalities: ['text'] }),
+    prepareCall: async (config) => ({
+      config,
+      context: { contextWindow },
+      inputModalities: ['text'],
+      stream: async function* (options) {
+        budgetCalls.push(structuredClone(options.messages))
+        yield { type: 'text-delta', index: 0, text: JSON.stringify({ verdict: 'fail', summary: 'again', findings: [{ severity: 'major', problem: 'x' }] }) }
+        yield { type: 'usage', usage: firstUsage }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      },
+    }),
+  }
+  const budgetCtx = {
+    tools: { register: def => budgetTools.set(def.name, def) },
+    get(name) {
+      if (name === 'systemPrompt') return { section: () => () => {} }
+      if (name === 'llm') return budgetLlm
+      return undefined
+    },
+    effect(fn) { fn(); return () => {} },
+    inject(deps, fn) { if (deps.includes('tools')) fn(budgetCtx) },
+    on() { return () => {} },
+  }
+  apply(budgetCtx, { reviewThread: 'always' })
+  const budgetRepo = mkdtempSync(join(tmpdir(), 'orch-budget-real-'))
+  execFileSync('git', ['init'], { cwd: budgetRepo })
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: budgetRepo })
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: budgetRepo })
+  writeFileSync(join(budgetRepo, 'main.js'), 'export const V = 0\n', 'utf8')
+  execFileSync('git', ['add', '.'], { cwd: budgetRepo })
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: budgetRepo })
+  const budgetAgent2 = {
+    id: 'session-budget-real',
+    steered: [],
+    steer() {},
+    session: {
+      header: { id: 'session-budget-real', cwd: budgetRepo },
+      deriveMessages: () => [{ role: 'user', content: [{ type: 'text', text: 'Iterate' }] }],
+    },
+  }
+  await budgetTools.get('orchestrator_select').execute({
+    role: 'orchestrator', provider: 'mock', model: 'budget-probe', scope: 'session', userNamed: true,
+  }, { agent: budgetAgent2, callId: 'br-sel' })
+  writeFileSync(join(budgetRepo, 'main.js'), 'export const V = 1\n', 'utf8')
+  await budgetTools.get('orchestrator_review').execute({ summary: 'r1', verification: 'ok' }, { agent: budgetAgent2 })
+  assert.equal(budgetCalls[0].length, 1, 'the first review is single-turn')
+  writeFileSync(join(budgetRepo, 'main.js'), 'export const V = 2\n', 'utf8')
+  await budgetTools.get('orchestrator_review').execute({ summary: 'r2', verification: 'ok' }, { agent: budgetAgent2 })
+  assert.equal(budgetCalls[1].length, 1, 'a measured prompt over the budget falls back to single-turn even though the text estimate fits')
+  assert.equal(getSessionOrchestration('session-budget-real')?.reviewMode, 'single_budget')
+}
+
+// 38. v0.6.1 #17: a thread beyond the safe round limit is rebuilt around a new session
+{
+  const longTools = new Map()
+  const longCalls = []
+  const longLlm = {
+    listProviders: () => [{ id: 'mock', name: 'Mock' }],
+    listModels: async () => [{ id: 'long-probe', name: 'LongProbe' }],
+    resolveModelInfo: async () => ({ provider: 'mock', id: 'long-probe', name: 'LongProbe', context: { contextWindow: 64000 }, inputModalities: ['text'] }),
+    prepareCall: async (config) => ({
+      config,
+      context: { contextWindow: 64000 },
+      inputModalities: ['text'],
+      stream: async function* (options) {
+        longCalls.push({ sessionId: options.sessionId, messages: structuredClone(options.messages) })
+        yield { type: 'text-delta', index: 0, text: JSON.stringify({ verdict: 'fail', summary: 'still failing', findings: [{ severity: 'major', problem: 'x' }] }) }
+        yield { type: 'usage', usage: { inputTokens: 800, outputTokens: 40, cacheReadTokens: 700 } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      },
+    }),
+  }
+  const longCtx = {
+    tools: { register: def => longTools.set(def.name, def) },
+    get(name) {
+      if (name === 'systemPrompt') return { section: () => () => {} }
+      if (name === 'llm') return longLlm
+      return undefined
+    },
+    effect(fn) { fn(); return () => {} },
+    inject(deps, fn) { if (deps.includes('tools')) fn(longCtx) },
+    on() { return () => {} },
+  }
+  apply(longCtx, { reviewThread: 'always' })
+  const longRepo = mkdtempSync(join(tmpdir(), 'orch-longthread-'))
+  execFileSync('git', ['init'], { cwd: longRepo })
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: longRepo })
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: longRepo })
+  writeFileSync(join(longRepo, 'long.js'), 'export const N = 0\n', 'utf8')
+  execFileSync('git', ['add', '.'], { cwd: longRepo })
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: longRepo })
+  const longAgent = {
+    id: 'session-longthread',
+    steered: [],
+    steer() {},
+    session: {
+      header: { id: 'session-longthread', cwd: longRepo },
+      deriveMessages: () => [{ role: 'user', content: [{ type: 'text', text: 'Keep fixing' }] }],
+    },
+  }
+  await longTools.get('orchestrator_select').execute({
+    role: 'orchestrator', provider: 'mock', model: 'long-probe', scope: 'session', userNamed: true,
+  }, { agent: longAgent, callId: 'lt-sel' })
+  for (let round = 1; round <= 7; round += 1) {
+    writeFileSync(join(longRepo, 'long.js'), `export const N = ${round}\n`, 'utf8')
+    await longTools.get('orchestrator_review').execute({ summary: `round ${round}`, verification: 'ok' }, { agent: longAgent })
+  }
+  assert.equal(longCalls[5].messages.length, 11, 'six rounds fit the thread')
+  assert.equal(longCalls[6].messages.length, 1, 'the seventh round rebuilds a single-turn prompt')
+  assert.equal(longCalls[6].sessionId, 'session-longthread#orch-r1-e1', 'the rebuild moves to a fresh sessionId')
+  assert.equal(getSessionOrchestration('session-longthread')?.reviewMode, 'single_long_thread')
+  assert.ok(longCalls[6].messages[0].content[0].text.includes('[earlier review rounds of this task]'), 'the rebuilt prompt keeps a one-line history')
+}
+
+// 39. v0.6.1 #18: the extracted modules are standalone and unit-testable
+{
+  const evidence = await import('../evidence.js')
+  const verdicts = await import('../review-verdict.js')
+  assert.equal(evidence.unquoteGitPath('"docs/\\344\\275\\277.md"'), 'docs/使.md')
+  assert.deepEqual(evidence.statusPathsOf(' M docs/使用.md\n?? src/my module.js\nR  old.js -> new.js\n'), [
+    'docs/使用.md',
+    'src/my module.js',
+    'new.js',
+  ])
+  assert.equal(verdicts.parseReviewVerdict('nope').ok, false)
+  assert.equal(verdicts.summarizeRequirementChecks([
+    { requirement: 'a', status: 'satisfied', evidence: 'x' },
+    { requirement: 'b', status: 'missing', evidence: 'y' },
+  ]).satisfied, 1)
+  assert.ok(verdicts.ORCHESTRATOR_REVIEW_PROMPT.includes('FINAL QUALITY GATE'))
+}
+
 console.log('orchestrator-mode tests passed')
+

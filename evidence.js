@@ -1,0 +1,381 @@
+/*
+ * Orchestrator mode — repository evidence helpers.
+ *
+ * Pure-ish text and filesystem helpers shared by the review path: Git path
+ * decoding, the tiered diff budget, in-memory diff stats, untracked-file reading,
+ * incremental re-review evidence and the workspace fingerprint primitives. They
+ * live here (not in `index.js`) so the behaviour has one home and can be unit
+ * tested without mounting the whole preset.
+ *
+ * @module dsh-orchestrator-mode/evidence
+ */
+
+import { readFileSync, statSync } from 'node:fs'
+import { join } from 'node:path'
+
+export const UNTRACKED_MAX_FILES = 12
+export const UNTRACKED_FILE_MAX_BYTES = 24 * 1024
+export const UNTRACKED_SNIFF_BYTES = 4096
+export const FINGERPRINT_INLINE_MAX_BYTES = 64 * 1024
+export const FINGERPRINT_MAX_PATHS = 200
+
+/** Extensions no reviewer should ever receive as untracked source text. */
+export const BINARY_FILE_RE = /\.(?:png|jpe?g|gif|webp|ico|bmp|tiff?|psd|pdf|zip|gz|tgz|bz2|xz|7z|rar|jar|war|exe|dll|so|dylib|node|wasm|mp3|mp4|mov|avi|mkv|wav|flac|woff2?|ttf|otf|eot|class|pyc|o|a|dmg|iso|db|sqlite3?|parquet|avro)$/i
+
+export const LOW_PRIORITY_DIFF_RE = /(?:^|\/)(?:package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|Cargo\.lock|poetry\.lock|Gemfile\.lock|composer\.lock|go\.sum)$|\.(?:min\.js|min\.css|map|snap)$/i
+export const UNTRACKED_NOISE_RE = /(?:^|\/)(?:\.git|\.idea|\.vscode|\.DS_Store|node_modules|coverage|\.nyc_output|dist|build|out|target|__pycache__|\.pytest_cache|\.mypy_cache|\.ruff_cache|\.turbo|\.parcel-cache|\.next|\.nuxt)(?:\/|$)/i
+
+/** Clip a string to `limit` characters, marking how much was dropped. */
+export function clip(value, limit) {
+  const string = typeof value === 'string' ? value : String(value ?? '')
+  return string.length > limit ? `${string.slice(0, limit)}\n…[truncated ${string.length - limit} chars]` : string
+}
+
+/** Undo git's `core.quotePath` C-style quoting for one porcelain or diff path. */
+export function unquoteGitPath(value) {
+  const raw = String(value ?? '').trim()
+  if (!(raw.startsWith('"') && raw.endsWith('"')) || raw.length < 2) return raw
+  const inner = raw.slice(1, -1)
+  const bytes = []
+  for (let index = 0; index < inner.length; index += 1) {
+    const current = inner[index]
+    if (current !== '\\') {
+      bytes.push(...Buffer.from(current, 'utf8'))
+      continue
+    }
+    const next = inner[index + 1]
+    index += 1
+    if (next === 'n') bytes.push(0x0a)
+    else if (next === 't') bytes.push(0x09)
+    else if (next === 'r') bytes.push(0x0d)
+    else if (next === 'b') bytes.push(0x08)
+    else if (next === 'f') bytes.push(0x0c)
+    else if (next === 'a') bytes.push(0x07)
+    else if (next === 'v') bytes.push(0x0b)
+    else if (next === '\\' || next === '"') bytes.push(next.charCodeAt(0))
+    else if (next !== undefined && /[0-7]/.test(next)) {
+      let octal = next
+      while (octal.length < 3 && index + 1 < inner.length && /[0-7]/.test(inner[index + 1])) {
+        octal += inner[index + 1]
+        index += 1
+      }
+      bytes.push(Number.parseInt(octal, 8))
+    } else if (next !== undefined) {
+      bytes.push(...Buffer.from(next, 'utf8'))
+    }
+  }
+  return Buffer.from(bytes).toString('utf8')
+}
+
+/** Whether one repository path is a focus area or was edited this turn. */
+export function pathMatchesPriority(path, priority) {
+  if (priority === undefined || priority.size === 0) return false
+  if (priority.has(path)) return true
+  const base = path.split('/').pop()
+  for (const candidate of priority) {
+    if (candidate === path || candidate === base) return true
+    if (candidate.endsWith(`/${path}`) || path.endsWith(`/${candidate}`)) return true
+    // A bare basename focus (`app.js`) should match any directory.
+    if (!candidate.includes('/') && base === candidate) return true
+  }
+  return false
+}
+
+/** The repository path a `diff --git` chunk belongs to (handles quoted & space paths). */
+export function diffChunkPath(chunk) {
+  const unquoteToken = token => (token.startsWith('"') && token.endsWith('"') ? unquoteGitPath(token) : token)
+  const lines = String(chunk ?? '').split('\n')
+  let minusPath
+  for (let index = 1; index < Math.min(lines.length, 8); index += 1) {
+    const line = lines[index]
+    if (line.startsWith('+++ ')) {
+      const raw = line.slice(4).trim()
+      if (raw !== '/dev/null') {
+        const path = unquoteToken(raw)
+        if (path.startsWith('b/')) return path.slice(2)
+      }
+    } else if (line.startsWith('--- ') && minusPath === undefined) {
+      const raw = line.slice(4).trim()
+      if (raw !== '/dev/null') {
+        const path = unquoteToken(raw)
+        if (path.startsWith('a/')) minusPath = path.slice(2)
+      }
+    }
+  }
+  if (minusPath !== undefined) return minusPath
+
+  const header = lines[0] ?? ''
+  if (!header.startsWith('diff --git ')) return ''
+  const rest = header.slice('diff --git '.length).trim()
+  if (rest.length === 0) return ''
+
+  if (rest.endsWith('"')) {
+    let index = 0
+    if (rest[0] === '"') {
+      index = 1
+      while (index < rest.length) {
+        if (rest[index] === '\\') { index += 2; continue }
+        if (rest[index] === '"') { index += 1; break }
+        index += 1
+      }
+    } else {
+      const quotedAt = rest.indexOf(' "b/')
+      if (quotedAt >= 0) index = quotedAt
+    }
+    const second = rest.slice(index).trim()
+    if (second.startsWith('"') && second.endsWith('"')) {
+      const path = unquoteGitPath(second)
+      if (path.startsWith('b/')) return path.slice(2)
+    }
+  }
+
+  const half = (rest.length - 1) / 2
+  if (Number.isInteger(half) && rest[half] === ' ') {
+    const left = rest.slice(0, half)
+    const right = rest.slice(half + 1)
+    if (left.startsWith('a/') && right.startsWith('b/') && left.slice(2) === right.slice(2)) {
+      return right.slice(2)
+    }
+  }
+
+  const match = header.match(/^diff --git a\/.+ b\/(.+)$/)
+  return match?.[1] ?? ''
+}
+
+/**
+ * Keep the diff inside the character budget, in three tiers: paths the
+ * Executor named as focus areas or actually edited this turn, then ordinary
+ * changes, then lockfiles and build output. Without the first tier an
+ * unrelated pre-existing change could consume the whole review window.
+ */
+export function prioritizeDiff(diffText, charBudget, priority) {
+  if (diffText.length <= charBudget) return { diff: diffText, omitted: [], omittedPaths: new Set() }
+  const chunks = diffText.split(/^(?=diff --git )/m).filter(chunk => chunk.length > 0)
+  const urgent = []
+  const primary = []
+  const secondary = []
+  for (const chunk of chunks) {
+    const path = diffChunkPath(chunk)
+    if (pathMatchesPriority(path, priority)) urgent.push(chunk)
+    else if (LOW_PRIORITY_DIFF_RE.test(path)) secondary.push(chunk)
+    else primary.push(chunk)
+  }
+  const kept = []
+  const omitted = []
+  const omittedPaths = new Set()
+  let used = 0
+  for (const chunk of [...urgent, ...primary, ...secondary]) {
+    if (used + chunk.length <= charBudget) {
+      kept.push(chunk)
+      used += chunk.length
+      continue
+    }
+    if (kept.length === 0) {
+      kept.push(clip(chunk, charBudget))
+      used = charBudget
+    }
+    const header = chunk.split('\n', 1)[0] ?? ''
+    omitted.push(header.replace(/^diff --git /, ''))
+    const path = diffChunkPath(chunk)
+    if (path.length > 0) omittedPaths.add(path)
+  }
+  const suffix = omitted.length === 0 ? '' : `\n…[diff clipped to budget; omitted: ${clip(omitted.join(', '), 500)}]`
+  return { diff: `${kept.join('')}${suffix}`, omitted, omittedPaths }
+}
+
+/**
+ * Compact per-file `+N -M` stats counted from the diff text itself, so a review
+ * no longer pays a second `git diff --stat` pass over the working tree.
+ */
+export function formatDiffStat(diffText) {
+  const text = String(diffText ?? '')
+  if (text.trim().length === 0) return undefined
+  const rows = []
+  let added = 0
+  let removed = 0
+  for (const chunk of text.split(/^(?=diff --git )/m)) {
+    if (chunk.length === 0) continue
+    const path = diffChunkPath(chunk)
+    if (path.length === 0) continue
+    let plus = 0
+    let minus = 0
+    for (const line of chunk.split('\n')) {
+      if (line.startsWith('+') && !line.startsWith('+++')) plus += 1
+      else if (line.startsWith('-') && !line.startsWith('---')) minus += 1
+    }
+    added += plus
+    removed += minus
+    rows.push(`${path} | +${plus} -${minus}`)
+    if (rows.length >= 200) break
+  }
+  if (rows.length === 0) return undefined
+  return { text: rows.join('\n'), added, removed, files: rows.length }
+}
+
+/**
+ * Repo-relative paths `git status` reports as changed, tracked or untracked.
+ * A rename line lists both names as `old -> new`; the new one is what changed.
+ */
+export function statusPathsOf(status) {
+  const paths = []
+  for (const line of String(status ?? '').split('\n')) {
+    if (line.length < 4) continue
+    let rest = line.slice(3)
+    const arrow = rest.indexOf(' -> ')
+    if (arrow >= 0) rest = rest.slice(arrow + 4)
+    const path = unquoteGitPath(rest.trim())
+    if (path.length === 0) continue
+    if (UNTRACKED_NOISE_RE.test(path)) continue
+    paths.push(path)
+  }
+  return paths
+}
+
+/**
+ * Mix one dirty/untracked file into the workspace hash.
+ *
+ * A file that is already dirty keeps its porcelain line when its content is
+ * rewritten by a formatter or build step, so the status text alone cannot see
+ * it: small files are hashed, large ones fall back to size + mtime to avoid
+ * reading megabytes on every read-only tool call.
+ */
+export function mixFileFingerprint(hash, cwd, path) {
+  try {
+    const stats = statSync(join(cwd, path))
+    if (!stats.isFile()) {
+      hash.update(`\0${path}:missing`)
+      return
+    }
+    if (stats.size <= FINGERPRINT_INLINE_MAX_BYTES) {
+      hash.update(`\0${path}:${stats.size}:`)
+      hash.update(readFileSync(join(cwd, path)))
+    } else {
+      hash.update(`\0${path}:${stats.size}:${Math.trunc(stats.mtimeMs)}`)
+    }
+  } catch {
+    hash.update(`\0${path}:missing`)
+  }
+}
+
+/**
+ * New files never appear in `git diff`, so a review of a task that only adds
+ * files saw a list of paths and no source. Read the text of the untracked
+ * files (bounded in count, size and remaining character budget) and hand it
+ * over as one synthetic diff section.
+ */
+export function readUntrackedEvidence(cwd, status, charBudget, priority) {
+  if (charBudget <= 0) return undefined
+  const paths = []
+  for (const line of status.split('\n')) {
+    if (!/^\?\?\s/.test(line)) continue
+    const path = unquoteGitPath(line.slice(3))
+    if (path.length === 0) continue
+    if (UNTRACKED_NOISE_RE.test(path)) continue
+    if (BINARY_FILE_RE.test(path)) continue
+    paths.push(path)
+  }
+  if (paths.length === 0) return undefined
+  // Review focus areas and files edited this turn go first even when untracked.
+  if (priority !== undefined && priority.size > 0) {
+    const rank = path => (pathMatchesPriority(path, priority) ? 0 : 1)
+    paths.sort((a, b) => rank(a) - rank(b))
+  }
+
+  const blocks = new Map()
+  let used = 0
+  for (const path of paths.slice(0, UNTRACKED_MAX_FILES)) {
+    let buffer
+    try {
+      const stats = statSync(join(cwd, path))
+      if (!stats.isFile() || stats.size === 0) continue
+      if (stats.size > UNTRACKED_FILE_MAX_BYTES * 4) continue
+      buffer = readFileSync(join(cwd, path))
+    } catch {
+      continue
+    }
+    if (buffer.subarray(0, UNTRACKED_SNIFF_BYTES).includes(0)) continue
+    const header = `--- /dev/null\n+++ b/${path}`
+    const remaining = charBudget - used
+    if (remaining < header.length + 120) break
+    const body = clip(buffer.toString('utf8'), Math.min(UNTRACKED_FILE_MAX_BYTES, remaining - header.length - 1))
+    const block = `${header}\n${body}`
+    blocks.set(path, block)
+    used += block.length + 1
+    if (used >= charBudget) break
+  }
+  if (blocks.size === 0) return undefined
+  const omitted = paths.length - blocks.size
+  return {
+    text: `${[...blocks.values()].join('\n')}${omitted > 0 ? `\n…[${omitted} more untracked file(s) omitted]` : ''}`,
+    blocks,
+  }
+}
+
+/**
+ * Evidence for a re-review: only the files whose diff changed since the last
+ * review, plus an explicit list of the files that stayed identical. The
+ * Orchestrator already judged the unchanged code in the previous round, so
+ * resending it only burns tokens — which matters most for providers that do
+ * not reuse a conversation (and therefore never report cache hits).
+ */
+export function diffEvidenceSince(previous, current, charBudget, priority) {
+  if (previous === undefined || previous === null) return undefined
+  const changed = []
+  const added = []
+  const unchanged = []
+  for (const [path, chunk] of current.chunks) {
+    const before = previous.chunks.get(path)
+    if (before === chunk) unchanged.push(path)
+    else if (before === undefined) added.push(chunk)
+    else changed.push(chunk)
+  }
+  const removed = [...previous.chunks.keys()].filter(path => !current.chunks.has(path))
+  const changedUntracked = []
+  const unchangedUntracked = []
+  for (const [path, block] of current.untracked) {
+    if (previous.untracked.get(path) === block) unchangedUntracked.push(path)
+    else changedUntracked.push(block)
+  }
+  const removedUntracked = [...previous.untracked.keys()].filter(path => !current.untracked.has(path))
+
+  if (changed.length === 0 && added.length === 0 && removed.length === 0
+    && changedUntracked.length === 0 && removedUntracked.length === 0) {
+    return [
+      '[repository evidence for this re-review]',
+      'The working-tree diff is byte-identical to the previous review round; nothing changed since then.',
+      'Re-check the previous findings against the verification output above before deciding the verdict.',
+    ].join('\n')
+  }
+
+  const sections = ['[repository evidence since the previous review round]']
+  if (unchanged.length > 0) {
+    sections.push(`Unchanged since the previous review (already judged; do not review again): ${clip(unchanged.slice(0, 60).join(', '), 1500)}${unchanged.length > 60 ? ` …(+${unchanged.length - 60})` : ''}`)
+  }
+  if (unchangedUntracked.length > 0) {
+    sections.push(`Unchanged new files: ${clip(unchangedUntracked.slice(0, 60).join(', '), 1000)}`)
+  }
+  if (removed.length > 0) sections.push(`Removed since the previous review: ${clip(removed.slice(0, 60).join(', '), 1000)}`)
+  if (removedUntracked.length > 0) sections.push(`Removed new files: ${clip(removedUntracked.slice(0, 60).join(', '), 1000)}`)
+  const addedPaths = added.map(chunk => diffChunkPath(chunk)).filter(path => path.length > 0)
+  if (addedPaths.length > 0) sections.push(`New files: ${clip(addedPaths.join(', '), 1000)}`)
+
+  const diffText = [...added, ...changed].join('')
+  if (diffText.trim().length > 0) {
+    const rendered = diffText.length <= charBudget
+      ? diffText
+      : prioritizeDiff(diffText, charBudget, priority).diff
+    sections.push('', '```diff', clip(rendered.trim(), Math.max(1000, charBudget)), '```')
+  }
+  if (changedUntracked.length > 0) {
+    const untrackedBudget = Math.max(1000, charBudget - Math.min(diffText.length, charBudget))
+    sections.push(
+      '',
+      'New file contents changed since the previous review:',
+      '```diff',
+      clip(changedUntracked.join('\n'), untrackedBudget),
+      '```',
+    )
+  }
+  return sections.join('\n')
+}
+

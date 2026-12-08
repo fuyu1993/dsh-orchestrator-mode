@@ -114,6 +114,30 @@ export function loadStore() {
   }
 }
 
+// The panel polls `/state` every couple of seconds; re-reading and re-parsing the
+// JSON document on every tick is wasted work. The file mtime is the invalidation
+// stamp, and both halves of the plugin go through this one cache, so a write from
+// the preset runtime is visible to the host route (and vice versa) immediately.
+let storeCache
+let storeCacheStamp = -1
+
+/** Load the preference document, reusing it while the file's mtime is unchanged. */
+export function freshStore() {
+  const stamp = preferenceStamp()
+  if (storeCache === undefined || stamp !== storeCacheStamp) {
+    storeCache = loadStore()
+    storeCacheStamp = stamp
+  }
+  return storeCache
+}
+
+/** Adopt a document a caller just wrote, without re-reading and re-parsing it. */
+export function adoptStore(doc) {
+  storeCache = doc
+  storeCacheStamp = preferenceStamp()
+  return doc
+}
+
 /** Atomically persist the configuration document, pruning old session entries. */
 export function saveStore(doc) {
   const dir = dshHome()

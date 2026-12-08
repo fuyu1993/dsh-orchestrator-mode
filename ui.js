@@ -12,12 +12,12 @@
 
 import {
   cacheHitRate,
+  freshStore,
   getLiveStatus,
   getRuntimeDefaults,
   getSessionOrchestration,
   getTaskUsage,
   getTurnPlannerUsage,
-  loadStore,
   normalizeBoolean,
   resolveEffectiveConfig,
   subscribeLiveStatus,
@@ -31,6 +31,8 @@ export const inject = ['webServer']
 
 const MAX_BODY = 16 * 1024
 const CATALOGUE_TTL_MS = 60_000
+const ORCH_PROVIDER_CONCURRENCY = 3
+const SELECT_INFO_TIMEOUT_MS = 2_000
 
 function isLoopback(req) {
   const address = req.socket?.remoteAddress ?? ''
@@ -753,21 +755,33 @@ function fullSessionInspection(session) {
 
 const modelNameCache = new Map()
 
+/** Reuse a provider's model list the picker already fetched. */
+function seedModelNames(provider, models) {
+  if (typeof provider !== 'string' || provider.length === 0 || !Array.isArray(models)) return
+  modelNameCache.set(provider, { at: Date.now(), models })
+  if (modelNameCache.size > 50) {
+    const oldest = modelNameCache.keys().next().value
+    if (oldest !== undefined && oldest !== provider) modelNameCache.delete(oldest)
+  }
+}
+
 async function modelDisplayName(llm, provider, model) {
+  const stored = modelNameCache.get(provider)
+  const cached = stored !== undefined && Date.now() - stored.at <= ORCH_MODEL_NAME_TTL_MS ? stored : undefined
+  if (cached !== undefined) {
+    const hit = cached.models.find(item => item?.id === model)
+    return typeof hit?.name === 'string' && hit.name.length > 0 ? hit.name : undefined
+  }
   if (llm === undefined || typeof llm.listModels !== 'function') return undefined
-  let entry = modelNameCache.get(provider)
-  if (entry === undefined || Date.now() - entry.at > ORCH_MODEL_NAME_TTL_MS) {
+  let entry = cached
+  if (entry === undefined) {
     try {
       const models = await llm.listModels(provider)
       entry = { at: Date.now(), models: Array.isArray(models) ? models : [] }
     } catch {
       entry = { at: Date.now(), models: [] }
     }
-    modelNameCache.set(provider, entry)
-    if (modelNameCache.size > 50) {
-      const oldest = modelNameCache.keys().next().value
-      if (oldest !== undefined && oldest !== provider) modelNameCache.delete(oldest)
-    }
+    seedModelNames(provider, entry.models)
   }
   const hit = entry.models.find(item => item?.id === model)
   return typeof hit?.name === 'string' && hit.name.length > 0 ? hit.name : undefined
@@ -1018,28 +1032,33 @@ export function apply(ctx) {
     }
     if (!forceRefresh && cataloguePromise !== undefined) return cataloguePromise
     const build = (async () => {
-      const providers = []
       const llm = ctx.get('llm')
-      if (llm !== undefined) {
-        for (const provider of llm.listProviders()) {
-          try {
-            const models = await llm.listModels(provider.id)
-            const enriched = await enrichModels(llm, provider.id, models)
-            providers.push({
-              provider: provider.id,
-              name: provider.name ?? provider.id,
-              models: enriched,
-            })
-          } catch (error) {
-            providers.push({
-              provider: provider.id,
-              name: provider.name ?? provider.id,
-              models: [],
-              error: error instanceof Error ? error.message : String(error),
-            })
+      if (llm === undefined) {
+        catalogue = []
+        catalogueAt = Date.now()
+        return catalogue
+      }
+      // Cold-opening the picker used to walk every provider serially, so one slow
+      // provider delayed all the others. List a few at a time and keep the source
+      // order, which is what the picker renders.
+      const providers = await mapWithConcurrency(llm.listProviders(), ORCH_PROVIDER_CONCURRENCY, async (provider) => {
+        try {
+          const models = await llm.listModels(provider.id)
+          seedModelNames(provider.id, models)
+          return {
+            provider: provider.id,
+            name: provider.name ?? provider.id,
+            models: await enrichModels(llm, provider.id, models),
+          }
+        } catch (error) {
+          return {
+            provider: provider.id,
+            name: provider.name ?? provider.id,
+            models: [],
+            error: error instanceof Error ? error.message : String(error),
           }
         }
-      }
+      })
       catalogue = providers
       catalogueAt = Date.now()
       return providers
@@ -1067,7 +1086,7 @@ export function apply(ctx) {
       const { preset, isBlank, sessionModel } = inspectSession(session)
       const active = preset === 'orchestrator' && !isSubagent
 
-      const store = loadStore()
+      const store = freshStore()
       const effective = resolveEffectiveConfig(store, isBlank ? undefined : rootId, getRuntimeDefaults())
       const live = getLiveStatus(rootId)
       const usage = getTaskUsage(rootId)
@@ -1146,7 +1165,7 @@ export function apply(ctx) {
       }
       const active = preset === 'orchestrator' && rootSession.header?.parentSession === undefined
 
-      const store = loadStore()
+      const store = freshStore()
       const effective = resolveEffectiveConfig(store, rootId, getRuntimeDefaults())
       const record = getSessionOrchestration(rootId)
       const live = getLiveStatus(rootId)
@@ -1329,9 +1348,14 @@ export function apply(ctx) {
             : {}),
         }
         try {
-          info = await llm.resolveModelInfo(candidate.provider, candidate.model)
+          // The picker already resolved this metadata; reuse the shared cache with
+          // a short timeout instead of forcing an unbounded second round-trip.
+          info = await cachedModelInfo(llm, candidate.provider, candidate.model, SELECT_INFO_TIMEOUT_MS)
         } catch (error) {
           return json(res, 400, { error: error instanceof Error ? error.message : String(error) })
+        }
+        if (info === undefined) {
+          return json(res, 400, { error: `could not resolve model ${candidate.provider} / ${candidate.model}` })
         }
         if (candidate.reasoningEffort !== undefined) {
           const allowed = (info.reasoning?.efforts ?? []).map(effort => effort.id)

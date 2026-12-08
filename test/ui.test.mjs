@@ -217,6 +217,9 @@ sessions.set('session-decisions', {
   ],
 })
 
+let activeListings = 0
+let maxActiveListings = 0
+
 const ctx = {
   effect(fn) { fn(); return () => {} },
   get(name) {
@@ -235,11 +238,20 @@ const ctx = {
     }
     if (name === 'llm') {
       return {
-        listProviders: () => [{ id: 'mock', name: 'Mock' }],
-        listModels: async () => [
-          { id: 'top-tier', name: 'TopTier', inputModalities: ['text', 'image'] },
-          { id: 'fast-exec', name: 'FastExec' },
-        ],
+        // Two providers with a small delay: the catalogue must list them
+        // concurrently, and the order must stay the source order.
+        listProviders: () => [{ id: 'mock', name: 'Mock' }, { id: 'mock-2', name: 'Mock2' }],
+        listModels: async (provider) => {
+          activeListings += 1
+          maxActiveListings = Math.max(maxActiveListings, activeListings)
+          await new Promise(resolve => setTimeout(resolve, 10))
+          activeListings -= 1
+          if (provider === 'mock-2') return [{ id: 'second', name: 'Second' }]
+          return [
+            { id: 'top-tier', name: 'TopTier', inputModalities: ['text', 'image'] },
+            { id: 'fast-exec', name: 'FastExec' },
+          ]
+        },
         resolveModelInfo: async (provider, model) => ({
           provider,
           id: model,
@@ -295,6 +307,9 @@ assert.equal(stateBlank.json.active, true)
 assert.equal(stateBlank.json.isBlank, true)
 assert.deepEqual(stateBlank.json.providers[0].models[0].efforts, ['low', 'high'])
 assert.equal(stateBlank.json.providers[0].models[0].supportsImages, true)
+assert.equal(stateBlank.json.providers.length, 2, 'every provider reaches the catalogue')
+assert.equal(stateBlank.json.providers[1].provider, 'mock-2', 'provider order is preserved')
+assert.ok(maxActiveListings >= 2, 'providers are listed concurrently')
 
 const stateActive = await call('/api/orchestrator-mode/state', request({ url: '/api/orchestrator-mode/state?sessionId=session-active&providers=0' }))
 assert.equal(stateActive.json.active, true)

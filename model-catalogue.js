@@ -21,6 +21,10 @@ const INFO_CACHE_LIMIT = 200
 
 /** Last resolved metadata per `provider\0model`, with its own TTL. */
 const infoCache = new Map()
+// Concurrent callers of the same (provider, model) share one in-flight lookup
+// instead of each starting its own round-trip. The map is cleared in `finally`
+// so a failed lookup is retried by the next caller.
+const inflight = new Map()
 
 /**
  * Resolve one model's metadata, bounded by `timeoutMs`.
@@ -51,22 +55,30 @@ export async function resolveModelInfoWithin(llm, providerId, modelId, timeoutMs
   }
 }
 
-/** Resolve one model's metadata through the shared TTL cache. */
+/** Resolve one model's metadata through the shared TTL cache (single-flight). */
 export async function cachedModelInfo(llm, providerId, modelId, timeoutMs = MODEL_INFO_TIMEOUT_MS) {
   const key = `${providerId}\u0000${modelId}`
   const hit = infoCache.get(key)
   if (hit !== undefined && Date.now() - hit.at < hit.ttl) return hit.value
-  const value = await resolveModelInfoWithin(llm, providerId, modelId, timeoutMs)
-  infoCache.set(key, {
-    at: Date.now(),
-    value,
-    ttl: value === undefined ? INFO_CACHE_FAILURE_TTL_MS : INFO_CACHE_TTL_MS,
+  const pending = inflight.get(key)
+  if (pending !== undefined) return pending
+  const request = (async () => {
+    const value = await resolveModelInfoWithin(llm, providerId, modelId, timeoutMs)
+    infoCache.set(key, {
+      at: Date.now(),
+      value,
+      ttl: value === undefined ? INFO_CACHE_FAILURE_TTL_MS : INFO_CACHE_TTL_MS,
+    })
+    if (infoCache.size > INFO_CACHE_LIMIT) {
+      const oldest = infoCache.keys().next().value
+      if (oldest !== undefined && oldest !== key) infoCache.delete(oldest)
+    }
+    return value
+  })().finally(() => {
+    if (inflight.get(key) === request) inflight.delete(key)
   })
-  if (infoCache.size > INFO_CACHE_LIMIT) {
-    const oldest = infoCache.keys().next().value
-    if (oldest !== undefined && oldest !== key) infoCache.delete(oldest)
-  }
-  return value
+  inflight.set(key, request)
+  return request
 }
 
 /** Run `worker` over `items` with at most `limit` in flight, preserving order. */
