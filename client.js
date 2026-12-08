@@ -188,6 +188,13 @@ window.__ModuleLoader__.load({
           stepCanceled: '已取消',
           usageSection: '本轮用量',
           usageTask: '本任务 Orchestrator',
+          reviewSection: '审查',
+          reviewFindings: '问题',
+          reviewNoFindings: '没有遗留问题。',
+          decisionsSection: '设计决策',
+          gateNeedsReview: '待审查',
+          gateFailed: '闸门锁定',
+          gatePassed: '已通过',
           reviewPassShort: '审查通过',
           reviewNotesShort: '通过·有备注',
           reviewFailShort: '审查未通过',
@@ -297,6 +304,13 @@ window.__ModuleLoader__.load({
           stepCanceled: 'canceled',
           usageSection: 'This turn',
           usageTask: 'Task Orchestrator',
+          reviewSection: 'Review',
+          reviewFindings: 'Findings',
+          reviewNoFindings: 'No outstanding findings.',
+          decisionsSection: 'Design decisions',
+          gateNeedsReview: 'Needs review',
+          gateFailed: 'Gate locked',
+          gatePassed: 'Passed',
           reviewPassShort: 'Review passed',
           reviewNotesShort: 'Passed with notes',
           reviewFailShort: 'Review failed',
@@ -443,6 +457,17 @@ window.__ModuleLoader__.load({
       .dsh-orch-md-pre{margin:3px 0;padding:4px 6px;border-radius:6px;background:color-mix(in srgb,var(--dsw-alias-label-tertiary,#888) 9%,transparent);font-family:ui-monospace,monospace;font-size:11px;line-height:1.45;white-space:pre-wrap;overflow:auto;max-height:160px}
       .dsh-orch-plan-link{align-self:flex-start;border:0;background:transparent;color:var(--dsw-alias-state-business-primary,#2ea8fb);font:inherit;font-size:11px;cursor:pointer;padding:0}
       .dsh-orch-plan-link:hover{text-decoration:underline}
+
+      .dsh-orch-review-summary{margin:0;color:var(--dsw-alias-label-secondary,#666);font-size:12px;line-height:1.55;word-break:break-word}
+      .dsh-orch-finding{display:flex;gap:6px;align-items:baseline;font-size:12px;line-height:1.5}
+      .dsh-orch-finding-sev{flex:none;display:inline-flex;align-items:center;height:16px;padding:0 5px;border-radius:7px;font-size:10px;font-weight:700;line-height:16px;text-transform:uppercase;border:1px solid var(--dsw-alias-border-l2,rgba(127,127,127,.3));color:var(--dsw-alias-label-secondary,#666)}
+      .dsh-orch-finding-sev[data-sev=blocker],.dsh-orch-finding-sev[data-sev=major]{border-color:color-mix(in srgb,#dc2626 55%,transparent);color:#dc2626}
+      .dsh-orch-finding-sev[data-sev=minor]{border-color:color-mix(in srgb,#d97706 55%,transparent);color:#b45309}
+      .dsh-orch-finding-text{min-width:0;word-break:break-word}
+      .dsh-orch-finding-loc{color:var(--dsw-alias-label-tertiary,#888);font-family:ui-monospace,monospace;font-size:11px}
+      .dsh-orch-decision{display:flex;flex-direction:column;gap:1px;padding:5px 7px;border-radius:7px;border:1px solid var(--dsw-alias-border-l1,rgba(127,127,127,.14));background:var(--dsw-alias-bg-module-platform,rgba(127,127,127,.04))}
+      .dsh-orch-decision-q{font-size:11px;font-weight:600;color:var(--dsw-alias-label-secondary,#666);word-break:break-word}
+      .dsh-orch-decision-text{font-size:12px;line-height:1.5;word-break:break-word}
 
       .dsh-orch-todo{display:flex;gap:6px;align-items:baseline;font-size:12px}
       .dsh-orch-todo-glyph{width:12px;flex:0 0 12px;font-weight:700;text-align:center}
@@ -1523,7 +1548,14 @@ window.__ModuleLoader__.load({
     // Right-Sidebar orchestration page: seats, plan, checklist and step flow
     // -------------------------------------------------------------------------
 
-    function useOrchestrationSnapshot(sessionId, visible) {
+    /** Live-status fingerprint: only a real change should force a panel refresh. */
+    function liveSignature(state) {
+      const live = state?.live
+      if (live === undefined || live === null) return 'none'
+      return `${live.status ?? ''}|${live.kind ?? ''}|${live.updatedAt ?? 0}|${live.verdict ?? ''}`
+    }
+
+    function useOrchestrationSnapshot(sessionId, visible, store) {
       const [data, setData] = useState({
         loaded: false,
         forSession: undefined,
@@ -1595,6 +1627,30 @@ window.__ModuleLoader__.load({
         }
       }, [sessionId, refreshToken, visible])
 
+      // The store keeps an SSE channel open per session. Wake the panel as soon
+      // as the Orchestrator starts (or finishes) instead of waiting for the next
+      // idle poll, which can be up to 8s away.
+      useEffect(() => {
+        if (store === undefined || typeof store.subscribe !== 'function' || visible === false) return () => {}
+        if (typeof sessionId !== 'string' || sessionId.length === 0) return () => {}
+        let last = liveSignature(store.sessionStatus(sessionId))
+        let timer
+        const unsubscribe = store.subscribe(() => {
+          const next = liveSignature(store.sessionStatus(sessionId))
+          if (next === last) return
+          last = next
+          if (timer !== undefined) clearClientTimeout(timer)
+          timer = setClientTimeout(() => {
+            timer = undefined
+            setRefreshToken(token => token + 1)
+          }, 120)
+        })
+        return () => {
+          unsubscribe()
+          if (timer !== undefined) clearClientTimeout(timer)
+        }
+      }, [store, sessionId, visible])
+
       return {
         ...data,
         current: data.forSession === sessionId,
@@ -1613,6 +1669,18 @@ window.__ModuleLoader__.load({
       if (verdict === 'pass_with_notes') return copy.reviewNotesShort
       if (verdict === 'fail') return copy.reviewFailShort
       return copy.reviewUnavailableShort
+    }
+
+    function gateTone(gate) {
+      if (gate === 'failed') return 'fail'
+      if (gate === 'passed') return 'pass'
+      return 'muted'
+    }
+
+    function gateLabel(gate) {
+      if (gate === 'failed') return copy.gateFailed
+      if (gate === 'passed') return copy.gatePassed
+      return copy.gateNeedsReview
     }
 
     function SeatRow({ seat }) {
@@ -1793,6 +1861,35 @@ window.__ModuleLoader__.load({
       ])
     }
 
+    function FindingRow({ finding }) {
+      const severity = typeof finding?.severity === 'string' && finding.severity.length > 0
+        ? finding.severity
+        : 'major'
+      const location = typeof finding?.file === 'string' && finding.file.length > 0
+        ? `${finding.file}${typeof finding.line === 'number' ? `:${finding.line}` : ''}`
+        : undefined
+      return h('div', { className: 'dsh-orch-finding' }, [
+        h('span', { className: 'dsh-orch-finding-sev', 'data-sev': severity, key: 'sev' }, severity),
+        h('span', { className: 'dsh-orch-finding-text', key: 'text' }, [
+          location === undefined
+            ? null
+            : h('span', { className: 'dsh-orch-finding-loc', key: 'loc' }, `${location} `),
+          h('span', { key: 'p' }, typeof finding?.problem === 'string' ? finding.problem : ''),
+        ]),
+      ])
+    }
+
+    function DecisionRow({ decision }) {
+      return h('div', { className: 'dsh-orch-decision' }, [
+        typeof decision?.question === 'string' && decision.question.length > 0
+          ? h('div', { className: 'dsh-orch-decision-q', key: 'q' }, decision.question)
+          : null,
+        typeof decision?.text === 'string' && decision.text.length > 0
+          ? h('div', { className: 'dsh-orch-decision-text', key: 't' }, decision.text)
+          : null,
+      ])
+    }
+
     function OrchestrationPanelView({ snapshot, now }) {
       const seats = Array.isArray(snapshot?.seats)
         ? snapshot.seats.filter(seat => seat !== null && typeof seat === 'object')
@@ -1801,6 +1898,13 @@ window.__ModuleLoader__.load({
       const todos = Array.isArray(snapshot?.todos) ? snapshot.todos : []
       const plan = snapshot?.plan
       const review = snapshot?.review ?? undefined
+      const reviewGate = typeof snapshot?.reviewGate === 'string' && snapshot.reviewGate.length > 0
+        ? snapshot.reviewGate
+        : undefined
+      const reviewFindings = Array.isArray(review?.findings) ? review.findings : []
+      const decisions = Array.isArray(snapshot?.decisions)
+        ? snapshot.decisions.filter(item => item !== null && typeof item === 'object')
+        : []
       const live = snapshot?.live?.status === 'running'
       const runningSteps = steps.filter(step => step.state === 'ACTIVE').length
       const doneTodos = todos.filter(todo => todo.status === 'completed').length
@@ -1830,6 +1934,13 @@ window.__ModuleLoader__.load({
               'data-tone': reviewTone(review.verdict),
               ...(typeof review.summary === 'string' && review.summary.length > 0 ? { title: review.summary } : {}),
             }, reviewLabel(review.verdict)),
+        reviewGate === undefined
+          ? null
+          : h('span', {
+              className: 'dsh-orch-chip',
+              key: 'gate',
+              'data-tone': gateTone(reviewGate),
+            }, gateLabel(reviewGate)),
         h('span', { className: 'dsh-orch-panel-meta', key: 'meta' },
           runningSteps > 0 ? copy.runningCount(runningSteps) : copy.idle),
       ])
@@ -1848,6 +1959,35 @@ window.__ModuleLoader__.load({
           ? h(PlanBlock, { text: plan.text })
           : h('div', { className: 'dsh-orch-panel-status', key: 'empty', style: { padding: 0 } }, copy.planEmpty),
       ])
+
+      const reviewSection = review === undefined
+        ? null
+        : h('section', { className: 'dsh-orch-sec', key: 'review' }, [
+            h('div', { className: 'dsh-orch-sec-head', key: 'head' }, [
+              h('b', { key: 'b' }, copy.reviewSection),
+              reviewFindings.length > 0
+                ? h('span', { className: 'dsh-orch-sec-count', key: 'c' },
+                    `${copy.reviewFindings} ${reviewFindings.length}`)
+                : null,
+            ]),
+            typeof review.summary === 'string' && review.summary.length > 0
+              ? h('p', { className: 'dsh-orch-review-summary', key: 'summary' }, review.summary)
+              : null,
+            ...(reviewFindings.length > 0
+              ? reviewFindings.slice(0, 6).map((finding, index) => h(FindingRow, { key: `f${index}`, finding }))
+              : [h('div', { className: 'dsh-orch-panel-status', key: 'none', style: { padding: 0 } },
+                  copy.reviewNoFindings)]),
+          ])
+
+      const decisionsSection = decisions.length === 0
+        ? null
+        : h('section', { className: 'dsh-orch-sec', key: 'decisions' }, [
+            h('div', { className: 'dsh-orch-sec-head', key: 'head' }, [
+              h('b', { key: 'b' }, copy.decisionsSection),
+              h('span', { className: 'dsh-orch-sec-count', key: 'c' }, String(decisions.length)),
+            ]),
+            ...decisions.map((decision, index) => h(DecisionRow, { key: `d${index}`, decision })),
+          ])
 
       const checklistSection = h('section', { className: 'dsh-orch-sec', key: 'todos' }, [
         h('div', { className: 'dsh-orch-sec-head', key: 'head' }, [
@@ -1894,11 +2034,11 @@ window.__ModuleLoader__.load({
         : null
 
       return h('div', { className: 'dsh-orch-panel' },
-        header, seatsSection, planSection, checklistSection, stepsSection, footer)
+        header, seatsSection, planSection, reviewSection, decisionsSection, checklistSection, stepsSection, footer)
     }
 
     function OrchestrationPage({ store, ctx, sessionId, visible }) {
-      const data = useOrchestrationSnapshot(sessionId, visible)
+      const data = useOrchestrationSnapshot(sessionId, visible, store)
       const snapshot = data.current ? data.snapshot : undefined
       const live = snapshot?.live?.status === 'running'
       const turnOpen = snapshot?.turnOpen === true
@@ -1911,6 +2051,14 @@ window.__ModuleLoader__.load({
         const timer = setInterval(() => setNow(Date.now()), 1000)
         return () => clearInterval(timer)
       }, [live, turnOpen, activeSteps])
+
+      // Keep the per-session SSE channel open while this page is visible, so
+      // the snapshot hook above receives live Orchestrator updates.
+      useEffect(() => {
+        if (store === undefined || typeof store.retainEvents !== 'function') return () => {}
+        if (typeof sessionId !== 'string' || sessionId.length === 0 || visible === false) return () => {}
+        return store.retainEvents(sessionId)
+      }, [store, sessionId, visible])
 
       if (typeof sessionId !== 'string' || sessionId.length === 0) {
         return h('div', { className: 'dsh-orch-panel-status' }, copy.orchNoSession)

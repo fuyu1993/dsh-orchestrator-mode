@@ -162,6 +162,45 @@ sessions.set('session-sub', {
   snapshotEvents: () => [],
 })
 
+// A long conversation whose only mode switch sits far behind the 480-event tail.
+const longEvents = [{ seq: 0, time: 100, type: 'agent-preset/selected', data: { agentPreset: 'orchestrator' } }]
+for (let index = 1; index < 520; index += 1) {
+  longEvents.push({
+    seq: index,
+    time: 100 + index,
+    type: 'assistant/message',
+    data: { turn: 1, message: { role: 'assistant', content: [] }, usage: { inputTokens: 1, outputTokens: 1 } },
+  })
+}
+sessions.set('session-long', {
+  header: { id: 'session-long', agentPreset: 'standard' },
+  seq: longEvents.length,
+  eventAt: index => longEvents[index],
+  snapshotEvents: () => longEvents,
+})
+
+// A conversation whose decisions only exist in the event log (host restarted).
+sessions.set('session-decisions', {
+  header: { id: 'session-decisions', agentPreset: 'orchestrator' },
+  snapshotEvents: () => [
+    { seq: 0, time: 1, type: 'tool/call', data: { turn: 1, step: 1, callId: 'd1', name: 'orchestrator_decide', arguments: '{}' } },
+    {
+      seq: 1,
+      time: 2,
+      type: 'tool/result',
+      data: {
+        turn: 1,
+        step: 1,
+        message: {
+          role: 'tool',
+          toolCallId: 'd1',
+          content: [{ type: 'text', text: 'Orchestrator Decision · mock / top-tier\n\nKeep the named export.\n\nusage: 300 in / 40 out' }],
+        },
+      },
+    },
+  ],
+})
+
 const ctx = {
   effect(fn) { fn(); return () => {} },
   get(name) {
@@ -299,6 +338,54 @@ const fallback = await call('/api/orchestrator-mode/orchestration', request({
 assert.equal(fallback.status, 200)
 assert.ok(fallback.json.plan.text.includes('**Goal**'))
 assert.equal(fallback.json.review.verdict, 'pass')
+
+// 1d. Review findings, the gate and design decisions reach the panel
+patchSessionOrchestration('session-active', {
+  decisions: [{
+    question: 'Named vs default export?',
+    text: 'Keep the named export.',
+    provider: 'mock',
+    model: 'top-tier',
+    at: 111,
+  }],
+  reviews: [{
+    verdict: 'fail',
+    summary: 'Missing edge-case test',
+    round: 2,
+    findings: [{ severity: 'major', file: 'app.js', line: 3, problem: 'No test covers subtract' }],
+    at: 112,
+  }],
+  reviewGate: 'failed',
+})
+const gated = await call('/api/orchestrator-mode/orchestration', request({
+  url: '/api/orchestrator-mode/orchestration?sessionId=session-active',
+}))
+assert.equal(gated.json.reviewGate, 'failed')
+assert.equal(gated.json.review.verdict, 'fail')
+assert.equal(gated.json.review.findings.length, 1)
+assert.equal(gated.json.review.findings[0].severity, 'major')
+assert.equal(gated.json.review.findings[0].file, 'app.js')
+assert.equal(gated.json.review.findings[0].line, 3)
+assert.equal(gated.json.review.findings[0].problem, 'No test covers subtract')
+assert.equal(gated.json.decisions.length, 1)
+assert.equal(gated.json.decisions[0].question, 'Named vs default export?')
+assert.equal(gated.json.decisions[0].text, 'Keep the named export.')
+clearSessionOrchestration('session-active')
+
+// 1e. Without the shared record, decisions replay from the event log
+const decisionReplay = await call('/api/orchestrator-mode/orchestration', request({
+  url: '/api/orchestrator-mode/orchestration?sessionId=session-decisions',
+}))
+assert.equal(decisionReplay.status, 200)
+assert.equal(decisionReplay.json.decisions.length, 1)
+assert.ok(decisionReplay.json.decisions[0].text.includes('Keep the named export.'))
+
+// 1f. A preset switch beyond the 480-event tail still marks the session active
+const longSession = await call('/api/orchestrator-mode/orchestration', request({
+  url: '/api/orchestrator-mode/orchestration?sessionId=session-long',
+}))
+assert.equal(longSession.status, 200)
+assert.equal(longSession.json.active, true, 'preset switch survives the tail limit')
 
 const eventsOnly = await call('/api/orchestrator-mode/orchestration', request({
   url: '/api/orchestrator-mode/orchestration?sessionId=session-events-only',

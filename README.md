@@ -18,6 +18,8 @@
 - **高频检索与试错留在廉价模型**：`grep`、`glob`、`read`、`edit`、`bash` 构建与单测循环全部由更快、更实惠的执行器模型完成，Orchestrator 不为每一步工具调用重复付费。
 - **摘要优先而非整段对话重放**：`orchestrator_plan` / `orchestrator_decide` / `orchestrator_review` 仅发送全部用户原始要求、相关文件摘要、真实 `git diff`（自动过滤 lockfile 与构建产物）以及实测输出，避免把数万 token 的原始读取日志灌给顶尖模型。
 - **结构化质量闸门（`orchestrator_review`）**：审查返回结构化 JSON（`pass` / `pass_with_notes` / `fail` + `blocker` / `major` / `minor` / `nit`）。存在任何 `blocker` 或 `major` 时，运行时自动锁住收尾闸门并要求执行器修复后复审（默认最多 3 轮防死循环）。
+- **送审证据完整**：除 `git diff` 外，还会读取**未跟踪新文件**的源码内容；仓库尚未有首个提交（unborn `HEAD`）时同样包含暂存区改动，避免「只看到文件名、看不到新文件代码」。
+- **截图真的能「看」**：`orchestrator_review` 的 `screenshots` 会把工作区内的 PNG / JPEG / WebP / GIF 经 DSH 附件服务转为**真实图片附件**交给 Orchestrator；模型不支持图像或宿主缺少附件服务时自动退化为路径说明，绝不阻断审查。
 - **连续报错自动介入**：同一任务连续 2 次工具失败时，`agent/pre-step` 会触发 Orchestrator 轻量诊断（无异常输出 `NO_CONCERNS` 静默放行，有偏航则给出具体排查指令）。
 - **只读命令不误判脏状态**：Shell 工具通过 Git 仓库指纹（及非 Git 目录快照）比对前后变更，`ls` / `git status` / 跑单测不会误触发交付审查。
 
@@ -37,8 +39,10 @@
 - **计划**：最近一次 `orchestrator_plan` 的完整计划，超过 3 行可展开/收起。
 - **检查清单**：执行器 `todo_write` 的最新清单，带 `✓` / `▶` / `○` 状态与完成数。
 - **步骤流**：本轮工具调用按时间排列，`orchestrator_*` 步标记为规划者、其余标记为执行者，显示 `进行中` / `失败` / `已取消` / 耗时。
+- **审查**：最近一次 `orchestrator_review` 的摘要与 `blocker` / `major` 问题清单；顶部徽标同时显示质量闸门状态（待审查 / 闸门锁定 / 已通过）。
+- **设计决策**：本任务 `orchestrator_decide` 的最近几条决策，宿主重启后同样可从会话事件回放。
 
-数据由宿主新增的 **`GET /api/orchestrator-mode/orchestration`** 合并：预设运行时的计划/决策/审查记录（`index.js` 写入共享注册表）与会话事件（`todo/write`、`tool/call`、`tool/result`、`assistant/message`、`model/selection`）。面板仅在打开且可见时轮询（运行中 2s、空闲 8s）；宿主重启后可从会话事件回放计划、审查与清单，不依赖内存状态。缺少右侧边栏的宿主会自动隐藏入口，不影响其余功能。
+数据由宿主新增的 **`GET /api/orchestrator-mode/orchestration`** 合并：预设运行时的计划/决策/审查记录（`index.js` 写入共享注册表）与会话事件（`todo/write`、`tool/call`、`tool/result`、`assistant/message`、`model/selection`）。面板在打开且可见时轮询（运行中 2s、空闲 8s），同时订阅本会话的 SSE 实时状态：Orchestrator 开始或结束一次调用会**立即**刷新，不必等下一次空闲轮询。宿主重启后可从会话事件回放计划、审查与清单，不依赖内存状态。缺少右侧边栏的宿主会自动隐藏入口，不影响其余功能。
 
 ## 持久化与配置项
 

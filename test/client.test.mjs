@@ -137,6 +137,7 @@ const findSlot = (name, key) => slotRegistrations.find(s => s.opts.name === name
 
 function renderDeep(el) {
   if (el === null || el === undefined || typeof el !== 'object') return el
+  if (Array.isArray(el)) return el.map(renderDeep)
   if (el.type === ReactStub.Fragment) return (el.children ?? []).map(renderDeep)
   if (typeof el.type === 'function') return renderDeep(el.type(el.props))
   if (Array.isArray(el.children)) return { ...el, children: el.children.map(renderDeep) }
@@ -224,6 +225,30 @@ const previewTree = renderDeep(orchestrationBody.component.preview({
 const previewText = JSON.stringify(previewTree)
 for (const text of ['规划者', '执行者', '计划', 'Goal', 'Do A', '检查清单', '实现面板', '步骤流', 'orchestrator_plan', 'read', 'bash', '通过·有备注', '本任务 Orchestrator']) {
   assert.ok(previewText.includes(text), `panel preview shows ${text}`)
+}
+
+// 1f. A failing review, its findings, the gate and design decisions all render
+const gatedPreview = renderDeep(orchestrationBody.component.preview({
+  active: true,
+  turn: 2,
+  reviewGate: 'failed',
+  review: {
+    verdict: 'fail',
+    summary: 'Missing edge-case test',
+    findings: [{ severity: 'major', file: 'app.js', line: 3, problem: 'No test covers subtract' }],
+  },
+  decisions: [{ question: 'Named vs default export?', text: 'Keep the named export.' }],
+  seats: [],
+  steps: [],
+  todos: [],
+}))
+const gatedPreviewText = JSON.stringify(gatedPreview)
+
+for (const text of [
+  '审查', '问题', 'major', 'app.js:3', 'No test covers subtract',
+  '闸门锁定', '设计决策', 'Named vs default export?', 'Keep the named export.',
+]) {
+  assert.ok(gatedPreviewText.includes(text), `gated preview shows ${text}`)
 }
 
 // 2. /orchestrator command availability respects active preset and excludes subagents

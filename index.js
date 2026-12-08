@@ -25,8 +25,8 @@
 
 import { createHash, randomUUID } from 'node:crypto'
 import { execFile } from 'node:child_process'
-import { readdirSync, statSync } from 'node:fs'
-import { join, relative } from 'node:path'
+import { readFileSync, readdirSync, statSync } from 'node:fs'
+import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { apply as applyOrchestratorUi } from './ui.js'
 import {
   DEFAULT_AUTO_STALL_INTERVENTION,
@@ -81,6 +81,24 @@ const DEFAULT_TIMEOUT_SECONDS = 300
 const DEFAULT_MAX_REVIEW_ROUNDS = 3
 const MAX_FORWARDED_IMAGES = 4
 const NOTICE_SUMMARY_MAX_CHARS = 120
+const MAX_RECENT_TOOL_ERRORS = 3
+const RECENT_TOOL_ERROR_MAX_CHARS = 900
+const UNTRACKED_MAX_FILES = 12
+const UNTRACKED_FILE_MAX_BYTES = 24 * 1024
+const UNTRACKED_SNIFF_BYTES = 4096
+const SCREENSHOT_MAX_BYTES = 8 * 1024 * 1024
+
+/** Extensions no reviewer should ever receive as untracked source text. */
+const BINARY_FILE_RE = /\.(?:png|jpe?g|gif|webp|ico|bmp|tiff?|psd|pdf|zip|gz|tgz|bz2|xz|7z|rar|jar|war|exe|dll|so|dylib|node|wasm|mp3|mp4|mov|avi|mkv|wav|flac|woff2?|ttf|otf|eot|class|pyc|o|a|dmg|iso|db|sqlite3?|parquet|avro)$/i
+
+/** Screenshot extensions the review tool can turn into real image attachments. */
+const SCREENSHOT_MEDIA_TYPES = new Map([
+  ['.png', 'image/png'],
+  ['.jpg', 'image/jpeg'],
+  ['.jpeg', 'image/jpeg'],
+  ['.webp', 'image/webp'],
+  ['.gif', 'image/gif'],
+])
 
 const LOW_PRIORITY_DIFF_RE = /(?:^|\/)(?:package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|Cargo\.lock|poetry\.lock|Gemfile\.lock|composer\.lock|go\.sum)$|\.(?:min\.js|min\.css|map|snap)$/i
 const UNTRACKED_NOISE_RE = /(?:^|\/)(?:\.git|\.idea|\.vscode|\.DS_Store|node_modules|coverage|\.nyc_output|dist|build|out|target|__pycache__|\.pytest_cache|\.mypy_cache|\.ruff_cache|\.turbo|\.parcel-cache|\.next|\.nuxt)(?:\/|$)/i
@@ -217,6 +235,37 @@ function estimateTokens(value) {
   }
   const narrow = string.length - wide
   return Math.ceil(wide / 1.2 + narrow / 3.8)
+}
+
+/**
+ * Count the real user messages of the conversation.
+ *
+ * Tool calls have no turn number, so the runtime identifies a new turn by the
+ * number of user-authored messages. A fresh instruction therefore resets the
+ * per-turn review budget, while repeated reviews inside one turn keep counting.
+ */
+function conversationUserMessageCount(agent) {
+  let messages
+  try {
+    messages = agent?.session?.deriveMessages?.()
+  } catch {
+    return undefined
+  }
+  if (!Array.isArray(messages)) return undefined
+  let count = 0
+  for (const message of messages) {
+    if (message?.role === 'user' && message?.source?.form !== 'notice') count += 1
+  }
+  return count
+}
+
+/** Reset the per-turn review budget when the conversation entered a new turn. */
+function syncReviewTurn(state, marker) {
+  if (marker === undefined || state.turnMarker === marker) return
+  state.turnMarker = marker
+  state.reviewRoundsInTurn = 0
+  state.nudges = 0
+  state.lastFindings = []
 }
 
 /**
@@ -381,7 +430,7 @@ function applyOrchestratorPreset(ctx, config = {}) {
         dirty: false,
         reviewGate: 'clean', // 'clean' | 'needs_review' | 'failed' | 'passed'
         reviewRoundsInTurn: 0,
-        lastReviewTurn: undefined,
+        turnMarker: undefined,
         lastFindings: [],
         lastUnavailable: false,
         nudges: 0,
@@ -506,7 +555,7 @@ function applyOrchestratorPreset(ctx, config = {}) {
     const userMessages = []
     const images = []
     let recentAssistant = ''
-    let recentToolError = ''
+    const recentToolErrors = []
     const toolCallNames = new Map()
 
     for (const message of messages ?? []) {
@@ -535,8 +584,13 @@ function applyOrchestratorPreset(ctx, config = {}) {
       } else if (message.role === 'assistant' && joined.length > 0) {
         recentAssistant = clip(joined, 1800)
       } else if (message.role === 'tool' && message.isError === true && joined.length > 0) {
-        const toolName = toolCallNames.get(message.source?.callId) ?? 'tool'
-        recentToolError = `[${toolName} error]\n${clip(joined, 2000)}`
+        // DSH tool results carry `toolCallId`; older/fake sessions may only carry
+        // the source call id. Either way, name the failing tool so the stall
+        // diagnosis can tell a repeated failure from a new one.
+        const callId = typeof message.toolCallId === 'string' ? message.toolCallId : message.source?.callId
+        const toolName = (typeof callId === 'string' ? toolCallNames.get(callId) : undefined) ?? 'tool'
+        recentToolErrors.push(`[${toolName} error]\n${clip(joined, RECENT_TOOL_ERROR_MAX_CHARS)}`)
+        if (recentToolErrors.length > MAX_RECENT_TOOL_ERRORS) recentToolErrors.shift()
       }
     }
 
@@ -551,7 +605,8 @@ function applyOrchestratorPreset(ctx, config = {}) {
     return {
       userRequirements: reqSection || '(no user messages found)',
       recentAssistant,
-      recentToolError,
+      recentToolError: recentToolErrors.join('\n\n'),
+      recentToolErrors,
       images: images.slice(-MAX_FORWARDED_IMAGES),
     }
   }
@@ -633,6 +688,163 @@ function applyOrchestratorPreset(ctx, config = {}) {
     return `fs:${hash.digest('hex')}`
   }
 
+  /** Undo git's `core.quotePath` C-style quoting for one porcelain path. */
+  function unquoteGitPath(value) {
+    const raw = value.trim()
+    if (!(raw.startsWith('"') && raw.endsWith('"'))) return raw
+    const inner = raw.slice(1, -1)
+    let out = ''
+    for (let index = 0; index < inner.length; index += 1) {
+      const current = inner[index]
+      if (current !== '\\') {
+        out += current
+        continue
+      }
+      const next = inner[index + 1]
+      index += 1
+      if (next === 'n') out += '\n'
+      else if (next === 't') out += '\t'
+      else if (next === 'r') out += '\r'
+      else if (next === '\\' || next === '"') out += next
+      else if (next !== undefined && /[0-7]/.test(next)) {
+        let octal = next
+        while (octal.length < 3 && index + 1 < inner.length && /[0-7]/.test(inner[index + 1])) {
+          octal += inner[index + 1]
+          index += 1
+        }
+        out += String.fromCharCode(Number.parseInt(octal, 8))
+      } else if (next !== undefined) {
+        out += next
+      }
+    }
+    return out
+  }
+
+  function sniffImageMediaType(buffer) {
+    if (buffer.length >= 8 && buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47) {
+      return 'image/png'
+    }
+    if (buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) return 'image/jpeg'
+    if (buffer.length >= 6 && buffer.toString('ascii', 0, 3) === 'GIF') return 'image/gif'
+    if (buffer.length >= 12 && buffer.toString('ascii', 0, 4) === 'RIFF' && buffer.toString('ascii', 8, 12) === 'WEBP') {
+      return 'image/webp'
+    }
+    return undefined
+  }
+
+  /**
+   * New files never appear in `git diff`, so a review of a task that only adds
+   * files saw a list of paths and no source. Read the text of the untracked
+   * files (bounded in count, size and remaining character budget) and hand it
+   * over as one synthetic diff section.
+   */
+  function readUntrackedEvidence(cwd, status, charBudget) {
+    if (charBudget <= 0) return undefined
+    const paths = []
+    for (const line of status.split('\n')) {
+      if (!/^\?\?\s/.test(line)) continue
+      const path = unquoteGitPath(line.slice(3))
+      if (path.length === 0) continue
+      if (UNTRACKED_NOISE_RE.test(path)) continue
+      if (BINARY_FILE_RE.test(path)) continue
+      paths.push(path)
+    }
+    if (paths.length === 0) return undefined
+
+    const blocks = []
+    let used = 0
+    for (const path of paths.slice(0, UNTRACKED_MAX_FILES)) {
+      let buffer
+      try {
+        const stats = statSync(join(cwd, path))
+        if (!stats.isFile() || stats.size === 0) continue
+        if (stats.size > UNTRACKED_FILE_MAX_BYTES * 4) continue
+        buffer = readFileSync(join(cwd, path))
+      } catch {
+        continue
+      }
+      if (buffer.subarray(0, UNTRACKED_SNIFF_BYTES).includes(0)) continue
+      const header = `--- /dev/null\n+++ b/${path}`
+      const remaining = charBudget - used
+      if (remaining < header.length + 120) break
+      const body = clip(buffer.toString('utf8'), Math.min(UNTRACKED_FILE_MAX_BYTES, remaining - header.length - 1))
+      const block = `${header}\n${body}`
+      blocks.push(block)
+      used += block.length + 1
+      if (used >= charBudget) break
+    }
+    if (blocks.length === 0) return undefined
+    const omitted = paths.length - blocks.length
+    return `${blocks.join('\n')}${omitted > 0 ? `\n…[${omitted} more untracked file(s) omitted]` : ''}`
+  }
+
+  /** Resolve one caller-supplied screenshot path, refusing paths outside `cwd`. */
+  function resolveInsideDirectory(cwd, candidate) {
+    if (typeof cwd !== 'string' || cwd.length === 0) return undefined
+    const base = resolve(cwd)
+    const full = isAbsolute(candidate) ? resolve(candidate) : resolve(base, candidate)
+    if (full !== base && !full.startsWith(base + sep)) return undefined
+    return full
+  }
+
+  /**
+   * Turn local screenshot paths into durable image attachments the Orchestrator
+   * model can actually see. The model has no tools, so a path string alone made
+   * visual review useless. Falls back to a text note when the Host has no
+   * attachment service or the image is refused.
+   */
+  async function collectScreenshotImages(cwd, screenshots, capacity) {
+    if (capacity <= 0 || !Array.isArray(screenshots) || screenshots.length === 0) {
+      return { images: [], notes: [] }
+    }
+    const parts = []
+    const notes = []
+    for (const raw of screenshots.slice(0, capacity)) {
+      if (typeof raw !== 'string' || raw.trim().length === 0) continue
+      const requested = raw.trim()
+      const full = resolveInsideDirectory(cwd, requested)
+      if (full === undefined) {
+        notes.push(`${requested} (outside the working directory)`)
+        continue
+      }
+      let buffer
+      try {
+        const stats = statSync(full)
+        if (!stats.isFile() || stats.size === 0 || stats.size > SCREENSHOT_MAX_BYTES) {
+          notes.push(`${requested} (unreadable or too large)`)
+          continue
+        }
+        buffer = readFileSync(full)
+      } catch {
+        notes.push(`${requested} (unreadable)`)
+        continue
+      }
+      const mediaType = sniffImageMediaType(buffer) ?? SCREENSHOT_MEDIA_TYPES.get(`.${full.split('.').pop()?.toLowerCase() ?? ''}`)
+      if (mediaType === undefined) {
+        notes.push(`${requested} (not a supported image)`)
+        continue
+      }
+      parts.push({ type: 'image', mediaType, data: buffer.toString('base64'), name: basename(full) })
+    }
+    if (parts.length === 0) return { images: [], notes }
+
+    const attachments = ctx.get('attachments')
+    if (attachments === undefined || typeof attachments.admitPromptContent !== 'function') {
+      notes.push('(this Host cannot attach local images to the Orchestrator call)')
+      return { images: [], notes }
+    }
+    try {
+      const admitted = await attachments.admitPromptContent(parts)
+      const images = admitted
+        .filter(part => part?.type === 'image' && part.attachment !== undefined)
+        .map(part => part.attachment)
+      return { images, notes }
+    } catch (error) {
+      notes.push(`(image attachment refused: ${error instanceof Error ? error.message : String(error)})`)
+      return { images: [], notes }
+    }
+  }
+
   function prioritizeDiff(diffText, charBudget) {
     if (diffText.length <= charBudget) return { diff: diffText, omitted: [] }
     const chunks = diffText.split(/^(?=diff --git )/m).filter(chunk => chunk.length > 0)
@@ -679,20 +891,27 @@ function applyOrchestratorPreset(ctx, config = {}) {
     }
 
     const head = await runGit(['rev-parse', '--verify', 'HEAD'], cwd, signal)
-    const diff = head === undefined
+    const unborn = head === undefined
+    const workingDiff = unborn
       ? await runGit(['--no-pager', 'diff'], cwd, signal)
       : await runGit(['--no-pager', 'diff', 'HEAD'], cwd, signal)
-    const stat = await runGit(['--no-pager', 'diff', '--stat', head === undefined ? '' : 'HEAD'].filter(Boolean), cwd, signal)
+    // A repository without a first commit keeps everything staged, where
+    // `git diff` alone shows nothing; include the index as well.
+    const stagedDiff = unborn ? await runGit(['--no-pager', 'diff', '--cached'], cwd, signal) : undefined
+    const workingStat = await runGit(['--no-pager', 'diff', '--stat', unborn ? '' : 'HEAD'].filter(Boolean), cwd, signal)
+    const stagedStat = unborn ? await runGit(['--no-pager', 'diff', '--stat', '--cached'], cwd, signal) : undefined
 
     const files = status
       .split('\n')
       .map(line => line.trim())
       .filter(line => line.length > 0 && !UNTRACKED_NOISE_RE.test(line))
-    const body = diff ?? ''
+    const body = [workingDiff, stagedDiff].filter(chunk => typeof chunk === 'string' && chunk.trim().length > 0).join('\n')
+    const stat = [workingStat, stagedStat].filter(chunk => typeof chunk === 'string' && chunk.trim().length > 0).join('\n')
     if (body.trim().length === 0 && files.length === 0) return undefined
 
     const budget = Math.max(2000, charBudget - 4000)
     const prioritized = prioritizeDiff(body, budget)
+    const untracked = readUntrackedEvidence(cwd, status, Math.max(0, budget - prioritized.diff.length))
     const sections = [
       '[repository evidence collected by runtime]',
       'Changed files:',
@@ -704,7 +923,16 @@ function applyOrchestratorPreset(ctx, config = {}) {
     if (prioritized.diff.trim().length > 0) {
       sections.push('', '```diff', prioritized.diff.trim(), '```')
     } else {
-      sections.push('', '(no tracked diff; untracked files above are the change)')
+      sections.push('', '(no tracked diff)')
+    }
+    if (untracked !== undefined) {
+      sections.push(
+        '',
+        'Untracked new files (full contents; `git diff` cannot show them):',
+        '```diff',
+        untracked,
+        '```',
+      )
     }
     return sections.join('\n')
   }
@@ -1184,7 +1412,7 @@ function applyOrchestratorPreset(ctx, config = {}) {
       screenshots: {
         type: 'array',
         items: { type: 'string' },
-        description: 'Paths to rendered screenshots or visual artifacts inspected for UI/HTML/SVG deliverables.',
+        description: 'Paths (relative to the session working directory) to rendered screenshots or visual artifacts inspected for UI/HTML/SVG deliverables. The runtime turns supported PNG/JPEG/WebP/GIF files into real image attachments for the Orchestrator model.',
       },
     }),
     output: {
@@ -1251,9 +1479,16 @@ function applyOrchestratorPreset(ctx, config = {}) {
         throw new Error(`This task reached the ${maxCallsPerTask}-call Orchestrator limit. Report any unresolved risks directly to the user.`)
       }
 
+      syncReviewTurn(state, conversationUserMessageCount(exec.agent))
+
       const budget = await resolveContextBudget(selection, exec.signal)
       const digest = extractConversationDigest(exec.agent.session.deriveMessages(), budget)
       const cwd = exec.agent.session.header.cwd
+      const screenshots = await collectScreenshotImages(
+        cwd,
+        args.screenshots,
+        Math.max(0, MAX_FORWARDED_IMAGES - digest.images.length),
+      )
       let evidence
       try {
         evidence = await collectRepositoryEvidence(cwd, exec.signal, diffMaxChars)
@@ -1281,6 +1516,12 @@ function applyOrchestratorPreset(ctx, config = {}) {
         ...(Array.isArray(args.screenshots) && args.screenshots.length > 0
           ? [`Screenshots / visual artifacts:\n${args.screenshots.map(s => `- ${s}`).join('\n')}`]
           : []),
+        ...(screenshots.images.length > 0
+          ? [`Attached ${screenshots.images.length} screenshot image(s) from disk for visual review.`]
+          : []),
+        ...(screenshots.notes.length > 0
+          ? [`Unattached screenshots: ${screenshots.notes.join('; ')}`]
+          : []),
         ...(Array.isArray(args.focus) && args.focus.length > 0 ? [`Focus areas: ${args.focus.join(', ')}`] : []),
         ...(evidence ? ['', evidence] : []),
       ]
@@ -1291,7 +1532,7 @@ function applyOrchestratorPreset(ctx, config = {}) {
         selection,
         systemPrompt: ORCHESTRATOR_REVIEW_PROMPT,
         body: clip(sections.join('\n'), budget * 3),
-        images: digest.images,
+        images: [...digest.images, ...screenshots.images],
         kind: 'review',
         signal: exec.signal,
       })
@@ -1342,7 +1583,11 @@ function applyOrchestratorPreset(ctx, config = {}) {
         appendSessionOrchestrationEntry(rootId, 'reviews', {
           verdict: 'fail',
           summary: clip(parsed.error, 300),
-          findings: state.lastFindings.map(f => clip(f.problem, 160)),
+          findings: state.lastFindings.map(f => ({
+            severity: f.severity,
+            problem: clip(f.problem, 200),
+            ...(typeof f.fix === 'string' ? { fix: clip(f.fix, 200) } : {}),
+          })),
           round,
           provider: selection.provider,
           model: selection.model,
@@ -1372,7 +1617,13 @@ function applyOrchestratorPreset(ctx, config = {}) {
       appendSessionOrchestrationEntry(rootId, 'reviews', {
         verdict: parsed.verdict,
         summary: clip(parsed.summary, 300),
-        findings: parsed.findings.slice(0, 5).map(f => clip(f.problem, 160)),
+        findings: parsed.findings.slice(0, 6).map(f => ({
+          severity: f.severity,
+          ...(f.file === undefined ? {} : { file: f.file }),
+          ...(f.line === undefined ? {} : { line: f.line }),
+          problem: clip(f.problem, 200),
+          ...(f.fix === undefined ? {} : { fix: clip(f.fix, 200) }),
+        })),
         round,
         provider: selection.provider,
         model: selection.model,
@@ -1822,13 +2073,14 @@ function applyOrchestratorPreset(ctx, config = {}) {
       state.errorStreak = 0
       const budget = await resolveContextBudget(selection, payload.signal)
       const digest = extractConversationDigest(agent.session.deriveMessages(), budget)
+      const recentToolErrors = Array.isArray(digest.recentToolErrors) ? digest.recentToolErrors : []
       const sections = [
         '[user requirements]',
         digest.userRequirements,
         ...(state.plan ? ['', '[active plan]', clip(state.plan, 2000)] : []),
         '',
         `[automatic stall check at step ${payload.step}: consecutive tool failures detected]`,
-        ...(digest.recentToolError ? [digest.recentToolError] : []),
+        ...(recentToolErrors.length > 0 ? ['[recent tool failures]', ...recentToolErrors] : []),
         ...(digest.recentAssistant ? ['', `Executor last message:\n${digest.recentAssistant}`] : []),
         '',
         'Reply NO_CONCERNS if the Executor is already recovering cleanly; otherwise give concrete root-cause guidance.',
@@ -1879,10 +2131,11 @@ function applyOrchestratorPreset(ctx, config = {}) {
     const state = stateOf(effective.rootId)
     if (state.declined || state.lastUnavailable || state.calls >= maxCallsPerTask) return
 
-    if (turn !== undefined && turn !== state.lastReviewTurn) {
-      state.lastReviewTurn = turn
-      state.reviewRoundsInTurn = 0
-    }
+    // A new turn resets the review budget. Prefer the user-message count (Tool
+    // calls have no turn number); fall back to the turn id when unavailable.
+    const marker = conversationUserMessageCount(agent)
+      ?? (typeof turn === 'number' ? `turn:${turn}` : undefined)
+    syncReviewTurn(state, marker)
 
     if (state.reviewGate === 'failed') {
       if (state.reviewRoundsInTurn >= maxReviewRounds) {

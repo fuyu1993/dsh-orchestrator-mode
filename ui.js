@@ -143,6 +143,9 @@ const ORCH_EVENT_TAIL = 480
 const ORCH_FULL_SCAN_LIMIT = 8000
 const ORCH_STEP_LIMIT = 80
 const ORCH_PLAN_MAX_CHARS = 8000
+const ORCH_DECISION_MAX_CHARS = 600
+const ORCH_DECISION_LIMIT = 4
+const ORCH_FINDING_LIMIT = 6
 const ORCH_BRIEF_MAX_CHARS = 120
 const ORCH_TODO_MAX_ITEMS = 60
 const ORCH_SCAN_CACHE_LIMIT = 40
@@ -300,6 +303,33 @@ function reviewSummaryFromText(text) {
   return oneLine(summary.join(' '), 300)
 }
 
+/**
+ * Findings rendered by the runtime (`- [major] file:line problem -> Fix: …`).
+ * Parsed back so a host restart can still show the failing review's details.
+ */
+function findingsFromReviewText(text) {
+  const findings = []
+  const lines = String(text ?? '').split('\n')
+  const start = lines.findIndex(line => /^\s*findings:\s*$/i.test(line))
+  if (start < 0) return findings
+  for (const line of lines.slice(start + 1)) {
+    const match = /^\s*-\s*\[(blocker|major|minor|nit)\]\s*(.+)$/i.exec(line)
+    if (match === null) {
+      if (line.trim().length === 0) continue
+      break
+    }
+    const detail = match[2].trim()
+    const fixAt = detail.search(/\s->\sFix:\s/i)
+    findings.push({
+      severity: match[1].toLowerCase(),
+      problem: oneLine(fixAt < 0 ? detail : detail.slice(0, fixAt), 220),
+      ...(fixAt < 0 ? {} : { fix: oneLine(detail.slice(fixAt).replace(/^\s->\sFix:\s/i, ''), 220) }),
+    })
+    if (findings.length >= ORCH_FINDING_LIMIT) break
+  }
+  return findings
+}
+
 function latestReviewFromEvents(events) {
   const found = latestToolResult(events, (name, text) => name === 'orchestrator_review' || /^Orchestrator Review\b/.test(text))
   if (found === undefined) return undefined
@@ -311,11 +341,43 @@ function latestReviewFromEvents(events) {
         ? 'fail'
         : 'unknown'
   const summary = reviewSummaryFromText(found.text)
+  const findings = findingsFromReviewText(found.text)
   return {
     verdict,
     ...(summary.length === 0 ? {} : { summary }),
+    ...(findings.length === 0 ? {} : { findings }),
     ...(typeof found.event.time === 'number' ? { at: found.event.time } : {}),
   }
+}
+
+/** The newest `orchestrator_decide` outcomes, in submission order. */
+function decisionsFromEvents(events) {
+  const names = new Map()
+  const found = []
+  for (const event of events) {
+    if (event?.type === 'tool/call') {
+      const data = event.data
+      if (typeof data?.callId === 'string' && typeof data?.name === 'string') names.set(data.callId, data.name)
+      continue
+    }
+    if (event?.type !== 'tool/result') continue
+    const callId = event.data?.message?.toolCallId
+    const name = typeof callId === 'string' ? names.get(callId) : undefined
+    if (name !== 'orchestrator_decide') continue
+    const text = toolResultText(event.data?.message)
+    let body = text
+    const firstBreak = body.indexOf('\n')
+    if (firstBreak >= 0 && /^Orchestrator Decision\b/.test(body)) body = body.slice(firstBreak + 1)
+    const cut = body.search(/\n\s*\nusage:/)
+    if (cut >= 0) body = body.slice(0, cut)
+    const decision = oneLine(body, ORCH_DECISION_MAX_CHARS)
+    if (decision.length === 0) continue
+    found.push({
+      text: decision,
+      ...(typeof event.time === 'number' ? { at: event.time } : {}),
+    })
+  }
+  return found.slice(-ORCH_DECISION_LIMIT)
 }
 
 const orchestrationScanCache = new Map()
@@ -337,12 +399,14 @@ function fullSessionFacts(session) {
   const todos = latestTodoList(events)
   const plan = latestPlanFromEvents(events)
   const review = latestReviewFromEvents(events)
+  const decisions = decisionsFromEvents(events)
   const facts = {
     ...(seq === undefined ? {} : { seq }),
     at: Date.now(),
     ...(todos === undefined ? {} : { todos }),
     ...(plan === undefined ? {} : { plan }),
     ...(review === undefined ? {} : { review }),
+    ...(decisions.length === 0 ? {} : { decisions }),
   }
   if (key !== undefined) {
     orchestrationScanCache.set(key, facts)
@@ -585,9 +649,11 @@ function reviewForSession(record, tailEvents, getFacts) {
     ? record.reviews[record.reviews.length - 1]
     : undefined
   if (recorded !== undefined) {
+    const findings = normalizeRecordedFindings(recorded.findings)
     return {
       verdict: recorded.verdict,
       ...(typeof recorded.summary === 'string' && recorded.summary.length > 0 ? { summary: recorded.summary } : {}),
+      ...(findings.length === 0 ? {} : { findings }),
       ...(typeof recorded.round === 'number' ? { round: recorded.round } : {}),
       ...(typeof recorded.at === 'number' ? { at: recorded.at } : {}),
     }
@@ -595,6 +661,65 @@ function reviewForSession(record, tailEvents, getFacts) {
   const fromTail = latestReviewFromEvents(tailEvents)
   if (fromTail !== undefined) return fromTail
   return getFacts()?.review
+}
+
+/**
+ * Older runtime records stored findings as plain strings; newer ones store
+ * structured objects. Normalize both so the panel can always list them.
+ */
+function normalizeRecordedFindings(raw) {
+  if (!Array.isArray(raw)) return []
+  const findings = []
+  for (const item of raw.slice(0, ORCH_FINDING_LIMIT)) {
+    if (typeof item === 'string') {
+      const problem = oneLine(item, 220)
+      if (problem.length > 0) findings.push({ severity: 'major', problem })
+      continue
+    }
+    if (item === null || typeof item !== 'object') continue
+    const problem = typeof item.problem === 'string' ? oneLine(item.problem, 220) : ''
+    if (problem.length === 0) continue
+    findings.push({
+      severity: typeof item.severity === 'string' && item.severity.length > 0 ? item.severity : 'major',
+      ...(typeof item.file === 'string' && item.file.length > 0 ? { file: item.file } : {}),
+      ...(typeof item.line === 'number' ? { line: item.line } : {}),
+      problem,
+      ...(typeof item.fix === 'string' && item.fix.length > 0 ? { fix: oneLine(item.fix, 220) } : {}),
+    })
+  }
+  return findings
+}
+
+/** Gate state for the panel: the runtime record wins, then the last verdict. */
+function reviewGateForSession(record, review) {
+  if (typeof record?.reviewGate === 'string' && record.reviewGate.length > 0) return record.reviewGate
+  if (review === undefined) return undefined
+  if (review.verdict === 'fail') return 'failed'
+  if (review.verdict === 'pass' || review.verdict === 'pass_with_notes') return 'passed'
+  return undefined
+}
+
+/** Design decisions made this task: shared record first, then event replay. */
+function decisionsForSession(record, tailEvents, getFacts) {
+  const recorded = Array.isArray(record?.decisions) ? record.decisions : []
+  if (recorded.length > 0) {
+    return recorded.slice(-ORCH_DECISION_LIMIT).map((entry) => {
+      if (entry === null || typeof entry !== 'object') return undefined
+      const question = typeof entry.question === 'string' ? clipText(entry.question, 240) : ''
+      const text = typeof entry.text === 'string' ? clipText(entry.text, ORCH_DECISION_MAX_CHARS) : ''
+      if (question.length === 0 && text.length === 0) return undefined
+      return {
+        ...(question.length === 0 ? {} : { question }),
+        ...(text.length === 0 ? {} : { text }),
+        ...(typeof entry.provider === 'string' ? { provider: entry.provider } : {}),
+        ...(typeof entry.model === 'string' ? { model: entry.model } : {}),
+        ...(typeof entry.at === 'number' ? { at: entry.at } : {}),
+      }
+    }).filter(Boolean)
+  }
+  const fromTail = decisionsFromEvents(tailEvents)
+  if (fromTail.length > 0) return fromTail
+  return getFacts()?.decisions ?? []
 }
 
 function todosForSession(ctx, session, tailEvents, getFacts) {
@@ -777,11 +902,15 @@ export function apply(ctx) {
 
       const events = readSessionEvents(rootSession)
       let preset = rootSession.header?.agentPreset
+      let presetFromTail = false
       let sessionModel
       for (const event of events) {
         if (event?.type === 'agent-preset/selected') {
           const value = event.data?.agentPreset
-          if (typeof value === 'string' && value.length > 0) preset = value
+          if (typeof value === 'string' && value.length > 0) {
+            preset = value
+            presetFromTail = true
+          }
         } else if (event?.type === 'model/selection') {
           const value = event.data
           if (value !== null && typeof value === 'object' && typeof value.model === 'string') {
@@ -795,7 +924,16 @@ export function apply(ctx) {
           }
         }
       }
-      if (sessionModel === undefined) sessionModel = fullSessionInspection(rootSession)?.sessionModel
+      // A mode switch can sit far behind the 480-event tail. Fall back to the
+      // whole-log inspection so a long running conversation never regresses to
+      // "standard mode" in the panel.
+      if (sessionModel === undefined || !presetFromTail) {
+        const inspection = fullSessionInspection(rootSession)
+        if (sessionModel === undefined) sessionModel = inspection?.sessionModel
+        if (!presetFromTail && typeof inspection?.preset === 'string' && inspection.preset.length > 0) {
+          preset = inspection.preset
+        }
+      }
       const active = preset === 'orchestrator' && rootSession.header?.parentSession === undefined
 
       const store = loadStore()
@@ -816,6 +954,8 @@ export function apply(ctx) {
 
       const plan = planForSession(record, events, getFacts)
       const review = reviewForSession(record, events, getFacts)
+      const reviewGate = reviewGateForSession(record, review)
+      const decisions = decisionsForSession(record, events, getFacts)
       const todos = todosForSession(ctx, rootSession, events, getFacts)
       const steps = buildSteps(window.events, window.ended)
 
@@ -829,6 +969,8 @@ export function apply(ctx) {
         ...(plan === undefined ? {} : { plan }),
         ...(todos === undefined ? {} : { todos }),
         ...(review === undefined ? {} : { review }),
+        ...(reviewGate === undefined ? {} : { reviewGate }),
+        ...(decisions.length === 0 ? {} : { decisions }),
         usage,
         ...(taskUsage === undefined ? {} : { taskUsage }),
         updatedAt: Date.now(),

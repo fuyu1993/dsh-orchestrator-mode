@@ -67,6 +67,24 @@ const ctx = {
         askTimed: async () => ({ answers: [{ id: 'orchestrator-model', selected: ['TopTier · mock'], custom: undefined }] }),
       }
     }
+    if (name === 'attachments') {
+      return {
+        async admitPromptContent(parts) {
+          return parts.map(part => part.type === 'image'
+            ? {
+                type: 'image',
+                attachment: {
+                  attachmentId: 'sha256:attached-shot',
+                  mediaType: part.mediaType,
+                  bytes: 120,
+                  width: 12,
+                  height: 10,
+                },
+              }
+            : part)
+        },
+      }
+    }
     if (name === 'llm') return ctx.llm
     return undefined
   },
@@ -319,7 +337,128 @@ await runToolExec({ agent: nonGitAgent, name: 'bash' }, async () => {
 await runTurnStopping({ agent: nonGitAgent, turn: 1 })
 assert.equal(nonGitAgent.steered.length, 1) // fs snapshot detected file change!
 
-// 14. The preset restates Standard's complete inventory, so an accidental edit to
+// 14. Untracked new files reach the reviewer as source, not just a path
+nextLlmResponse = JSON.stringify({ verdict: 'pass', summary: 'New file reviewed.', findings: [] })
+writeFileSync(join(repoDir, 'brand-new.js'), 'export const NEW_FILE_MARKER = 42\n', 'utf8')
+await tools.get('orchestrator_review').execute({
+  summary: 'Added brand-new.js',
+  verification: 'node --test',
+}, { agent })
+const untrackedBody = lastStreamOptions.messages[0].content[0].text
+assert.ok(untrackedBody.includes('+++ b/brand-new.js'), 'untracked file header present')
+assert.ok(untrackedBody.includes('NEW_FILE_MARKER'), 'untracked file content present')
+
+// 15. An unborn repository (no first commit) still sends its staged diff
+const unbornDir = mkdtempSync(join(tmpdir(), 'orch-unborn-'))
+execFileSync('git', ['init'], { cwd: unbornDir })
+writeFileSync(join(unbornDir, 'staged.js'), 'export const STAGED_MARKER = 7\n', 'utf8')
+execFileSync('git', ['add', '.'], { cwd: unbornDir })
+const unbornAgent = {
+  id: 'session-unborn',
+  steered: [],
+  steer(msg) { this.steered.push(msg) },
+  session: {
+    header: { id: 'session-unborn', cwd: unbornDir },
+    deriveMessages: () => [{ role: 'user', content: [{ type: 'text', text: 'Commit the first file' }] }],
+  },
+}
+await tools.get('orchestrator_select').execute({
+  role: 'orchestrator',
+  provider: 'mock',
+  model: 'top-tier',
+  scope: 'session',
+  userNamed: true,
+}, { agent: unbornAgent, callId: 'unborn-sel' })
+nextLlmResponse = JSON.stringify({ verdict: 'pass', summary: 'Staged first commit reviewed.', findings: [] })
+await tools.get('orchestrator_review').execute({ summary: 'stage', verification: 'git status' }, { agent: unbornAgent })
+const unbornBody = lastStreamOptions.messages[0].content[0].text
+assert.ok(unbornBody.includes('STAGED_MARKER'), 'staged content of an unborn repository is sent')
+
+// 16. Screenshots become real image attachments; unsafe paths degrade to a note
+writeFileSync(join(repoDir, 'shot.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d]))
+nextLlmResponse = JSON.stringify({ verdict: 'pass', summary: 'Visual review done.', findings: [] })
+await tools.get('orchestrator_review').execute({
+  summary: 'UI work',
+  verification: 'render check',
+  screenshots: ['shot.png', '../outside.png'],
+}, { agent })
+const screenshotContent = lastStreamOptions.messages[0].content
+assert.ok(
+  screenshotContent.some(part => part.type === 'image' && part.attachment?.attachmentId === 'sha256:attached-shot'),
+  'screenshot becomes a durable image attachment',
+)
+const screenshotBody = screenshotContent[0].text
+assert.ok(screenshotBody.includes('Attached 1 screenshot image(s)'))
+assert.ok(screenshotBody.includes('outside the working directory'))
+
+// 17. A new user message resets the per-turn review budget
+const turnMessages = [{ role: 'user', content: [{ type: 'text', text: 'First task' }] }]
+const turnAgent = {
+  id: 'session-turns',
+  steered: [],
+  steer(msg) { this.steered.push(msg) },
+  session: { header: { id: 'session-turns', cwd: repoDir }, deriveMessages: () => turnMessages },
+}
+await tools.get('orchestrator_select').execute({
+  role: 'orchestrator',
+  provider: 'mock',
+  model: 'top-tier',
+  scope: 'session',
+  userNamed: true,
+}, { agent: turnAgent, callId: 'turn-sel' })
+nextLlmResponse = JSON.stringify({
+  verdict: 'fail',
+  summary: 'Not yet.',
+  findings: [{ severity: 'major', problem: 'Missing edge case' }],
+})
+const firstTurnReview = await tools.get('orchestrator_review').execute(
+  { summary: 'wip', verification: 'none' },
+  { agent: turnAgent },
+)
+assert.equal(firstTurnReview.round, 1)
+turnMessages.push({ role: 'user', content: [{ type: 'text', text: 'Also handle the empty input' }] })
+nextLlmResponse = JSON.stringify({ verdict: 'pass', summary: 'Done.', findings: [] })
+const secondTurnReview = await tools.get('orchestrator_review').execute(
+  { summary: 'done', verification: 'node --test' },
+  { agent: turnAgent },
+)
+assert.equal(secondTurnReview.round, 1, 'a new turn restarts the review round counter')
+
+// 18. Stall diagnosis names every failing tool instead of only the last error
+const stallMessages = [
+  { role: 'user', content: [{ type: 'text', text: 'Fix the failing build' }] },
+  { role: 'assistant', content: [{ type: 'tool-call', id: 'e1', name: 'bash', arguments: '{}' }] },
+  { role: 'tool', toolCallId: 'e1', isError: true, content: [{ type: 'text', text: 'FIRST_FAILURE_DETAIL' }] },
+  { role: 'assistant', content: [{ type: 'tool-call', id: 'e2', name: 'grep', arguments: '{}' }] },
+  { role: 'tool', toolCallId: 'e2', isError: true, content: [{ type: 'text', text: 'SECOND_FAILURE_DETAIL' }] },
+]
+const stallAgent = {
+  id: 'session-stall',
+  steered: [],
+  steer(msg) { this.steered.push(msg) },
+  session: { header: { id: 'session-stall', cwd: repoDir }, deriveMessages: () => stallMessages },
+}
+await tools.get('orchestrator_select').execute({
+  role: 'orchestrator',
+  provider: 'mock',
+  model: 'top-tier',
+  scope: 'session',
+  userNamed: true,
+}, { agent: stallAgent, callId: 'stall-sel' })
+await runToolExec({ agent: stallAgent, name: 'read' }, async () => ({ isError: true }))
+await runToolExec({ agent: stallAgent, name: 'read' }, async () => ({ isError: true }))
+nextLlmResponse = 'Inspect the failing command before retrying.'
+const stallDecision = await runPreStep({ agent: stallAgent, step: 4 }, async () => ({ kind: 'enter', messages: [] }))
+assert.equal(stallDecision.messages.length, 1)
+const stallBody = lastStreamOptions.messages[0].content[0].text
+assert.ok(stallBody.includes('[bash error]'), 'first failing tool is named')
+assert.ok(stallBody.includes('[grep error]'), 'second failing tool is named')
+assert.ok(
+  stallBody.includes('FIRST_FAILURE_DETAIL') && stallBody.includes('SECOND_FAILURE_DETAIL'),
+  'both consecutive failures are sent',
+)
+
+// 19. The preset restates Standard's complete inventory, so an accidental edit to
 // that list is a behaviour change: the snapshot in test/standard-plugins.json is
 // the reference, and adding or dropping a plugin must update it deliberately.
 // (The snapshot is committed rather than read from a sibling checkout so the
@@ -332,7 +471,7 @@ const orchStdPlugins = extractPluginNames(orchPatch)
 const snapshot = JSON.parse(readFileSync(new URL('./standard-plugins.json', import.meta.url), 'utf8'))
 assert.deepEqual(orchStdPlugins, snapshot, 'Standard preset inventory changed; update test/standard-plugins.json if deliberate')
 
-// 15. The Orchestrator runtime is mounted inside the preset, never at Host level,
+// 20. The Orchestrator runtime is mounted inside the preset, never at Host level,
 // so no other mode gains these tools or lifecycle hooks.
 assert.ok(
   /\n\s+- id: orchestrator\n\s+name: '@fuyu1993\/dsh-orchestrator-mode'/.test(orchPatch),
