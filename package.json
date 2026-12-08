@@ -1,6 +1,6 @@
 {
   "name": "@fuyu1993/dsh-orchestrator-mode",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "type": "module",
   "description": "DSH Orchestrator mode inspired by Antigravity's Orchestrator setting: a top-tier Orchestrator model plans, decides, and reviews while a faster, cheaper Executor model does the retrieval, editing, builds, and tests — high-quality output with fewer tokens.",
   "license": "MIT",
