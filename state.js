@@ -78,6 +78,7 @@ function normalizeScopeEntry(raw) {
     ...(executorSelection === undefined ? {} : { executorSelection }),
     ...(requireReview === undefined ? {} : { requireReview }),
     ...(autoStallIntervention === undefined ? {} : { autoStallIntervention }),
+    ...(typeof raw.pinnedAt === 'number' ? { pinnedAt: raw.pinnedAt } : {}),
     ...(typeof raw.updatedAt === 'number' ? { updatedAt: raw.updatedAt } : {}),
   }
 }
@@ -160,8 +161,46 @@ export function saveStore(doc) {
 }
 
 /**
+ * Freeze every known conversation at the model it resolves to right now.
+ *
+ * Called immediately before a global default changes, so the change only
+ * affects conversations started afterwards. `exceptId` is the session that is
+ * driving the change: it already carries its own entry and must not be pinned
+ * to the value it is about to replace.
+ */
+function pinSessionsToCurrentGlobal(store, exceptId, roles) {
+  const pinSelection = roles.selection === true && 'selection' in store && store.selection !== undefined
+  const pinExecutor = roles.executorSelection === true
+    && 'executorSelection' in store
+    && store.executorSelection !== undefined
+  if (!pinSelection && !pinExecutor) return
+
+  for (const [id, entry] of Object.entries(store.sessions ?? {})) {
+    if (id === exceptId) continue
+    if (entry === null || typeof entry !== 'object') continue
+    let touched = false
+    // Only conversations that were *inheriting* the default need pinning; one
+    // with its own value already keeps it.
+    if (pinSelection && !('selection' in entry)) {
+      entry.selection = store.selection
+      touched = true
+    }
+    if (pinExecutor && !('executorSelection' in entry)) {
+      entry.executorSelection = store.executorSelection
+      touched = true
+    }
+    if (touched) entry.pinnedAt = Date.now()
+  }
+}
+
+/**
  * Resolve effective Orchestrator + Executor settings for a root session id.
  * Precedence: session override > global saved preference > preset config defaults.
+ *
+ * `pinnedAt` marks an entry that froze its own choice when the session was
+ * already under way. Such an entry keeps winning over later global-default
+ * changes, which is what stops a model picked in one conversation from
+ * rewriting the model another conversation is already using.
  */
 export function resolveEffectiveConfig(store, sessionId, defaults = {}) {
   const sessionEntry = sessionId !== undefined ? store.sessions?.[sessionId] : undefined
@@ -240,12 +279,17 @@ export function writeOrchestratorPreference({
   if (scope === 'session' && typeof sessionId === 'string' && sessionId.length > 0) {
     store.sessions[sessionId] = applyPatch(store.sessions[sessionId])
     if (alsoSetDefault) {
+      // Promoting to the default must not silently re-point conversations that
+      // are already under way: freeze them at what they use right now, then move
+      // the default for chats that start later.
+      pinSessionsToCurrentGlobal(store, sessionId, { selection: hasSelection, executorSelection: hasExecutorSelection })
       if (hasSelection) store.selection = selection
       if (hasExecutorSelection) store.executorSelection = executorSelection
       if (requireReview !== undefined) store.requireReview = requireReview
       if (autoStallIntervention !== undefined) store.autoStallIntervention = autoStallIntervention
     }
   } else {
+    pinSessionsToCurrentGlobal(store, sessionId, { selection: hasSelection, executorSelection: hasExecutorSelection })
     if (hasSelection) store.selection = selection
     if (hasExecutorSelection) store.executorSelection = executorSelection
     if (requireReview !== undefined) store.requireReview = requireReview

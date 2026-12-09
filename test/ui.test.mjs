@@ -8,6 +8,7 @@ process.env.DSH_HOME = mkdtempSync(join(tmpdir(), 'orch-ui-test-'))
 const { apply } = await import('../ui.js')
 const {
   clearSessionOrchestration,
+  freshStore,
   patchSessionOrchestration,
   recordTurnPlannerUsage,
   setLiveStatus,
@@ -702,6 +703,41 @@ const setExecutor = await call('/api/orchestrator-mode/select', request({
 }))
 assert.equal(setExecutor.status, 200)
 assert.equal(setExecutor.json.executorSelection.model, 'fast-exec')
+
+// 3b. A pick without an explicit scope stays with its own conversation.
+// Writing the global default here is what made a model chosen in a fresh chat
+// silently re-point every other chat that had not picked one.
+const scopeBlankSession = {
+  header: { id: 'session-scope-blank', agentPreset: 'orchestrator' },
+  seq: 1,
+  eventAt: () => ({ seq: 0, time: 1, type: 'agent-preset/selected', data: { agentPreset: 'orchestrator' } }),
+  snapshotEvents: () => [{ seq: 0, time: 1, type: 'agent-preset/selected', data: { agentPreset: 'orchestrator' } }],
+}
+sessions.set('session-scope-blank', scopeBlankSession)
+sessions.set('session-scope-other', {
+  header: { id: 'session-scope-other', agentPreset: 'orchestrator' },
+  seq: 0,
+  eventAt: () => undefined,
+  snapshotEvents: () => [],
+})
+
+const globalBefore = freshStore().selection
+const noScopePick = await call('/api/orchestrator-mode/select', request({
+  method: 'POST',
+  body: JSON.stringify({ sessionId: 'session-scope-blank', role: 'orchestrator', provider: 'mock', model: 'top-tier' }),
+}))
+assert.equal(noScopePick.status, 200)
+assert.equal(noScopePick.json.selectionScope, 'session', 'an unqualified pick is session-scoped')
+assert.deepEqual(freshStore().selection, globalBefore, 'an unqualified pick never rewrites the global default')
+
+const otherSession = await call('/api/orchestrator-mode/state', request({
+  url: '/api/orchestrator-mode/state?sessionId=session-scope-other&providers=0',
+}))
+assert.equal(otherSession.status, 200)
+assert.equal(otherSession.json.selectionScope, 'global',
+  'a conversation that never picked a model still resolves to the global default')
+assert.deepEqual(otherSession.json.selection, globalBefore,
+  'another conversation keeps the model it was already using')
 
 // 4. Toggles
 const setFlags = await call('/api/orchestrator-mode/select', request({

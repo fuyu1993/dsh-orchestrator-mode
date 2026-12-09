@@ -6,7 +6,7 @@
 
 1. **Orchestrator 模型（规划 · 设计决策 · 最终审查）**
    - 负责**规划任务**（`orchestrator_plan`）、**做出设计决策**（`orchestrator_decide`）并**审查最终结果**（`orchestrator_review`），建议选择顶尖模型。
-   - **支持在模型菜单的 `Orchestrator` 行中为单次对话单独指定**，也支持在对话前（首页胶囊）或对话中（顶部胶囊、`/orchestrator` 斜杠命令）配置全局默认与单次对话覆盖。
+   - **支持在模型菜单的 `Orchestrator` 行中为单次对话单独指定**，也支持在对话前（首页胶囊）或对话中（顶部胶囊、`/orchestrator` 斜杠命令）切换。**每次选择默认只作用于当前这次对话**，不会影响其他对话；勾选「同时设为新对话默认」才会更新之后新开对话的默认值。
    - 只读高阶大脑，不直接执行检索、编辑或终端命令，只接收精简的高信噪比需求摘要、真实 `git diff` 与验证证据，**大幅降低顶尖模型的输入 Token 消耗**。
 
 2. **执行器模型（检索 · 编辑 · 构建 · 测试）**
@@ -33,7 +33,7 @@
 ## 配置入口（对话前 & 对话过程中）
 
 - **模型菜单的 `Orchestrator` 行**：点开输入栏右下角模型选择器，在「模型」「推理强度」下方即有 `Orchestrator` 行，可随时为**单次对话单独指定** Orchestrator 模型与推理强度（也可勾选「同时设为新对话默认」）。
-- **新任务首页胶囊**：切到「Orchestrator 模式」后，模式选择器旁显示 `Orchestrator · <模型>` 胶囊，可预先配置 Orchestrator 与执行器默认搭配。
+- **新任务首页胶囊**：切到「Orchestrator 模式」后，模式选择器旁显示 `Orchestrator · <模型>` 胶囊，可预先配置这个新对话要用的 Orchestrator 与执行器搭配。
 - **会话顶部标题栏胶囊**：对话过程中实时显示 Orchestrator 状态与计时，点击即可切换当前对话的 Orchestrator / 执行器模型或开关质量闸门。
 - **`/orchestrator` 斜杠命令**：在输入框直接搜索切换 Orchestrator 模型或打开双模型完整设置。
 - **工具兜底（TUI/无浏览器前端）**：`orchestrator_models` 与 `orchestrator_select`。

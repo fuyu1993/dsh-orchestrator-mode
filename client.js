@@ -109,8 +109,7 @@ window.__ModuleLoader__.load({
           execCurrentActive: '当前对话执行器',
           execResetRow: '跟随对话当前模型（不预设覆盖）',
           execResetDesc: '新建 Orchestrator 对话时沿用 DSH 默认模型，不自动切换',
-          scopeBefore: '对话前 · 将保存为所有新 Orchestrator 对话的默认配置',
-          scopeDuring: '单次对话 · 默认仅应用于当前对话',
+          scopeDuring: '仅当前对话 · 不会影响其他对话',
           alsoDefault: '同时设为新对话默认',
           requireReviewLabel: '最终审查闸门',
           requireReviewHint: '修改文件后必须通过 orchestrator_review 才能结束回合',
@@ -240,8 +239,7 @@ window.__ModuleLoader__.load({
           execCurrentActive: 'Active session Executor',
           execResetRow: 'Follow DSH default model (no auto-switch)',
           execResetDesc: 'Keep the default DSH model when opening new Orchestrator chats',
-          scopeBefore: 'Before conversation · saved as default for new Orchestrator chats',
-          scopeDuring: 'Single conversation · applies to this chat only by default',
+          scopeDuring: 'This chat only · other chats keep their own model',
           alsoDefault: 'Also set as default for new chats',
           requireReviewLabel: 'Final review gate',
           requireReviewHint: 'Require passing orchestrator_review before completing edited turns',
@@ -1107,8 +1105,11 @@ window.__ModuleLoader__.load({
         }
       }, [activeOpen, initialTab, store])
 
-      const isBlank = state.isBlank !== false || typeof sessionId !== 'string' || sessionId.length === 0
-      const scope = isBlank ? 'global' : 'session'
+      // A blank conversation is still *one* conversation: its pick must not
+      // rewrite the global default, or switching models in a fresh chat would
+      // retroactively change the model every other chat is using. Promoting to
+      // the global default stays an explicit opt-in via the checkbox.
+      const scope = 'session'
       const orchSelection = state.selection
       const execSelection = state.executorSelection ?? state.sessionModel
       const activeCurrent = roleTab === 'executor' ? execSelection : orchSelection
@@ -1235,8 +1236,8 @@ window.__ModuleLoader__.load({
           ]),
           h('div', { className: 'dsh-orch-controls', key: 'controls' }, [
             h('div', { className: 'dsh-orch-scope', key: 'scope' }, [
-              h('span', { key: 'lbl' }, isBlank ? copy.scopeBefore : copy.scopeDuring),
-              !isBlank ? h('label', { className: 'dsh-orch-checklabel', key: 'def' }, [
+              h('span', { key: 'lbl' }, copy.scopeDuring),
+              h('label', { className: 'dsh-orch-checklabel', key: 'def' }, [
                 h('input', {
                   key: 'cb',
                   type: 'checkbox',
@@ -1244,7 +1245,7 @@ window.__ModuleLoader__.load({
                   onChange: (e) => setAlsoDefault(e.target.checked),
                 }),
                 h('span', { key: 'txt' }, copy.alsoDefault),
-              ]) : null,
+              ]),
             ]),
             h('div', { className: 'dsh-orch-toggles', key: 'toggles' }, [
               h('label', { className: 'dsh-orch-checklabel', key: 'rev', title: copy.requireReviewHint }, [
@@ -2615,7 +2616,9 @@ window.__ModuleLoader__.load({
                   return
                 }
                 const st = store.sessionStatus(sid)
-                const scopeKind = st.isBlank ? 'global' : 'session'
+                // Same rule as the settings dialog: a pick belongs to the
+                // conversation it was made in, never to the global default.
+                const scopeKind = 'session'
                 if (option.id === '__none__') {
                   await store.update(sid, { role: 'orchestrator', clear: true, scope: scopeKind })
                   return

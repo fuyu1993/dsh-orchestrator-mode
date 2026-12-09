@@ -195,6 +195,62 @@ const agent = {
   },
 }
 
+// 1z. A model picked in one conversation must not re-point another conversation.
+// Switching models in a fresh chat used to write the *global* default, so
+// returning to an older chat showed the newer chat's model instead of its own.
+{
+  const { writeOrchestratorPreference, resolveEffectiveConfig, freshStore } = await import('../state.js')
+  const OLD = 'session-scope-old'
+  const NEW = 'session-scope-new'
+
+  // Both conversations carry their own pick; neither may see the other's.
+  writeOrchestratorPreference({
+    scope: 'session', sessionId: OLD, hasSelection: true,
+    selection: { provider: 'p', model: 'old-model' },
+  })
+  writeOrchestratorPreference({
+    scope: 'session', sessionId: NEW, hasSelection: true,
+    selection: { provider: 'p', model: 'new-model' },
+  })
+  assert.equal(resolveEffectiveConfig(freshStore(), OLD).selection.model, 'old-model',
+    'the older conversation keeps its own model')
+  assert.equal(resolveEffectiveConfig(freshStore(), NEW).selection.model, 'new-model')
+
+  // Promoting a choice to the default freezes conversations that were inheriting
+  // it, so only chats started afterwards pick up the new default.
+  const INHERIT = 'session-scope-inherit'
+  const FRESH = 'session-scope-fresh'
+  writeOrchestratorPreference({
+    scope: 'session', sessionId: INHERIT, hasSelection: true,
+    selection: { provider: 'p', model: 'inherited-model' },
+  })
+  writeOrchestratorPreference({
+    scope: 'session', sessionId: FRESH, hasSelection: true, alsoSetDefault: true,
+    selection: { provider: 'p', model: 'promoted-model' },
+  })
+  assert.equal(resolveEffectiveConfig(freshStore(), INHERIT).selection.model, 'inherited-model',
+    'an in-flight conversation is not re-pointed by a default change')
+  assert.equal(resolveEffectiveConfig(freshStore(), 'session-scope-later').selection.model, 'promoted-model',
+    'conversations started afterwards inherit the new default')
+
+  // The pure-inheritance case: a conversation that never picked a model of its
+  // own inherits the global default, and a later default change must freeze it
+  // at the value it was actually using rather than silently re-pointing it.
+  const INHERITING = 'session-scope-inheriting'
+  writeOrchestratorPreference({ scope: 'session', sessionId: INHERITING, requireReview: true })
+  assert.equal(resolveEffectiveConfig(freshStore(), INHERITING).selectionScope, 'global',
+    'an unpicked conversation inherits the global default')
+  writeOrchestratorPreference({
+    scope: 'session', sessionId: 'session-scope-promoter', hasSelection: true, alsoSetDefault: true,
+    selection: { provider: 'p', model: 'next-default' },
+  })
+  const frozen = resolveEffectiveConfig(freshStore(), INHERITING)
+  assert.equal(frozen.selection.model, 'promoted-model',
+    'the inheriting conversation is frozen at the default it was using')
+  assert.equal(frozen.selectionScope, 'session', 'the frozen value is stored as a session entry')
+  assert.equal(loadStore().sessions[INHERITING].pinnedAt !== undefined, true, 'the entry records why it froze')
+}
+
 // 2. Select Orchestrator & Executor via orchestrator_select
 const selOrch = await tools.get('orchestrator_select').execute({
   role: 'orchestrator',
@@ -1735,4 +1791,3 @@ assert.ok(
 }
 
 console.log('orchestrator-mode tests passed')
-

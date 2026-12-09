@@ -1105,7 +1105,10 @@ export function apply(ctx) {
       const active = preset === 'orchestrator' && !isSubagent
 
       const store = freshStore()
-      const effective = resolveEffectiveConfig(store, isBlank ? undefined : rootId, getRuntimeDefaults())
+      // A blank conversation resolves against its own session entry too: it now
+      // holds a session-scoped pick instead of the global default, so reading the
+      // global value here would show a model the conversation is not using.
+      const effective = resolveEffectiveConfig(store, rootId, getRuntimeDefaults())
       const live = getLiveStatus(rootId)
       const usage = getTaskUsage(rootId)
 
@@ -1316,11 +1319,10 @@ export function apply(ctx) {
         : undefined
       const session = sessionIdParam === undefined ? undefined : ctx.get('sessions')?.get(sessionIdParam)
       const rootId = rootSessionIdOf(ctx, session) ?? sessionIdParam
-      const { isBlank } = inspectSession(session)
 
       const requestedScope = body.scope === 'session' || body.scope === 'global'
         ? body.scope
-        : (isBlank || rootId === undefined ? 'global' : 'session')
+        : (rootId === undefined ? 'global' : 'session')
       const alsoSetDefault = body.alsoSetDefault === true
 
       const targetRole = body.role === 'executor' ? 'executor' : 'orchestrator'
@@ -1409,7 +1411,7 @@ export function apply(ctx) {
         return json(res, 500, { error: `could not save orchestrator choice: ${error instanceof Error ? error.message : String(error)}` })
       }
 
-      const effective = resolveEffectiveConfig(store, isBlank ? undefined : rootId, getRuntimeDefaults())
+      const effective = resolveEffectiveConfig(store, rootId, getRuntimeDefaults())
       return json(res, 200, {
         ...(effective.selection === undefined ? {} : {
           selection: effective.selection === null
