@@ -25,8 +25,8 @@
 
 import { createHash, randomUUID } from 'node:crypto'
 import { execFile } from 'node:child_process'
-import { readFileSync, readdirSync, statSync } from 'node:fs'
-import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { readFileSync, readdirSync, realpathSync, statSync } from 'node:fs'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { apply as applyOrchestratorUi } from './ui.js'
 import { cachedModelInfo, mapWithConcurrency, MODEL_INFO_CONCURRENCY } from './model-catalogue.js'
 import {
@@ -40,6 +40,7 @@ import {
   mixFileFingerprint,
   prioritizeDiff,
   readUntrackedEvidence,
+  repoRelativePath,
   statusPathsOf,
   unquoteGitPath,
 } from './evidence.js'
@@ -88,7 +89,22 @@ const FILE_MUTATING_TOOLS = new Set([
 
 const SHELL_TOOLS = new Set(['bash', 'pwsh', 'terminal_send'])
 
-const READ_TOOLS = new Set(['read', 'read_image', 'grep', 'glob', 'list_files', 'web_fetch', 'web_search'])
+// Host built-ins that only read. Everything not listed here is still safe: a
+// tool that is not a known writer falls through to the read-only fingerprint
+// comparison below, so an unknown or third-party MCP tool only dirties the
+// workspace when it actually changes a file.
+const READ_TOOLS = new Set([
+  'read', 'read_image', 'grep', 'glob', 'list_files', 'web_fetch', 'web_search',
+  'read_page', 'x_search', 'web_fetch_enhanced', 'web_search_enhanced',
+  'skill', 'present', 'office_read',
+  'memory_search', 'memory_get', 'memory_list',
+  'list_agents', 'list_subagent_models',
+  'list_web_fetch_providers', 'list_web_search_providers',
+  'token_usage_stats', 'job_list',
+  'terminal_list', 'user_terminal_list', 'user_terminal_read',
+  'agy_models', 'dshm_list', 'dshm_outdated', 'dshm_search',
+  'schedule_list', 'schedule_view',
+])
 
 /** The magic empty-tree object: diffing against it covers a repository's first commit. */
 const GIT_EMPTY_TREE_SHA = '4b825dc642cb6eb9a060e54bf8d69288fbee4904'
@@ -263,6 +279,20 @@ export function formatCallUsage(usage) {
   return details.length > 0 ? `${base} (${details.join(', ')})` : base
 }
 
+/** Sum two upstream usage reports (for example a review call plus its JSON repair). */
+function mergeCallUsage(base, extra) {
+  if (base === undefined) return extra
+  if (extra === undefined) return base
+  const merged = { ...base }
+  for (const key of ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens', 'reasoningTokens']) {
+    const left = typeof base[key] === 'number' ? base[key] : undefined
+    const right = typeof extra[key] === 'number' ? extra[key] : undefined
+    if (left === undefined && right === undefined) continue
+    merged[key] = (left ?? 0) + (right ?? 0)
+  }
+  return merged
+}
+
 function requirementsSignature(digest) {
   const hash = createHash('sha256')
   hash.update(digest.userRequirements ?? '')
@@ -326,21 +356,11 @@ function writtenPathsOf(args) {
 }
 
 /** Record the files an Executor write touched, as repo-relative paths. */
-function noteTouchedFiles(state, cwd, rawPaths) {
+function noteTouchedFiles(state, cwd, repoRoot, rawPaths) {
   const set = state.touchedFiles
   if (set === undefined || rawPaths.length === 0) return
   for (const raw of rawPaths) {
-    let normalized = raw
-    if (typeof cwd === 'string' && cwd.length > 0) {
-      try {
-        const absolute = isAbsolute(raw) ? raw : resolve(cwd, raw)
-        const rel = relative(cwd, absolute)
-        if (!rel.startsWith('..')) normalized = rel
-      } catch {
-        // Keep the raw path when it cannot be resolved.
-      }
-    }
-    set.add(normalized.replace(/\\/g, '/'))
+    set.add(repoRelativePath(cwd, repoRoot, raw))
   }
   // Bounded: drop the oldest entries when a very long task edits many files.
   if (set.size > 200) {
@@ -352,7 +372,7 @@ function noteTouchedFiles(state, cwd, rawPaths) {
 }
 
 /** Reset the per-turn review budget when the conversation entered a new turn. */
-function syncReviewTurn(state, marker) {
+function syncReviewTurn(state, marker, rootId) {
   if (marker === undefined) return
   // The first marker of a task must not wipe the files edited before the first
   // review: they belong to the turn that is being reviewed.
@@ -376,6 +396,14 @@ function syncReviewTurn(state, marker) {
   state.lastUnavailable = false
   state.turnBaseHead = undefined
   state.shellFailStreak = 0
+  // A released ("exhausted") gate belongs to the turn that hit the retry cap;
+  // the next turn starts from a neutral gate instead of the previous release.
+  if (state.reviewGate === 'exhausted') {
+    state.reviewGate = 'clean'
+    if (typeof rootId === 'string' && rootId.length > 0) {
+      patchSessionOrchestration(rootId, { reviewGate: state.reviewGate })
+    }
+  }
 }
 
 /**
@@ -447,7 +475,11 @@ function applyOrchestratorPreset(ctx, config = {}) {
         decisions: [],
         calls: 0,
         dirty: false,
-        reviewGate: 'clean', // 'clean' | 'needs_review' | 'failed' | 'passed'
+        reviewGate: 'clean', // 'clean' | 'needs_review' | 'failed' | 'passed' | 'exhausted'
+        // Monotonic mutation counter: a review records it before collecting
+        // evidence and re-checks it when the reply arrives, so an edit made
+        // while the review was in flight can never be unlocked by a stale pass.
+        mutationSeq: 0,
         reviewRoundsInTurn: 0,
         turnMarker: undefined,
         touchedFiles: new Set(),
@@ -502,23 +534,12 @@ function applyOrchestratorPreset(ctx, config = {}) {
    * Diff-priority set for a review: files edited this turn plus the Executor's
    * declared focus areas, normalized the same way as the touched-file ledger.
    */
-  function priorityPathsFor(state, cwd, focus) {
+  function priorityPathsFor(state, cwd, repoRoot, focus) {
     const priority = new Set(state.touchedFiles ?? [])
     if (!Array.isArray(focus)) return priority
     for (const raw of focus) {
       if (typeof raw !== 'string' || raw.trim().length === 0) continue
-      const value = raw.trim()
-      let normalized = value
-      if (typeof cwd === 'string' && cwd.length > 0) {
-        try {
-          const absolute = isAbsolute(value) ? value : resolve(cwd, value)
-          const rel = relative(cwd, absolute)
-          if (!rel.startsWith('..')) normalized = rel
-        } catch {
-          // Keep the raw value.
-        }
-      }
-      priority.add(normalized.replace(/\\/g, '/'))
+      priority.add(repoRelativePath(cwd, repoRoot, raw.trim()))
     }
     return priority
   }
@@ -550,10 +571,49 @@ function applyOrchestratorPreset(ctx, config = {}) {
     const store = freshStore()
     const resolved = resolveEffectiveConfig(store, rootId, configDefaults)
     const activeSelection = resolved.selection === null ? undefined : resolved.selection
-    return {
+    const effective = {
       ...resolved,
       rootId,
       activeSelection,
+    }
+    pinInheritedDefaults(effective)
+    return effective
+  }
+
+  /**
+   * Freeze a conversation at the values it is actually using the first time it
+   * runs through the Orchestrator.
+   *
+   * Without this, a conversation that never picked its own model has no
+   * `store.sessions` entry, so a default promoted in another conversation would
+   * silently rewrite it later. The entry is written lazily (one save, then the
+   * cheap entry check skips it) and marked with `pinnedAt` like the entries
+   * `pinSessionsToCurrentGlobal` creates.
+   */
+  function pinInheritedDefaults(effective) {
+    const rootId = effective.rootId
+    if (typeof rootId !== 'string' || rootId.length === 0) return
+    const store = freshStore()
+    const entry = store.sessions?.[rootId]
+    const pinSelection = effective.selection !== undefined
+      && effective.selectionScope !== 'session'
+      && effective.selectionScope !== 'unset'
+      && (entry === undefined || !('selection' in entry))
+    const pinExecutor = effective.executorSelection !== undefined
+      && effective.executorScope !== 'session'
+      && effective.executorScope !== 'unset'
+      && (entry === undefined || !('executorSelection' in entry))
+    if (!pinSelection && !pinExecutor) return
+    try {
+      adoptStore(writeOrchestratorPreference({
+        scope: 'session',
+        sessionId: rootId,
+        ...(pinSelection ? { hasSelection: true, selection: effective.selection } : {}),
+        ...(pinExecutor ? { hasExecutorSelection: true, executorSelection: effective.executorSelection } : {}),
+        pinned: true,
+      }))
+    } catch {
+      // Pinning is best-effort; the conversation still resolves correctly now.
     }
   }
 
@@ -682,6 +742,52 @@ function applyOrchestratorPreset(ctx, config = {}) {
     })
   }
 
+  // `git status` and `git diff` always print paths relative to the repository
+  // root, never to the process cwd. In a monorepo whose session started in a
+  // package subdirectory, joining cwd + path used to produce a duplicated path
+  // and every untracked file silently disappeared from the review evidence (and
+  // every dirty file hashed to `:missing`). One cached `--show-toplevel` per cwd
+  // fixes the base for every caller.
+  const gitRootCache = new Map()
+
+  /** Whether `cwd` (or an ancestor) carries a `.git` entry, file or directory. */
+  function hasGitMarker(cwd) {
+    let current = resolve(cwd)
+    for (let depth = 0; depth < 64; depth += 1) {
+      try {
+        statSync(join(current, '.git'))
+        return true
+      } catch {
+        // Keep walking towards the filesystem root.
+      }
+      const parent = dirname(current)
+      if (parent === current) return false
+      current = parent
+    }
+    return false
+  }
+
+  async function resolveGitRoot(cwd, signal) {
+    if (typeof cwd !== 'string' || cwd.length === 0) return undefined
+    const cached = gitRootCache.get(cwd)
+    if (cached !== undefined) return cached
+    const top = await runGit(['rev-parse', '--show-toplevel'], cwd, signal)
+    if (top === undefined) {
+      // A non-git directory is stable and worth caching; a git repository whose
+      // lookup failed (abort, timeout) must be retried on the next call.
+      if (hasGitMarker(cwd)) return cwd
+      gitRootCache.set(cwd, cwd)
+      return cwd
+    }
+    const root = top.trim().length === 0 ? cwd : top.trim()
+    gitRootCache.set(cwd, root)
+    if (gitRootCache.size > 200) {
+      const oldest = gitRootCache.keys().next().value
+      if (oldest !== undefined && oldest !== cwd) gitRootCache.delete(oldest)
+    }
+    return root
+  }
+
   /**
    * Remember where HEAD stood when the turn first touched the repository.
    *
@@ -738,9 +844,10 @@ function applyOrchestratorPreset(ctx, config = {}) {
    */
   async function workspaceFingerprint(cwd, signal) {
     if (typeof cwd !== 'string' || cwd.length === 0) return undefined
-    const [status, head] = await Promise.all([
+    const [status, head, repoRoot] = await Promise.all([
       runGit(['status', '--porcelain', '-uall'], cwd, signal),
       runGit(['rev-parse', '--verify', 'HEAD'], cwd, signal),
+      resolveGitRoot(cwd, signal),
     ])
     if (status !== undefined) {
       const hash = createHash('sha256')
@@ -748,7 +855,7 @@ function applyOrchestratorPreset(ctx, config = {}) {
       hash.update('\0')
       hash.update(status)
       for (const path of statusPathsOf(status).slice(0, FINGERPRINT_MAX_PATHS)) {
-        mixFileFingerprint(hash, cwd, path)
+        mixFileFingerprint(hash, repoRoot ?? cwd, path)
       }
       return `git:${hash.digest('hex')}`
     }
@@ -770,13 +877,36 @@ function applyOrchestratorPreset(ctx, config = {}) {
     return undefined
   }
 
-  /** Resolve one caller-supplied screenshot path, refusing paths outside `cwd`. */
+  function insideDirectory(base, candidate) {
+    return candidate === base || candidate.startsWith(base.endsWith(sep) ? base : base + sep)
+  }
+
+  /**
+   * Resolve one caller-supplied screenshot path, refusing paths outside `cwd`.
+   *
+   * The lexical check alone lets a symlink inside the workspace point at an
+   * image outside it; the real paths are compared as well. A path that does not
+   * exist keeps its lexical value so the caller reports "unreadable" rather than
+   * a misleading "outside the working directory".
+   */
   function resolveInsideDirectory(cwd, candidate) {
     if (typeof cwd !== 'string' || cwd.length === 0) return undefined
     const base = resolve(cwd)
     const full = isAbsolute(candidate) ? resolve(candidate) : resolve(base, candidate)
-    if (full !== base && !full.startsWith(base + sep)) return undefined
-    return full
+    if (!insideDirectory(base, full)) return undefined
+    let realBase
+    try {
+      realBase = realpathSync(base)
+    } catch {
+      realBase = base
+    }
+    let realFull
+    try {
+      realFull = realpathSync(full)
+    } catch {
+      return full
+    }
+    return insideDirectory(realBase, realFull) ? realFull : undefined
   }
 
   /**
@@ -869,10 +999,11 @@ function applyOrchestratorPreset(ctx, config = {}) {
 
   async function collectRepositoryEvidence(cwd, signal, charBudget = diffMaxChars, priority, turnBaseHead) {
     if (typeof cwd !== 'string' || cwd.length === 0) return undefined
-    // `status` and `HEAD` are independent; one round-trip each, in parallel.
-    const [status, head] = await Promise.all([
+    // `status`, `HEAD` and the repository root are independent; run them in parallel.
+    const [status, head, repoRoot] = await Promise.all([
       runGit(['status', '--porcelain', '-uall'], cwd, signal),
       runGit(['rev-parse', '--verify', 'HEAD'], cwd, signal),
+      resolveGitRoot(cwd, signal),
     ])
     if (status === undefined) {
       const files = snapshotNonGitTree(cwd, 120)
@@ -941,7 +1072,12 @@ function applyOrchestratorPreset(ctx, config = {}) {
 
     const budget = Math.max(2000, charBudget - 4000)
     const prioritized = prioritizeDiff(body, budget, priority)
-    const untracked = readUntrackedEvidence(cwd, status, Math.max(0, budget - prioritized.diff.length), priority)
+    const untracked = readUntrackedEvidence(
+      repoRoot ?? cwd,
+      status,
+      Math.max(0, budget - prioritized.diff.length),
+      priority,
+    )
     const chunkPaths = body
       .split(/^(?=diff --git )/m)
       .filter(chunk => chunk.length > 0)
@@ -982,7 +1118,13 @@ function applyOrchestratorPreset(ctx, config = {}) {
     const chunks = new Map()
     for (const chunk of body.split(/^(?=diff --git )/m).filter(item => item.length > 0)) {
       const path = diffChunkPath(chunk)
-      if (path.length > 0 && !omittedPaths.has(path)) chunks.set(path, chunk)
+      if (path.length === 0 || omittedPaths.has(path)) continue
+      // In an unborn repository the body concatenates the working-tree diff and
+      // the staged diff, so one path can appear twice (staged then modified
+      // again). Keep both halves; overwriting the first one made the next
+      // incremental review treat a changed working tree as unchanged.
+      const previous = chunks.get(path)
+      chunks.set(path, previous === undefined ? chunk : `${previous}\n${chunk}`)
     }
     return {
       text: sections.join('\n'),
@@ -1016,7 +1158,7 @@ function applyOrchestratorPreset(ctx, config = {}) {
     // Keep the turn marker current before recording usage: a plan or decide can
     // run before the first review of a turn, and the panel keys planner usage by
     // this marker.
-    syncReviewTurn(state, conversationUserMessageCount(agent))
+    syncReviewTurn(state, conversationUserMessageCount(agent), rootId)
     const startedAt = Date.now()
 
     const publishLive = (extra = {}) => {
@@ -1222,7 +1364,7 @@ function applyOrchestratorPreset(ctx, config = {}) {
       })
       if (res.interrupted || res.unavailable || res.text.trim().length === 0) return undefined
       const parsed = parseReviewVerdict(res.text)
-      return parsed.ok === true ? parsed : undefined
+      return parsed.ok === true ? { parsed, usage: res.usage } : undefined
     } catch {
       return undefined
     }
@@ -1636,7 +1778,7 @@ function applyOrchestratorPreset(ctx, config = {}) {
         throw new Error(`This task reached the ${maxCallsPerTask}-call Orchestrator limit. Report any unresolved risks directly to the user.`)
       }
 
-      syncReviewTurn(state, conversationUserMessageCount(exec.agent))
+      syncReviewTurn(state, conversationUserMessageCount(exec.agent), rootId)
 
       const budget = await resolveContextBudget(selection, exec.signal)
       const digest = extractConversationDigest(exec.agent.session.deriveMessages(), budget)
@@ -1664,7 +1806,14 @@ function applyOrchestratorPreset(ctx, config = {}) {
       state.reviewRouteKey = routeKey
       state.reviewReqSig = reqSig
 
-      const priority = priorityPathsFor(state, cwd, args.focus)
+      const repoRoot = cwd === undefined
+        ? undefined
+        : await resolveGitRoot(cwd, exec.signal).catch(() => undefined)
+      const priority = priorityPathsFor(state, cwd, repoRoot, args.focus)
+      // An edit made while this review is in flight must never be unlocked by
+      // the verdict that was computed before it. The review records the counter
+      // now and re-checks it once the reply arrives.
+      const startedSeq = state.mutationSeq ?? 0
       let evidence
       try {
         evidence = await collectRepositoryEvidence(cwd, exec.signal, diffMaxChars, priority, state.turnBaseHead)
@@ -1676,6 +1825,39 @@ function applyOrchestratorPreset(ctx, config = {}) {
         : (incrementalReview
             ? (diffEvidenceSince(state.reviewEvidence, evidence, Math.max(2000, diffMaxChars - 4000), priority) ?? evidence.text)
             : evidence.text)
+
+      // A single-turn fallback starts a fresh reviewer conversation which never
+      // saw the earlier rounds. Files referenced by unresolved findings (and the
+      // Executor's focus areas) must therefore be sent in full even when their
+      // bytes did not change since the previous round.
+      const forceIncludePaths = new Set()
+      const addForcePath = (raw) => {
+        // Findings quote repository-relative diff paths, while focus entries are
+        // resolved from the session cwd; add both forms so either matches.
+        const value = raw.replace(/\\/g, '/').replace(/^\.\//, '')
+        if (value.length > 0) forceIncludePaths.add(value)
+        const normalized = repoRelativePath(cwd, repoRoot, raw)
+        if (normalized.length > 0) forceIncludePaths.add(normalized)
+      }
+      for (const finding of state.lastFindings ?? []) {
+        if (typeof finding?.file === 'string' && finding.file.trim().length > 0) {
+          addForcePath(finding.file.trim())
+        }
+      }
+      for (const raw of Array.isArray(args.focus) ? args.focus : []) {
+        if (typeof raw === 'string' && raw.trim().length > 0) addForcePath(raw.trim())
+      }
+      const singleTurnEvidenceText = () => {
+        if (evidence === undefined) return undefined
+        if (!incrementalReview) return evidence.text
+        return diffEvidenceSince(
+          state.reviewEvidence,
+          evidence,
+          Math.max(2000, diffMaxChars - 4000),
+          priority,
+          forceIncludePaths,
+        ) ?? evidence.text
+      }
 
       const round = state.reviewRoundsInTurn + 1
       const buildUserMessage = (textBody, imageList) => {
@@ -1709,6 +1891,7 @@ function applyOrchestratorPreset(ctx, config = {}) {
         .filter(line => line.trim().length > 0)
 
       const buildFullReviewMessage = (screenshotImages, screenshotNotes) => {
+        const fullEvidence = singleTurnEvidenceText()
         // Static sections first (requirements, plan, decisions, submission header),
         // dynamic sections last (prior findings, diff evidence) to maximize prefix
         // cache hits whenever a single-turn fallback runs.
@@ -1734,7 +1917,7 @@ function applyOrchestratorPreset(ctx, config = {}) {
                 ...state.lastFindings.map(f => `- [${f.severity}] ${f.file ?? ''} ${f.problem}`),
               ]
             : []),
-          ...(evidenceText ? ['', evidenceText] : []),
+          ...(fullEvidence ? ['', fullEvidence] : []),
         ]
         return buildUserMessage(sections.join('\n'), [...digest.images, ...screenshotImages])
       }
@@ -1892,11 +2075,15 @@ function applyOrchestratorPreset(ctx, config = {}) {
 
       let parsed = parseReviewVerdict(res.text)
       let recoveredFrom = undefined
+      let reviewUsage = res.usage
       if (!parsed.ok && state.calls < maxCallsPerTask) {
         const repaired = await repairReviewJson(exec.agent, selection, res.text, exec.signal, budget)
         if (repaired !== undefined) {
           recoveredFrom = parsed.error
-          parsed = repaired
+          parsed = repaired.parsed
+          // The repair call is a real Orchestrator call: its tokens belong in
+          // the usage line shown for this round.
+          reviewUsage = mergeCallUsage(res.usage, repaired.usage)
         }
       }
       if (!parsed.ok) {
@@ -1935,9 +2122,14 @@ function applyOrchestratorPreset(ctx, config = {}) {
         }
       }
 
+      // The workspace moved while this review was in flight. A pass computed on
+      // the old evidence must not unlock the gate: keep the incremental baseline
+      // at the previous round so the next review sends the new changes too.
+      const staleDuringReview = (state.mutationSeq ?? 0) !== startedSeq
+
       // This round saw and parsed the current evidence; the next round diffs against
       // it and continues the immutable [u1, a1, ...] prefix when caching is effective.
-      if (evidence !== undefined && incrementalReview) {
+      if (!staleDuringReview && evidence !== undefined && incrementalReview) {
         state.reviewEvidence = { chunks: evidence.chunks, untracked: evidence.untracked }
       }
 
@@ -1957,19 +2149,17 @@ function applyOrchestratorPreset(ctx, config = {}) {
         state.reviewThread = undefined
         state.reviewEpoch = (state.reviewEpoch ?? 0) + 1
         activeReviewMode = 'single_auto_no_cache'
+      } else if (recoveredFrom !== undefined) {
+        // The assistant reply is a rewritten version of a malformed draft, so it
+        // cannot be bound to the draft's `replayState`. Move the next round to a
+        // clean session instead of poisoning the thread.
+        state.reviewThread = undefined
+        state.reviewEpoch = (state.reviewEpoch ?? 0) + 1
       } else if (threadingAllowed && !state.threadCacheIneffective) {
         const sentUserMsg = res.sentMessages?.at(-1) ?? pendingUserMsg
-        const assistantText = recoveredFrom === undefined
-          ? res.text
-          : JSON.stringify({
-              verdict: parsed.verdict,
-              summary: parsed.summary,
-              requirementChecks: parsed.requirementChecks,
-              findings: parsed.findings,
-            })
         const assistantMsg = {
           role: 'assistant',
-          content: [{ type: 'text', text: assistantText }],
+          content: [{ type: 'text', text: res.text }],
           ...(res.replayState === undefined
             ? {}
             : { source: { provider: selection.provider, replayState: res.replayState } }),
@@ -1992,13 +2182,20 @@ function applyOrchestratorPreset(ctx, config = {}) {
         }
       }
 
-      state.dirty = false
       state.nudges = 0
       state.errorStreak = 0
       state.shellFailStreak = 0
       state.reviewRoundsInTurn = round
       state.lastFindings = parsed.findings
-      state.reviewGate = parsed.verdict === 'fail' ? 'failed' : 'passed'
+      if (staleDuringReview) {
+        state.dirty = true
+        // A failed verdict still locks the gate; a pass only means "needs one
+        // more look" because the reviewed bytes are already stale.
+        state.reviewGate = parsed.verdict === 'fail' ? 'failed' : 'needs_review'
+      } else {
+        state.dirty = false
+        state.reviewGate = parsed.verdict === 'fail' ? 'failed' : 'passed'
+      }
       const requirements = summarizeRequirementChecks(parsed.requirementChecks)
       const reviewCacheHitRate = cacheHitRate(res.usage)
       appendSessionOrchestrationEntry(rootId, 'reviews', {
@@ -2030,8 +2227,18 @@ function applyOrchestratorPreset(ctx, config = {}) {
         summary: clip(parsed.summary, 120),
       })
 
-      const usage = formatCallUsage(res.usage)
+      const usage = formatCallUsage(reviewUsage)
       const spend = usageLine(state.usage)
+      const notes = []
+      if (staleDuringReview) {
+        notes.push('The workspace changed while this review was running; the new changes still need a follow-up review before delivery.')
+      }
+      if (recoveredFrom !== undefined) {
+        notes.push('Recovered from a malformed review response; the verdict JSON was repaired once.')
+      }
+      if (recoveredFrom === undefined && res.truncated) {
+        notes.push('Truncated at Orchestrator max output tokens.')
+      }
       return {
         verdict: parsed.verdict,
         summary: parsed.summary,
@@ -2043,12 +2250,7 @@ function applyOrchestratorPreset(ctx, config = {}) {
         findings: parsed.findings,
         ...(usage === undefined ? {} : { usage }),
         ...(spend === undefined ? {} : { spend }),
-        ...(recoveredFrom === undefined
-          ? {}
-          : { note: 'Recovered from a malformed review response; the verdict JSON was repaired once.' }),
-        ...(recoveredFrom !== undefined || !res.truncated
-          ? {}
-          : { note: 'Truncated at Orchestrator max output tokens.' }),
+        ...(notes.length === 0 ? {} : { note: notes.join(' ') }),
       }
     },
   })
@@ -2415,7 +2617,7 @@ function applyOrchestratorPreset(ctx, config = {}) {
     // A new user turn must clear the previous turn's ledger before this turn's
     // edits are recorded — syncing only inside the review would erase exactly
     // the files it is about to review.
-    syncReviewTurn(state, conversationUserMessageCount(agent))
+    syncReviewTurn(state, conversationUserMessageCount(agent), rootId)
 
     if (NON_WORK_TOOLS.has(execution.name)) {
       return await next()
@@ -2424,6 +2626,10 @@ function applyOrchestratorPreset(ctx, config = {}) {
     const isWrite = FILE_MUTATING_TOOLS.has(execution.name)
     const isShell = SHELL_TOOLS.has(execution.name)
     const cwd = agent.session?.header?.cwd
+    // `subagent`, `workflow` and third-party MCP tools are not known writers,
+    // but they may still modify the workspace. Sample the fingerprint around
+    // them exactly like a shell call instead of assuming the worst.
+    const isUnknown = !isWrite && !isShell && !READ_TOOLS.has(execution.name)
 
     // Remember where HEAD stood before this turn mutates anything, so a review
     // still sees work the Executor committed before submitting.
@@ -2431,7 +2637,7 @@ function applyOrchestratorPreset(ctx, config = {}) {
       await captureTurnBaseHead(state, cwd, execution.signal).catch(() => {})
     }
 
-    const sampleBefore = isShell && !state.dirty && cwd !== undefined
+    const sampleBefore = (isShell || isUnknown) && !state.dirty && cwd !== undefined
     const before = sampleBefore ? await workspaceFingerprint(cwd, execution.signal).catch(() => undefined) : undefined
 
     const result = await next()
@@ -2453,6 +2659,7 @@ function applyOrchestratorPreset(ctx, config = {}) {
 
     const markWorkspaceDirty = () => {
       state.dirty = true
+      state.mutationSeq = (state.mutationSeq ?? 0) + 1
       state.reviewUnavailable = false
       state.reviewGate = 'needs_review'
       if (getSessionOrchestration(rootId)?.reviewGate !== state.reviewGate) {
@@ -2461,12 +2668,15 @@ function applyOrchestratorPreset(ctx, config = {}) {
     }
 
     if (isWrite) {
-      noteTouchedFiles(state, cwd, writtenPathsOf(execution.args))
+      const repoRoot = cwd === undefined
+        ? undefined
+        : await resolveGitRoot(cwd, execution.signal).catch(() => undefined)
+      noteTouchedFiles(state, cwd, repoRoot, writtenPathsOf(execution.args))
       markWorkspaceDirty()
       return result
     }
 
-    if (isShell && cwd !== undefined) {
+    if ((isShell || isUnknown) && cwd !== undefined) {
       if (before === undefined) {
         markWorkspaceDirty()
         return result
@@ -2571,11 +2781,15 @@ function applyOrchestratorPreset(ctx, config = {}) {
     // calls have no turn number); fall back to the turn id when unavailable.
     const marker = conversationUserMessageCount(agent)
       ?? (typeof turn === 'number' ? `turn:${turn}` : undefined)
-    syncReviewTurn(state, marker)
+    syncReviewTurn(state, marker, effective.rootId)
 
     if (state.reviewGate === 'failed') {
       if (state.reviewRoundsInTurn >= maxReviewRounds) {
-        state.reviewGate = 'clean'
+        // Keep the release visible in the panel as its own state: hiding it as
+        // 'clean' made the panel fall back to "needs review" for a gate that
+        // was actually released after the retry cap.
+        state.reviewGate = 'exhausted'
+        state.dirty = false
         patchSessionOrchestration(effective.rootId, { reviewGate: state.reviewGate })
         agent.steer(createNoticeMessage(
           `Orchestrator review failed ${maxReviewRounds} times in a row. Stop automatic retries and honestly report the remaining unresolved findings and trade-offs to the user.`,

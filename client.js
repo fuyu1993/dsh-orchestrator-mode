@@ -209,6 +209,7 @@ window.__ModuleLoader__.load({
           gateNeedsReview: '待审查',
           gateFailed: '闸门锁定',
           gatePassed: '已通过',
+          gateLimitReached: '达上限放行',
           reviewPassShort: '审查通过',
           reviewNotesShort: '通过·有备注',
           reviewFailShort: '审查未通过',
@@ -339,6 +340,7 @@ window.__ModuleLoader__.load({
           gateNeedsReview: 'Needs review',
           gateFailed: 'Gate locked',
           gatePassed: 'Passed',
+          gateLimitReached: 'Limit reached',
           reviewPassShort: 'Review passed',
           reviewNotesShort: 'Passed with notes',
           reviewFailShort: 'Review failed',
@@ -1790,6 +1792,7 @@ window.__ModuleLoader__.load({
     function gateLabel(gate) {
       if (gate === 'failed') return copy.gateFailed
       if (gate === 'passed') return copy.gatePassed
+      if (gate === 'exhausted') return copy.gateLimitReached
       return copy.gateNeedsReview
     }
 
@@ -2074,6 +2077,12 @@ window.__ModuleLoader__.load({
       const reviewGate = typeof snapshot?.reviewGate === 'string' && snapshot.reviewGate.length > 0
         ? snapshot.reviewGate
         : undefined
+      // 'clean' means nothing has changed since the last review (or nothing has
+      // been edited yet); it is not a pending gate and must not render a chip.
+      const gateVisible = reviewGate === 'needs_review'
+        || reviewGate === 'failed'
+        || reviewGate === 'passed'
+        || reviewGate === 'exhausted'
       const reviewFindings = Array.isArray(activeReview?.findings) ? activeReview.findings : []
       const reviewRequirements = activeReview?.requirements
       const reviewIssues = Array.isArray(reviewRequirements?.issues) ? reviewRequirements.issues : []
@@ -2109,7 +2118,7 @@ window.__ModuleLoader__.load({
               'data-tone': reviewTone(review.verdict),
               ...(typeof review.summary === 'string' && review.summary.length > 0 ? { title: review.summary } : {}),
             }, reviewLabel(review.verdict)),
-        reviewGate === undefined
+        !gateVisible
           ? null
           : h('span', {
               className: 'dsh-orch-chip',

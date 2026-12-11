@@ -143,8 +143,11 @@ export function adoptStore(doc) {
 export function saveStore(doc) {
   const dir = dshHome()
   mkdirSync(dir, { recursive: true })
+  // A frozen entry may only carry `pinnedAt` from an older writer; keep it ahead
+  // of truly stale entries when pruning.
+  const recency = entry => Math.max(entry.updatedAt ?? 0, entry.pinnedAt ?? 0)
   const entries = Object.entries(doc.sessions ?? {})
-    .sort(([, a], [, b]) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
+    .sort(([, a], [, b]) => recency(b) - recency(a))
     .slice(0, MAX_PERSISTED_SESSIONS)
   const payload = {
     ...(doc.selection === undefined ? {} : { selection: doc.selection }),
@@ -168,28 +171,49 @@ export function saveStore(doc) {
  * driving the change: it already carries its own entry and must not be pinned
  * to the value it is about to replace.
  */
-function pinSessionsToCurrentGlobal(store, exceptId, roles) {
+function pinSessionsToCurrentGlobal(store, exceptId, roles, activeSessionIds) {
   const pinSelection = roles.selection === true && 'selection' in store && store.selection !== undefined
   const pinExecutor = roles.executorSelection === true
     && 'executorSelection' in store
     && store.executorSelection !== undefined
   if (!pinSelection && !pinExecutor) return
 
-  for (const [id, entry] of Object.entries(store.sessions ?? {})) {
+  // Only sessions that already carry an entry are iterated here. A conversation
+  // that has been inheriting the global default but never wrote its own entry
+  // (for example one that never called an Orchestrator tool) would silently be
+  // re-pointed by the new default, so the caller passes the live session ids
+  // it knows about as well.
+  const ids = new Set(Object.keys(store.sessions ?? {}))
+  if (Array.isArray(activeSessionIds)) {
+    for (const id of activeSessionIds) {
+      if (typeof id === 'string' && id.length > 0) ids.add(id)
+    }
+  }
+
+  for (const id of ids) {
     if (id === exceptId) continue
-    if (entry === null || typeof entry !== 'object') continue
+    const entry = store.sessions?.[id]
+    if (entry !== undefined && (entry === null || typeof entry !== 'object')) continue
+    const target = entry ?? {}
     let touched = false
     // Only conversations that were *inheriting* the default need pinning; one
     // with its own value already keeps it.
-    if (pinSelection && !('selection' in entry)) {
-      entry.selection = store.selection
+    if (pinSelection && !('selection' in target)) {
+      target.selection = store.selection
       touched = true
     }
-    if (pinExecutor && !('executorSelection' in entry)) {
-      entry.executorSelection = store.executorSelection
+    if (pinExecutor && !('executorSelection' in target)) {
+      target.executorSelection = store.executorSelection
       touched = true
     }
-    if (touched) entry.pinnedAt = Date.now()
+    if (!touched) continue
+    const now = Date.now()
+    target.pinnedAt = now
+    // `saveStore` prunes by this timestamp: an entry created only for a live
+    // session would otherwise sort as 0 and be evicted by the very save meant
+    // to freeze it once 200 historical sessions are stored.
+    target.updatedAt = now
+    if (entry === undefined) store.sessions[id] = target
   }
 }
 
@@ -258,12 +282,14 @@ export function writeOrchestratorPreference({
   scope = 'global',
   sessionId,
   alsoSetDefault = false,
+  activeSessionIds,
   selection,
   hasSelection = false,
   executorSelection,
   hasExecutorSelection = false,
   requireReview,
   autoStallIntervention,
+  pinned = false,
 }) {
   const store = loadStore()
   const applyPatch = (target) => {
@@ -272,6 +298,7 @@ export function writeOrchestratorPreference({
     if (hasExecutorSelection) next.executorSelection = executorSelection
     if (requireReview !== undefined) next.requireReview = requireReview
     if (autoStallIntervention !== undefined) next.autoStallIntervention = autoStallIntervention
+    if (pinned) next.pinnedAt = Date.now()
     next.updatedAt = Date.now()
     return next
   }
@@ -282,14 +309,24 @@ export function writeOrchestratorPreference({
       // Promoting to the default must not silently re-point conversations that
       // are already under way: freeze them at what they use right now, then move
       // the default for chats that start later.
-      pinSessionsToCurrentGlobal(store, sessionId, { selection: hasSelection, executorSelection: hasExecutorSelection })
+      pinSessionsToCurrentGlobal(
+        store,
+        sessionId,
+        { selection: hasSelection, executorSelection: hasExecutorSelection },
+        activeSessionIds,
+      )
       if (hasSelection) store.selection = selection
       if (hasExecutorSelection) store.executorSelection = executorSelection
       if (requireReview !== undefined) store.requireReview = requireReview
       if (autoStallIntervention !== undefined) store.autoStallIntervention = autoStallIntervention
     }
   } else {
-    pinSessionsToCurrentGlobal(store, sessionId, { selection: hasSelection, executorSelection: hasExecutorSelection })
+    pinSessionsToCurrentGlobal(
+      store,
+      sessionId,
+      { selection: hasSelection, executorSelection: hasExecutorSelection },
+      activeSessionIds,
+    )
     if (hasSelection) store.selection = selection
     if (hasExecutorSelection) store.executorSelection = executorSelection
     if (requireReview !== undefined) store.requireReview = requireReview

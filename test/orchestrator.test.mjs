@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -55,6 +55,28 @@ assert.deepEqual(rootInject, [])
   // Invalid JSON fails safely
   const badRes = parseReviewVerdict('Looks good to me!')
   assert.equal(badRes.ok, false)
+
+  // A fenced JSON whose problem text itself contains a fenced code block must
+  // parse on the first try instead of failing and paying a JSON repair call.
+  const nestedFence = parseReviewVerdict('```json\n' + JSON.stringify({
+    verdict: 'pass_with_notes',
+    summary: 'Mostly fine',
+    findings: [{ severity: 'minor', problem: 'Use ```js\nreturn 1\n``` here' }],
+  }) + '\n```')
+  assert.equal(nestedFence.ok, true)
+  assert.ok(nestedFence.findings[0].problem.includes('return 1'))
+
+  // requirementChecks[].status === 'missing' locks the gate even when the model
+  // claims pass/pass_with_notes and forgot to add a blocker/major finding.
+  const missingGate = parseReviewVerdict(JSON.stringify({
+    verdict: 'pass_with_notes',
+    summary: 'Almost done',
+    requirementChecks: [{ requirement: 'Add a unit test', status: 'missing', evidence: 'no test output' }],
+    findings: [],
+  }))
+  assert.equal(missingGate.ok, true)
+  assert.equal(missingGate.verdict, 'fail')
+  assert.ok(missingGate.findings.some(f => f.severity === 'major' && f.problem.includes('Add a unit test')))
 }
 
 // 1. Setup mocked Host ctx
@@ -65,6 +87,8 @@ let mockSupportsImages = false
 let nextLlmResponse = '**Goal & Constraints**\nBuild retry.\n\n**Execution Plan**\n1. Edit upload.ts\n2. Run tests'
 let lastStreamOptions
 let streamDelayMs = 0
+let streamHook
+const streamSessions = []
 const responseQueue = []
 
 const ctx = {
@@ -130,6 +154,12 @@ ctx.llm = {
     inputModalities: mockSupportsImages ? ['text', 'image'] : ['text'],
     stream: async function* (options) {
       lastStreamOptions = options
+      streamSessions.push(options.sessionId)
+      if (typeof streamHook === 'function') {
+        const hook = streamHook
+        streamHook = undefined
+        await hook(options)
+      }
       if (streamDelayMs > 0) {
         await new Promise((resolve, reject) => {
           const timer = setTimeout(resolve, streamDelayMs)
@@ -451,6 +481,45 @@ await tools.get('orchestrator_review').execute({ summary: 'stage', verification:
 const unbornBody = lastStreamOptions.messages[0].content[0].text
 assert.ok(unbornBody.includes('STAGED_MARKER'), 'staged content of an unborn repository is sent')
 
+// 15b. v0.6.4 #7: in an unborn repository one file can be staged and then
+// modified again, so its diff appears twice. Both halves must be kept, or the
+// next incremental review compares against the wrong baseline and misses the
+// working-tree change.
+const unbornBothDir = mkdtempSync(join(tmpdir(), 'orch-unborn-both-'))
+execFileSync('git', ['init'], { cwd: unbornBothDir })
+writeFileSync(join(unbornBothDir, 'both.js'), 'export const STAGED_HALF = "v1"\n', 'utf8')
+execFileSync('git', ['add', '.'], { cwd: unbornBothDir })
+writeFileSync(join(unbornBothDir, 'both.js'), 'export const WORK_HALF = "v2"\n', 'utf8')
+const unbornBothAgent = {
+  id: 'session-unborn-both',
+  steered: [],
+  steer(message) { this.steered.push(message) },
+  session: {
+    header: { id: 'session-unborn-both', cwd: unbornBothDir },
+    deriveMessages: () => [{ role: 'user', content: [{ type: 'text', text: 'First commit with both halves' }] }],
+  },
+}
+await tools.get('orchestrator_select').execute({
+  role: 'orchestrator',
+  provider: 'mock',
+  model: 'top-tier',
+  scope: 'session',
+  userNamed: true,
+}, { agent: unbornBothAgent, callId: 'unborn-both-sel' })
+nextLlmResponse = JSON.stringify({ verdict: 'pass', summary: 'Both halves reviewed.', findings: [] })
+await tools.get('orchestrator_review').execute({ summary: 'both halves', verification: 'git status' }, { agent: unbornBothAgent })
+const unbornBothBody = lastStreamOptions.messages[0].content[0].text
+assert.ok(unbornBothBody.includes('STAGED_HALF'), 'the staged half of the same file is sent')
+assert.ok(unbornBothBody.includes('WORK_HALF'), 'the working half of the same file is sent')
+
+// Only the working tree changes; the staged content stays byte-identical.
+writeFileSync(join(unbornBothDir, 'both.js'), 'export const WORK_HALF = "v3"\n', 'utf8')
+nextLlmResponse = JSON.stringify({ verdict: 'pass', summary: 'Working change reviewed.', findings: [] })
+await tools.get('orchestrator_review').execute({ summary: 'working change', verification: 'git status' }, { agent: unbornBothAgent })
+const unbornBothSecond = lastStreamOptions.messages.at(-1).content[0].text
+assert.ok(unbornBothSecond.includes('since the previous review round'), 'the second review is incremental')
+assert.ok(unbornBothSecond.includes('WORK_HALF = "v3"'), 'the changed working half is detected after staging the same file')
+
 // 16. Screenshots become real image attachments; unsafe paths degrade to a note
 writeFileSync(join(repoDir, 'shot.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d]))
 nextLlmResponse = JSON.stringify({ verdict: 'pass', summary: 'Visual review done.', findings: [] })
@@ -467,6 +536,22 @@ assert.ok(
 const screenshotBody = screenshotContent[0].text
 assert.ok(screenshotBody.includes('Attached 1 screenshot image(s)'))
 assert.ok(screenshotBody.includes('outside the working directory'))
+
+// 16b. v0.6.4 #9: a symlink inside the workspace that points at an image
+// outside it must not bypass the directory boundary.
+const outsideShotDir = mkdtempSync(join(tmpdir(), 'orch-outside-shot-'))
+writeFileSync(join(outsideShotDir, 'external.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 9, 8, 7]))
+symlinkSync(join(outsideShotDir, 'external.png'), join(repoDir, 'linked-shot.png'))
+nextLlmResponse = JSON.stringify({ verdict: 'pass', summary: 'Symlink refused.', findings: [] })
+await tools.get('orchestrator_review').execute({
+  summary: 'Symlinked shot',
+  verification: 'render check',
+  screenshots: ['linked-shot.png'],
+}, { agent })
+const symlinkReview = lastStreamOptions.messages.at(-1)
+const symlinkText = symlinkReview.content[0].text
+assert.ok(symlinkText.includes('linked-shot.png (outside the working directory)'), 'a symlink escaping the workspace is refused')
+assert.equal(symlinkReview.content.some(part => part.type === 'image'), false, 'no image from outside the workspace is attached')
 
 // 17. A new user message resets the per-turn review budget
 const turnMessages = [{ role: 'user', content: [{ type: 'text', text: 'First task' }] }]
@@ -664,18 +749,22 @@ const repaired = await tools.get('orchestrator_review').execute(
 assert.equal(repaired.verdict, 'pass')
 assert.equal(repaired.summary, 'Repaired verdict.')
 assert.ok(repaired.note.includes('malformed'), 'the repair is disclosed in the result')
+assert.equal(repaired.usage, '600 in / 120 out (33% cached)', 'the usage line includes the repair call overhead')
 const repairBody = lastStreamOptions.messages[0].content[0].text
 assert.ok(repairBody.includes('draft review output to convert'), 'the repair sends the draft excerpt')
 assert.ok(!repairBody.includes('repository evidence'), 'the repair does not replay the diff')
 assert.equal(lastStreamOptions.sessionId, 'session-repair#orch-r1-repair-1', 'repair uses an isolated sessionId')
 
 // A repair that also fails still locks the gate.
+const sessionsBeforeFailedRepair = streamSessions.length
 responseQueue.push('still not json', 'no json here either')
 const unrepaired = await tools.get('orchestrator_review').execute(
   { summary: 'repair fails', verification: 'none' },
   { agent: repairAgent },
 )
 assert.equal(unrepaired.verdict, 'fail')
+assert.equal(streamSessions[sessionsBeforeFailedRepair], 'session-repair#orch-r1-e1',
+  'a recovered reply moves the next round to a clean review session')
 
 // 22. The preset restates Standard's complete inventory, so an accidental edit to
 // that list is a behaviour change: the snapshot in test/standard-plugins.json is
@@ -1788,6 +1877,376 @@ assert.ok(
     { requirement: 'b', status: 'missing', evidence: 'y' },
   ]).satisfied, 1)
   assert.ok(verdicts.ORCHESTRATOR_REVIEW_PROMPT.includes('FINAL QUALITY GATE'))
+
+  // v0.6.4 #2: `..foo.js` is a legal filename, not a path escaping the base.
+  assert.equal(evidence.isInsideRelative('..foo.js'), true)
+  assert.equal(evidence.isInsideRelative('src/..foo.js'), true)
+  assert.equal(evidence.isInsideRelative('../escape.js'), false)
+  assert.equal(evidence.isInsideRelative('..\\escape.js'), false, 'a Windows-style escape is rejected on any host')
+  assert.equal(evidence.isInsideRelative('..'), false)
+
+  // `git rev-parse --show-toplevel` returns a canonical path; a symlinked cwd
+  // must still normalize to a repository-relative path (including new files).
+  const canonicalRoot = mkdtempSync(join(tmpdir(), 'orch-canonical-'))
+  mkdirSync(join(canonicalRoot, 'packages/web/src'), { recursive: true })
+  const linkParent = mkdtempSync(join(tmpdir(), 'orch-link-'))
+  const linkedCwd = join(linkParent, 'web-link')
+  symlinkSync(join(canonicalRoot, 'packages/web'), linkedCwd)
+  assert.equal(
+    evidence.repoRelativePath(linkedCwd, canonicalRoot, 'src/app.js'),
+    'packages/web/src/app.js',
+    'a symlinked cwd still resolves against the canonical repository root',
+  )
+  assert.equal(
+    evidence.repoRelativePath(linkedCwd, canonicalRoot, 'src/not-written-yet.js'),
+    'packages/web/src/not-written-yet.js',
+    'a file that does not exist yet is normalized through its canonical parent',
+  )
+}
+
+// 40. v0.6.4 #2: git paths are resolved against the repository root, so a
+// session started in a monorepo subdirectory still sees its untracked files.
+{
+  const monoRepo = mkdtempSync(join(tmpdir(), 'orch-mono-'))
+  execFileSync('git', ['init'], { cwd: monoRepo })
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: monoRepo })
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: monoRepo })
+  mkdirSync(join(monoRepo, 'packages/web/src'), { recursive: true })
+  writeFileSync(join(monoRepo, 'packages/web/src/app.js'), 'export const MONO_TRACKED = 1\n', 'utf8')
+  execFileSync('git', ['add', '.'], { cwd: monoRepo })
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: monoRepo })
+
+  const webDir = join(monoRepo, 'packages/web')
+  writeFileSync(join(webDir, 'src/app.js'), 'export const MONO_TRACKED = 2\n', 'utf8')
+  writeFileSync(join(webDir, 'src/new-file.js'), 'export const MONO_UNTRACKED = 3\n', 'utf8')
+  writeFileSync(join(webDir, '..foo.js'), 'export const MONO_DOTS_NAME = 4\n', 'utf8')
+
+  const monoAgent = {
+    id: 'session-mono',
+    steered: [],
+    steer(message) { this.steered.push(message) },
+    session: {
+      header: { id: 'session-mono', cwd: webDir },
+      deriveMessages: () => [{ role: 'user', content: [{ type: 'text', text: 'Update the web package' }] }],
+    },
+  }
+  await tools.get('orchestrator_select').execute({
+    role: 'orchestrator', provider: 'mock', model: 'top-tier', scope: 'session', userNamed: true,
+  }, { agent: monoAgent, callId: 'mono-sel' })
+  nextLlmResponse = JSON.stringify({ verdict: 'pass', summary: 'Monorepo reviewed.', findings: [] })
+  await tools.get('orchestrator_review').execute({ summary: 'monorepo', verification: 'git status' }, { agent: monoAgent })
+  const monoBody = lastStreamOptions.messages[0].content[0].text
+  assert.ok(monoBody.includes('MONO_UNTRACKED'), 'an untracked file in a monorepo subdirectory is read')
+  assert.ok(monoBody.includes('MONO_DOTS_NAME'), 'a legal ..foo name inside the repo is not rejected')
+  assert.ok(monoBody.includes('MONO_TRACKED = 2'), 'a tracked change in a monorepo subdirectory is sent')
+  assert.ok(monoBody.includes('packages/web/src/app.js'), 'changed paths stay repo-relative')
+
+  // Rewriting an already-untracked file in the subdirectory must flip the
+  // fingerprint; joining cwd + repo-relative path silently hashed :missing.
+  await runToolExec({ agent: monoAgent, name: 'bash' }, async () => {
+    writeFileSync(join(webDir, 'src/new-file.js'), 'export const MONO_UNTRACKED = 5\n', 'utf8')
+    return { isError: false }
+  })
+  await runTurnStopping({ agent: monoAgent, turn: 1 })
+  assert.equal(monoAgent.steered.length, 1, 'a rewritten untracked subdirectory file is detected')
+}
+
+// 41. v0.6.4 #1: a conversation that never picked its own model is frozen the
+// first time it actually runs through the Orchestrator, so a default promoted
+// elsewhere cannot silently re-point it later.
+{
+  const { freshStore, resolveEffectiveConfig, writeOrchestratorPreference } = await import('../state.js')
+  const inheritedAgent = {
+    id: 'session-inherit-probe',
+    steered: [],
+    steer() {},
+    session: {
+      header: { id: 'session-inherit-probe', cwd: repoDir },
+      deriveMessages: () => [{ role: 'user', content: [{ type: 'text', text: 'Inherit the default' }] }],
+    },
+  }
+  const inheritedBefore = resolveEffectiveConfig(freshStore(), 'session-inherit-probe')
+  assert.equal(inheritedBefore.selectionScope, 'global', 'the probe starts on the global default')
+  await tools.get('orchestrator_models').execute({}, { agent: inheritedAgent })
+  const pinnedEntry = freshStore().sessions['session-inherit-probe']
+  assert.ok(pinnedEntry, 'the first Orchestrator call creates a session entry')
+  assert.equal(pinnedEntry.selection.model, inheritedBefore.selection.model)
+  assert.equal(pinnedEntry.executorSelection.model, 'fast-exec', 'the inherited Executor default is frozen too')
+  assert.equal(typeof pinnedEntry.pinnedAt, 'number', 'the frozen entry records pinnedAt')
+
+  writeOrchestratorPreference({
+    scope: 'session',
+    sessionId: 'session-inherit-promoter',
+    hasSelection: true,
+    alsoSetDefault: true,
+    selection: { provider: 'mock', model: 'promoted-probe' },
+  })
+  assert.equal(
+    resolveEffectiveConfig(freshStore(), 'session-inherit-probe').selection.model,
+    inheritedBefore.selection.model,
+    'the in-flight conversation keeps the model it was actually using',
+  )
+  assert.equal(
+    resolveEffectiveConfig(freshStore(), 'session-inherit-new').selection.model,
+    'promoted-probe',
+    'a conversation started afterwards inherits the new default',
+  )
+}
+
+// 42. v0.6.4 #4: read-only extension tools and a read-only subagent/workflow
+// call keep the gate clean; an unknown tool that actually changes a file dirties it.
+{
+  const extRepo = mkdtempSync(join(tmpdir(), 'orch-ext-tools-'))
+  execFileSync('git', ['init'], { cwd: extRepo })
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: extRepo })
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: extRepo })
+  writeFileSync(join(extRepo, 'base.js'), 'export const BASE = 1\n', 'utf8')
+  execFileSync('git', ['add', '.'], { cwd: extRepo })
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: extRepo })
+
+  const extAgent = {
+    id: 'session-ext-tools',
+    steered: [],
+    steer(message) { this.steered.push(message) },
+    session: {
+      header: { id: 'session-ext-tools', cwd: extRepo },
+      deriveMessages: () => [{ role: 'user', content: [{ type: 'text', text: 'Explain the code' }] }],
+    },
+  }
+  await tools.get('orchestrator_select').execute({
+    role: 'orchestrator', provider: 'mock', model: 'top-tier', scope: 'session', userNamed: true,
+  }, { agent: extAgent, callId: 'ext-sel' })
+
+  await runToolExec({ agent: extAgent, name: 'present' }, async () => ({ isError: false }))
+  await runTurnStopping({ agent: extAgent, turn: 1 })
+  assert.equal(extAgent.steered.length, 0, 'a read-only host tool does not dirty the workspace')
+  assert.notEqual(getSessionOrchestration('session-ext-tools')?.reviewGate, 'needs_review')
+
+  await runToolExec({ agent: extAgent, name: 'mcp__demo__inspect' }, async () => ({ isError: false }))
+  await runTurnStopping({ agent: extAgent, turn: 1 })
+  assert.equal(extAgent.steered.length, 0, 'an unknown tool that changes nothing does not dirty the workspace')
+  assert.notEqual(getSessionOrchestration('session-ext-tools')?.reviewGate, 'needs_review')
+
+  await runToolExec({ agent: extAgent, name: 'mcp__demo__mutate' }, async () => {
+    writeFileSync(join(extRepo, 'mcp-output.txt'), 'written by an unknown tool\n', 'utf8')
+    return { isError: false }
+  })
+  assert.equal(getSessionOrchestration('session-ext-tools')?.reviewGate, 'needs_review',
+    'an unknown tool that writes a file flips the gate')
+  await runTurnStopping({ agent: extAgent, turn: 1 })
+  assert.equal(extAgent.steered.length, 1, 'the changed workspace is reported before delivery')
+}
+
+// 43. v0.6.4 #3: hitting maxReviewRounds releases the gate as its own
+// 'exhausted' state, and a new user turn resets it to 'clean'.
+{
+  const exhaustedRepo = mkdtempSync(join(tmpdir(), 'orch-exhausted-'))
+  execFileSync('git', ['init'], { cwd: exhaustedRepo })
+  const exhaustedMessages = [{ role: 'user', content: [{ type: 'text', text: 'Keep trying' }] }]
+  const exhaustedAgent = {
+    id: 'session-exhausted',
+    steered: [],
+    steer(message) { this.steered.push(message) },
+    session: {
+      header: { id: 'session-exhausted', cwd: exhaustedRepo },
+      deriveMessages: () => exhaustedMessages,
+    },
+  }
+  await tools.get('orchestrator_select').execute({
+    role: 'orchestrator', provider: 'mock', model: 'top-tier', scope: 'session', userNamed: true,
+  }, { agent: exhaustedAgent, callId: 'exhausted-sel' })
+  const failResponse = JSON.stringify({
+    verdict: 'fail',
+    summary: 'Still broken',
+    findings: [{ severity: 'major', problem: 'Unresolved issue' }],
+  })
+  for (let round = 1; round <= 3; round += 1) {
+    nextLlmResponse = failResponse
+    await tools.get('orchestrator_review').execute({ summary: `round ${round}`, verification: 'none' }, { agent: exhaustedAgent })
+    await runTurnStopping({ agent: exhaustedAgent, turn: 1 })
+  }
+  assert.equal(getSessionOrchestration('session-exhausted')?.reviewGate, 'exhausted',
+    'the retry cap is published as its own exhausted state')
+  assert.ok(exhaustedAgent.steered.at(-1).content[0].text.includes('failed 3 times in a row'))
+
+  exhaustedMessages.push({ role: 'user', content: [{ type: 'text', text: 'New instruction' }] })
+  await runTurnStopping({ agent: exhaustedAgent, turn: 2 })
+  assert.equal(getSessionOrchestration('session-exhausted')?.reviewGate, 'clean',
+    'a new user turn resets the released gate')
+  assert.equal(exhaustedAgent.steered.length, 3, 'the reset turn does not steer again')
+}
+
+// 44. v0.6.4 #5: an edit that lands while the review is in flight cannot be
+// unlocked by the stale pass that only saw the previous bytes.
+{
+  const staleRepo = mkdtempSync(join(tmpdir(), 'orch-stale-'))
+  execFileSync('git', ['init'], { cwd: staleRepo })
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: staleRepo })
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: staleRepo })
+  writeFileSync(join(staleRepo, 'app.js'), 'export const V = 1\n', 'utf8')
+  execFileSync('git', ['add', '.'], { cwd: staleRepo })
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: staleRepo })
+
+  const staleAgent = {
+    id: 'session-stale-review',
+    steered: [],
+    steer(message) { this.steered.push(message) },
+    session: {
+      header: { id: 'session-stale-review', cwd: staleRepo },
+      deriveMessages: () => [{ role: 'user', content: [{ type: 'text', text: 'Ship it' }] }],
+    },
+  }
+  await tools.get('orchestrator_select').execute({
+    role: 'orchestrator', provider: 'mock', model: 'top-tier', scope: 'session', userNamed: true,
+  }, { agent: staleAgent, callId: 'stale-sel' })
+  await runToolExec({ agent: staleAgent, name: 'edit', args: { file_path: 'app.js' } }, async () => {
+    writeFileSync(join(staleRepo, 'app.js'), 'export const V = 2\n', 'utf8')
+    return { isError: false }
+  })
+
+  let editedDuringReview = false
+  streamHook = async () => {
+    await runToolExec({ agent: staleAgent, name: 'edit', args: { file_path: 'app.js' } }, async () => {
+      writeFileSync(join(staleRepo, 'app.js'), 'export const V = 3 // MID_REVIEW_EDIT\n', 'utf8')
+      return { isError: false }
+    })
+    editedDuringReview = true
+  }
+  nextLlmResponse = JSON.stringify({ verdict: 'pass', summary: 'Looks good.', findings: [] })
+  const staleReview = await tools.get('orchestrator_review').execute({ summary: 'v2', verification: 'ok' }, { agent: staleAgent })
+  assert.equal(editedDuringReview, true)
+  assert.equal(staleReview.verdict, 'pass')
+  assert.ok(staleReview.note.includes('changed while this review was running'), 'the stale pass is disclosed')
+  assert.equal(getSessionOrchestration('session-stale-review')?.reviewGate, 'needs_review',
+    'a stale pass does not unlock the gate')
+  await runTurnStopping({ agent: staleAgent, turn: 1 })
+  assert.equal(staleAgent.steered.length, 1, 'the unreviewed edit is reported before delivery')
+
+  nextLlmResponse = JSON.stringify({ verdict: 'pass', summary: 'Now reviewed.', findings: [] })
+  await tools.get('orchestrator_review').execute({ summary: 'v3', verification: 'ok' }, { agent: staleAgent })
+  const staleFollowUp = lastStreamOptions.messages.at(-1).content[0].text
+  assert.ok(staleFollowUp.includes('MID_REVIEW_EDIT'), 'the next review sends the change made during the previous one')
+  assert.equal(getSessionOrchestration('session-stale-review')?.reviewGate, 'passed')
+}
+
+// 45. v0.6.4 #8: a single-turn re-review re-sends the diff of files referenced
+// by unresolved findings (and of focus areas) even when their bytes did not
+// change since the previous round.
+{
+  const noThreadTools = new Map()
+  const noThreadCalls = []
+  const noThreadLlm = {
+    listProviders: () => [{ id: 'mock', name: 'Mock' }],
+    listModels: async () => [{ id: 'single-turn', name: 'SingleTurn' }],
+    resolveModelInfo: async () => ({
+      provider: 'mock',
+      id: 'single-turn',
+      name: 'SingleTurn',
+      context: { contextWindow: 64000 },
+      inputModalities: ['text'],
+    }),
+    prepareCall: async (config) => ({
+      config,
+      context: { contextWindow: 64000 },
+      inputModalities: ['text'],
+      stream: async function* (options) {
+        noThreadCalls.push(structuredClone(options.messages))
+        const reply = noThreadCalls.length === 1
+          ? {
+              verdict: 'fail',
+              summary: 'Main still needs work',
+              findings: [{ severity: 'major', file: 'main.js', problem: 'MAIN_FINDING_OPEN' }],
+            }
+          : { verdict: 'pass', summary: 'Both re-checked', findings: [] }
+        yield { type: 'text-delta', index: 0, text: JSON.stringify(reply) }
+        yield { type: 'usage', usage: { inputTokens: 500, outputTokens: 40, cacheReadTokens: 0 } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      },
+    }),
+  }
+  const noThreadCtx = {
+    tools: { register: def => noThreadTools.set(def.name, def) },
+    get(name) {
+      if (name === 'systemPrompt') return { section: () => () => {} }
+      if (name === 'llm') return noThreadLlm
+      return undefined
+    },
+    effect(fn) { fn(); return () => {} },
+    inject(deps, fn) { if (deps.includes('tools')) fn(noThreadCtx) },
+    on() { return () => {} },
+  }
+  apply(noThreadCtx, { reviewThread: 'off', diffMaxChars: 4000 })
+  const singleTurnRepo = mkdtempSync(join(tmpdir(), 'orch-single-turn-'))
+  execFileSync('git', ['init'], { cwd: singleTurnRepo })
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: singleTurnRepo })
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: singleTurnRepo })
+  writeFileSync(join(singleTurnRepo, 'main.js'), 'export const MAIN = 1\n', 'utf8')
+  writeFileSync(join(singleTurnRepo, 'other.js'), 'export const OTHER = 1\n', 'utf8')
+  execFileSync('git', ['add', '.'], { cwd: singleTurnRepo })
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: singleTurnRepo })
+  writeFileSync(join(singleTurnRepo, 'main.js'), 'export const MAIN = 2 // MAIN_STILL_OPEN\n', 'utf8')
+  writeFileSync(join(singleTurnRepo, 'other.js'), 'export const OTHER = 2 // FOCUS_RECHECK\n', 'utf8')
+  const singleTurnAgent = {
+    id: 'session-single-turn',
+    steered: [],
+    steer() {},
+    session: {
+      header: { id: 'session-single-turn', cwd: singleTurnRepo },
+      deriveMessages: () => [{ role: 'user', content: [{ type: 'text', text: 'Fix main and other' }] }],
+    },
+  }
+  await noThreadTools.get('orchestrator_select').execute({
+    role: 'orchestrator', provider: 'mock', model: 'single-turn', scope: 'session', userNamed: true,
+  }, { agent: singleTurnAgent, callId: 'single-turn-sel' })
+  await noThreadTools.get('orchestrator_review').execute({ summary: 'r1', verification: 'none' }, { agent: singleTurnAgent })
+  await noThreadTools.get('orchestrator_review').execute({
+    summary: 'r2',
+    verification: 'none',
+    focus: ['other.js'],
+  }, { agent: singleTurnAgent })
+  assert.equal(noThreadCalls[1].length, 1, 'the second round is a fresh single-turn prompt')
+  const singleTurnSecond = noThreadCalls[1][0].content[0].text
+  assert.ok(!singleTurnSecond.includes('byte-identical'), 'the re-review does not skip the diff')
+  assert.ok(singleTurnSecond.includes('MAIN_STILL_OPEN'),
+    'the file behind an unresolved major finding is sent even though its bytes did not change')
+  assert.ok(singleTurnSecond.includes('FOCUS_RECHECK'),
+    'a focus area is sent even though its bytes did not change')
+}
+
+// 46. v0.6.4 #1: the entry created for a live inheriting conversation must
+// survive `saveStore`'s 200-session pruning — otherwise the very save that
+// freezes it evicts it and the conversation is re-pointed after all.
+{
+  const { loadStore, saveStore, writeOrchestratorPreference } = await import('../state.js')
+  const seededAt = Date.now() - 60_000
+  const bulkStore = {
+    selection: { provider: 'mock', model: 'base-default' },
+    sessions: {},
+  }
+  for (let index = 0; index < 200; index += 1) {
+    bulkStore.sessions[`bulk-session-${index}`] = {
+      selection: { provider: 'mock', model: `bulk-${index}` },
+      updatedAt: seededAt + index,
+    }
+  }
+  saveStore(bulkStore)
+
+  writeOrchestratorPreference({
+    scope: 'session',
+    sessionId: 'bulk-promoter',
+    hasSelection: true,
+    alsoSetDefault: true,
+    selection: { provider: 'mock', model: 'new-default' },
+    activeSessionIds: ['bulk-live-inheriting'],
+  })
+
+  const capped = loadStore()
+  const frozen = capped.sessions['bulk-live-inheriting']
+  assert.ok(frozen, 'the frozen live session survives pruning at the 200-entry cap')
+  assert.equal(frozen.selection.model, 'base-default', 'it keeps the model it was inheriting')
+  assert.equal(typeof frozen.pinnedAt, 'number')
+  assert.equal(capped.sessions['bulk-promoter'].selection.model, 'new-default', 'the promoter entry is kept')
+  assert.equal(capped.selection.model, 'new-default')
 }
 
 console.log('orchestrator-mode tests passed')

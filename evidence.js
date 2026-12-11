@@ -10,8 +10,8 @@
  * @module dsh-orchestrator-mode/evidence
  */
 
-import { readFileSync, statSync } from 'node:fs'
-import { join } from 'node:path'
+import { readFileSync, realpathSync, statSync } from 'node:fs'
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 
 export const UNTRACKED_MAX_FILES = 12
 export const UNTRACKED_FILE_MAX_BYTES = 24 * 1024
@@ -24,6 +24,69 @@ export const BINARY_FILE_RE = /\.(?:png|jpe?g|gif|webp|ico|bmp|tiff?|psd|pdf|zip
 
 export const LOW_PRIORITY_DIFF_RE = /(?:^|\/)(?:package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|Cargo\.lock|poetry\.lock|Gemfile\.lock|composer\.lock|go\.sum)$|\.(?:min\.js|min\.css|map|snap)$/i
 export const UNTRACKED_NOISE_RE = /(?:^|\/)(?:\.git|\.idea|\.vscode|\.DS_Store|node_modules|coverage|\.nyc_output|dist|build|out|target|__pycache__|\.pytest_cache|\.mypy_cache|\.ruff_cache|\.turbo|\.parcel-cache|\.next|\.nuxt)(?:\/|$)/i
+
+/**
+ * Whether a `path.relative(base, target)` result stays inside `base`.
+ *
+ * A plain `startsWith('..')` also rejects legitimate names such as `..foo.js`,
+ * and an empty result only happens when the target *is* the base directory.
+ */
+export function isInsideRelative(rel) {
+  if (typeof rel !== 'string' || rel.length === 0) return false
+  if (isAbsolute(rel)) return false
+  // Check both separators: the host may be POSIX while a tool supplied a
+  // Windows-style path (or vice versa).
+  return rel !== '..' && !rel.startsWith('../') && !rel.startsWith('..\\')
+}
+
+/**
+ * `realpathSync`, falling back to the canonical parent for a file that does not
+ * exist yet (for example a path just about to be written by the Executor).
+ */
+function canonicalPathOf(path) {
+  try {
+    return realpathSync(path)
+  } catch {
+    try {
+      return join(realpathSync(dirname(path)), basename(path))
+    } catch {
+      return path
+    }
+  }
+}
+
+/**
+ * Resolve a caller-supplied path against the session cwd, then express it
+ * relative to the repository root (the base `git status` uses).
+ *
+ * `cwd` is the resolution base because the Executor passes paths relative to
+ * what it sees, while `git status` and `git diff` always print paths relative to
+ * the repository root. Both bases are canonicalized first: `git rev-parse
+ * --show-toplevel` returns a real path, so a symlinked workspace cwd would
+ * otherwise produce `../..` and silently lose its repository-relative form.
+ */
+export function repoRelativePath(cwd, repoRoot, raw) {
+  let normalized = raw
+  if (typeof cwd === 'string' && cwd.length > 0) {
+    try {
+      const canonicalCwd = canonicalPathOf(cwd)
+      const absolute = canonicalPathOf(isAbsolute(raw) ? raw : resolve(canonicalCwd, raw))
+      const base = canonicalPathOf(
+        typeof repoRoot === 'string' && repoRoot.length > 0 ? repoRoot : canonicalCwd,
+      )
+      const rel = relative(base, absolute)
+      if (isInsideRelative(rel)) {
+        normalized = rel
+      } else {
+        const relCwd = relative(canonicalCwd, absolute)
+        if (isInsideRelative(relCwd)) normalized = relCwd
+      }
+    } catch {
+      // Keep the raw path when it cannot be resolved.
+    }
+  }
+  return normalized.replace(/\\/g, '/')
+}
 
 /** Clip a string to `limit` characters, marking how much was dropped. */
 export function clip(value, limit) {
@@ -318,14 +381,21 @@ export function readUntrackedEvidence(cwd, status, charBudget, priority) {
  * resending it only burns tokens — which matters most for providers that do
  * not reuse a conversation (and therefore never report cache hits).
  */
-export function diffEvidenceSince(previous, current, charBudget, priority) {
+export function diffEvidenceSince(previous, current, charBudget, priority, forceIncludePaths) {
   if (previous === undefined || previous === null) return undefined
+  const forced = forceIncludePaths instanceof Set ? forceIncludePaths : new Set()
   const changed = []
   const added = []
   const unchanged = []
   for (const [path, chunk] of current.chunks) {
     const before = previous.chunks.get(path)
-    if (before === chunk) unchanged.push(path)
+    if (before === chunk) {
+      // A file referenced by an unresolved finding (or a focus area) must stay
+      // visible to a fresh single-turn reviewer even when it has not changed
+      // since the previous round.
+      if (pathMatchesPriority(path, forced)) changed.push(chunk)
+      else unchanged.push(path)
+    }
     else if (before === undefined) added.push(chunk)
     else changed.push(chunk)
   }
@@ -333,8 +403,12 @@ export function diffEvidenceSince(previous, current, charBudget, priority) {
   const changedUntracked = []
   const unchangedUntracked = []
   for (const [path, block] of current.untracked) {
-    if (previous.untracked.get(path) === block) unchangedUntracked.push(path)
-    else changedUntracked.push(block)
+    if (previous.untracked.get(path) === block) {
+      if (pathMatchesPriority(path, forced)) changedUntracked.push(block)
+      else unchangedUntracked.push(path)
+    } else {
+      changedUntracked.push(block)
+    }
   }
   const removedUntracked = [...previous.untracked.keys()].filter(path => !current.untracked.has(path))
 
@@ -370,7 +444,7 @@ export function diffEvidenceSince(previous, current, charBudget, priority) {
     const untrackedBudget = Math.max(1000, charBudget - Math.min(diffText.length, charBudget))
     sections.push(
       '',
-      'New file contents changed since the previous review:',
+      'New file contents to re-check (changed, or referenced by unresolved findings):',
       '```diff',
       clip(changedUntracked.join('\n'), untrackedBudget),
       '```',
@@ -378,4 +452,3 @@ export function diffEvidenceSince(previous, current, charBudget, priority) {
   }
   return sections.join('\n')
 }
-

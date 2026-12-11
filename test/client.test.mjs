@@ -274,6 +274,25 @@ for (const text of [
   assert.ok(gatedPreviewText.includes(text), `gated preview shows ${text}`)
 }
 
+// 1f-bis. A 'clean' gate has nothing pending to show; an 'exhausted' gate is a
+// released cap and must have its own label instead of falling back to 待审查.
+const cleanGateText = JSON.stringify(renderDeep(orchestrationBody.component.preview({
+  active: true,
+  reviewGate: 'clean',
+  seats: [],
+  steps: [],
+  todos: [],
+})))
+assert.ok(!cleanGateText.includes('待审查'), 'a clean gate renders no gate chip')
+const exhaustedGateText = JSON.stringify(renderDeep(orchestrationBody.component.preview({
+  active: true,
+  reviewGate: 'exhausted',
+  seats: [],
+  steps: [],
+  todos: [],
+})))
+assert.ok(exhaustedGateText.includes('达上限放行'), 'the released retry cap has its own label')
+
 // 1g. Seats are actionable, failed steps expand, and long plans stay expandable
 const openedSettings = []
 const seatPreview = renderDeep(orchestrationBody.component.preview({

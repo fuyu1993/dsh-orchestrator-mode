@@ -73,23 +73,36 @@ export function parseReviewVerdict(rawText) {
   if (raw.length === 0) {
     return { ok: false, error: 'Orchestrator review returned an empty response.' }
   }
-  let candidate = raw
+
+  // A review JSON may itself contain triple-backtick code inside `problem` /
+  // `fix` strings. The non-greedy fence below then closes on that inner fence
+  // and yields invalid JSON, so every candidate is tried before giving up —
+  // in particular the outermost `{`…`}` slice of the raw reply.
+  const candidates = []
   const fenceMatch = raw.match(/```(?:json)?\s*([\s\S]*?)```/i)
   if (fenceMatch?.[1]) {
-    candidate = fenceMatch[1].trim()
-  } else {
-    const start = raw.indexOf('{')
-    const end = raw.lastIndexOf('}')
-    if (start >= 0 && end > start) candidate = raw.slice(start, end + 1)
+    candidates.push(fenceMatch[1].trim())
   }
+  const start = raw.indexOf('{')
+  const end = raw.lastIndexOf('}')
+  if (start >= 0 && end > start) candidates.push(raw.slice(start, end + 1))
+  candidates.push(raw)
 
   let parsed
-  try {
-    parsed = JSON.parse(candidate)
-  } catch (error) {
+  let parseError
+  for (const candidate of [...new Set(candidates)]) {
+    try {
+      parsed = JSON.parse(candidate)
+      parseError = undefined
+      break
+    } catch (error) {
+      parseError = error
+    }
+  }
+  if (parseError !== undefined) {
     return {
       ok: false,
-      error: `Orchestrator review returned invalid JSON: ${error instanceof Error ? error.message : String(error)}`,
+      error: `Orchestrator review returned invalid JSON: ${parseError instanceof Error ? parseError.message : String(parseError)}`,
       raw: clip(raw, 2000),
     }
   }
@@ -125,9 +138,13 @@ export function parseReviewVerdict(rawText) {
     : []
 
   const hasSevere = findings.some(f => f.severity === 'blocker' || f.severity === 'major')
+  // A requirement the model itself marked as missing must lock the gate even if
+  // it forgot to put the corresponding blocker/major finding in `findings`.
+  const missingChecks = requirementChecks.filter(item => item.status === 'missing')
+  const hasMissing = missingChecks.length > 0
   const rawVerdict = String(parsed.verdict ?? '').toLowerCase().trim()
   let verdict
-  if (hasSevere || rawVerdict === 'fail') {
+  if (hasSevere || hasMissing || rawVerdict === 'fail') {
     verdict = 'fail'
   } else if (findings.length > 0 || rawVerdict === 'pass_with_notes') {
     verdict = 'pass_with_notes'
@@ -138,11 +155,22 @@ export function parseReviewVerdict(rawText) {
   }
 
   if (verdict === 'fail' && !hasSevere) {
-    findings.unshift({
-      severity: 'major',
-      problem: String(parsed.summary ?? 'Orchestrator review failed without listing a specific finding.').trim(),
-      fix: 'Address the review summary feedback and run orchestrator_review again.',
-    })
+    if (hasMissing) {
+      findings.unshift({
+        severity: 'major',
+        problem: `Required check missing: ${missingChecks
+          .slice(0, 3)
+          .map(item => item.requirement.length > 0 ? item.requirement : '(unnamed requirement)')
+          .join('; ')}`,
+        fix: 'Satisfy the missing requirement(s), run the corresponding verification, and call orchestrator_review again.',
+      })
+    } else {
+      findings.unshift({
+        severity: 'major',
+        problem: String(parsed.summary ?? 'Orchestrator review failed without listing a specific finding.').trim(),
+        fix: 'Address the review summary feedback and run orchestrator_review again.',
+      })
+    }
   }
 
   return {

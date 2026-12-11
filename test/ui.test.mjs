@@ -17,6 +17,7 @@ const {
 
 const routes = new Map()
 const sessions = new Map()
+sessions.list = () => [...sessions.values()]
 sessions.set('session-blank', { header: { id: 'session-blank', agentPreset: 'orchestrator' }, snapshotEvents: () => [] })
 const activeEvents = [
   { seq: 0, time: 1000, type: 'session/created', data: {} },
@@ -225,7 +226,7 @@ const ctx = {
   effect(fn) { fn(); return () => {} },
   get(name) {
     if (name === 'webServer') return { register: (route) => { routes.set(route.path, route); return () => {} } }
-    if (name === 'sessions') return { get: (id) => sessions.get(id) }
+    if (name === 'sessions') return { get: (id) => sessions.get(id), list: () => sessions.list() }
     if (name === 'sessionProjections') {
       return {
         snapshot(session) {
@@ -738,6 +739,48 @@ assert.equal(otherSession.json.selectionScope, 'global',
   'a conversation that never picked a model still resolves to the global default')
 assert.deepEqual(otherSession.json.selection, globalBefore,
   'another conversation keeps the model it was already using')
+
+// 3c. Promoting a global default also freezes a live, non-blank conversation
+// that never wrote its own entry. It is not in `store.sessions`, so the old
+// iteration over stored entries could not see it and silently re-pointed it.
+sessions.set('session-live-inherit', {
+  header: { id: 'session-live-inherit', agentPreset: 'orchestrator' },
+  seq: 2,
+  eventAt: (index) => [
+    { seq: 0, time: 1, type: 'agent-preset/selected', data: { agentPreset: 'orchestrator' } },
+    { seq: 1, time: 2, type: 'user/message', data: { id: 'u1' } },
+  ][index],
+  snapshotEvents: () => [
+    { seq: 0, time: 1, type: 'agent-preset/selected', data: { agentPreset: 'orchestrator' } },
+    { seq: 1, time: 2, type: 'user/message', data: { id: 'u1' } },
+  ],
+})
+const promoteDefault = await call('/api/orchestrator-mode/select', request({
+  method: 'POST',
+  body: JSON.stringify({
+    sessionId: 'session-live-promoter',
+    role: 'orchestrator',
+    provider: 'mock',
+    model: 'fast-exec',
+    alsoSetDefault: true,
+  }),
+}))
+assert.equal(promoteDefault.status, 200)
+assert.equal(promoteDefault.json.globalSelection.model, 'fast-exec')
+const frozenLive = freshStore().sessions['session-live-inherit']
+assert.ok(frozenLive, 'the live inheriting conversation gets a frozen entry')
+assert.equal(frozenLive.selection.model, 'top-tier', 'it stays on the model it was already using')
+assert.equal(typeof frozenLive.pinnedAt, 'number')
+const liveState = await call('/api/orchestrator-mode/state', request({
+  url: '/api/orchestrator-mode/state?sessionId=session-live-inherit&providers=0',
+}))
+assert.equal(liveState.json.selectionScope, 'session')
+assert.equal(liveState.json.selection.model, 'top-tier')
+const newState = await call('/api/orchestrator-mode/state', request({
+  url: '/api/orchestrator-mode/state?sessionId=session-live-new&providers=0',
+}))
+assert.equal(newState.json.selectionScope, 'global')
+assert.equal(newState.json.selection.model, 'fast-exec', 'a conversation started afterwards gets the new default')
 
 // 4. Toggles
 const setFlags = await call('/api/orchestrator-mode/select', request({

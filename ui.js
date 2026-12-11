@@ -98,6 +98,40 @@ function rootSessionIdOf(ctx, session) {
 }
 
 /**
+ * Live, non-blank conversations that already run in Orchestrator mode.
+ *
+ * They may resolve their model from the global default without ever having
+ * written a `store.sessions` entry. Before a global default moves, these ids are
+ * handed to `pinSessionsToCurrentGlobal` so such a conversation is frozen at the
+ * value it is actually using instead of being silently re-pointed.
+ */
+function activeOrchestratorSessionIds(ctx) {
+  let list
+  try {
+    const sessions = ctx.get('sessions')
+    if (typeof sessions?.list !== 'function') return []
+    list = sessions.list()
+  } catch {
+    return []
+  }
+  if (!Array.isArray(list)) return []
+  const ids = []
+  for (const session of list) {
+    const header = session?.header
+    if (typeof header?.id !== 'string' || header.id.length === 0) continue
+    if (header.parentSession !== undefined) continue
+    try {
+      const { preset, isBlank } = inspectSession(session)
+      if (preset !== 'orchestrator' || isBlank === true) continue
+    } catch {
+      continue
+    }
+    ids.push(header.id)
+  }
+  return ids
+}
+
+/**
  * Fold one session event into the inspection state.
  * Shared by the cold full scan and the incremental tail scan.
  */
@@ -1396,10 +1430,12 @@ export function apply(ctx) {
 
       let store
       try {
+        const movingDefault = alsoSetDefault || requestedScope === 'global'
         store = writeOrchestratorPreference({
           scope: requestedScope,
           sessionId: rootId,
           alsoSetDefault,
+          activeSessionIds: movingDefault ? activeOrchestratorSessionIds(ctx) : undefined,
           selection,
           hasSelection,
           executorSelection,
