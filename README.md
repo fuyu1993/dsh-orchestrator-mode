@@ -11,7 +11,7 @@
 
 2. **执行器模型（检索 · 编辑 · 构建 · 测试）**
    - 负责**执行计划**：文件检索、代码编辑、构建与运行测试，建议选择速度更快、成本更低的模型。
-   - 保留标准模式的全部 23 项工具与能力，默认即当前会话的执行模型（可在右下角模型菜单「模型」行切换，或在 Orchestrator 双模型设置面板的「执行器模型」标签页一键指定并同步）。
+   - 保留标准模式（Standard 预设）的全部工具与能力：Orchestrator 预设的插件清单与当前 DSH 的 Standard 预设**逐行对齐**，默认即当前会话的执行模型（可在右下角模型菜单「模型」行切换，或在 Orchestrator 双模型设置面板的「执行器模型」标签页一键指定并同步）。
 
 ## 为什么更省 Token 且高质量？
 
@@ -70,6 +70,13 @@
 
 模型元信息（推理强度、上下文窗口、图像支持）由 `model-catalogue.js` 统一解析：60s TTL 缓存、每模型 2s 超时、最多 6 个并发，模型菜单与 `orchestrator_models` 共用同一份结果。
 
+## 兼容性
+
+- **适配 DSH `0.3.0-rc.1`**：`package.json` 的 `engines.dsh` 声明为 `^0.3.0-rc.1`，更早的 `0.2.x` 安装会拒绝加载（`tool-office` 在 `0.2.3-alpha.2` 已改名为 `tool-document`，预设清单无法同时兼容两条版本线）。
+- **与 Standard 逐行对齐**：Orchestrator 预设重述 Standard 的完整插件清单（含 `tool-cordis`、`tool-document`），在仓库中升级 DSH 后可用 `npm run compat:check` 对照本机安装自检；清单变动会被 `test/standard-plugins.json` 快照挡下。
+- **仅有的两处刻意差异**：预设末尾追加本插件的 `orchestrator` 运行时（只属于 Orchestrator 模式）；`tool-fs` 显式 `applyPatch: false`，执行器不加载 `apply_patch` 以省下工具说明的 Token，编辑统一走 `edit`。
+- **Host 侧接口**：工具注册、`systemPrompt.section`、`llm.prepareCall`、`sessions`/`attachments`/`subagents` 服务与 `tools/execute`、`agent/pre-step`、`agent/turn-stopping`、`agent/inbox/inserted` 事件均按 `0.3.0-rc.1` 的签名工作；`tools/execute` 同时读取新字段 `arguments` 与旧字段 `args`。
+
 ## 文档
 
 - **[使用手册（中文）](docs/使用手册.md)**：安装、首次配置、界面导览、质量闸门与常见问题，面向日常使用者。
@@ -80,9 +87,8 @@
 ## 验证
 
 ```bash
-node test/orchestrator.test.mjs
-node test/ui.test.mjs
-node test/client.test.mjs
+npm test                 # 单元与契约测试
+npm run compat:check     # 对照本机安装的 DSH 自检预设清单与 engines.dsh
 ```
 
 ## License

@@ -335,12 +335,14 @@ assert.ok(decideOut.decision.includes('Keep named export'))
 const runToolExec = handlers.get('tools/execute')[0]
 const runTurnStopping = handlers.get('agent/turn-stopping')[0]
 
-await runToolExec({ agent, name: 'bash', args: {} }, async () => ({ isError: false }))
+await runToolExec({ agent, name: 'bash', arguments: {} }, async () => ({ isError: false }))
 await runTurnStopping({ agent, turn: 1 })
 assert.equal(agent.steered.length, 0)
 
 // 7. File mutation marks workspace dirty -> turn-stopping steers with plugin:orchestrator-mode notice
 writeFileSync(join(repoDir, 'app.js'), 'export const add = (a, b) => a + b\nexport const subtract = (a, b) => a - b\n', 'utf8')
+// A 0.2.x execution object still carries `args`; 0.3 renamed the field to
+// `arguments`. Both must record the touched file, so this legacy shape stays.
 await runToolExec({ agent, name: 'edit', args: {} }, async () => ({ isError: false }))
 await runTurnStopping({ agent, turn: 1 })
 assert.equal(agent.steered.length, 1)
@@ -691,7 +693,7 @@ assert.ok(!focusBody.includes('A'.repeat(200)), 'an unrelated pre-existing chang
 writeFileSync(join(budgetRepo, 'aaa-unrelated.js'), `// ${'A'.repeat(4000)}\nexport const BASE_A = 3\n`, 'utf8')
 writeFileSync(join(budgetRepo, 'zzz-touched.js'), `// ${'Z'.repeat(1500)}\nexport const TOUCHED_MARKER = 3\n`, 'utf8')
 await runToolExec(
-  { agent: budgetAgent, name: 'edit', args: { file_path: 'zzz-touched.js' } },
+  { agent: budgetAgent, name: 'edit', arguments: { file_path: 'zzz-touched.js' } },
   async () => ({ isError: false }),
 )
 nextLlmResponse = JSON.stringify({ verdict: 'pass', summary: 'Edited file reviewed.', findings: [] })
@@ -715,7 +717,7 @@ budgetMessages.push({ role: 'user', content: [{ type: 'text', text: 'Now adjust 
 writeFileSync(join(budgetRepo, 'aaa-unrelated.js'), `// ${'A'.repeat(4000)}\nexport const BASE_A = 4\n`, 'utf8')
 writeFileSync(join(budgetRepo, 'zzz-touched.js'), `// ${'Z'.repeat(1500)}\nexport const TOUCHED_MARKER = 4\n`, 'utf8')
 await runToolExec(
-  { agent: budgetAgent, name: 'edit', args: { file_path: 'zzz-touched.js' } },
+  { agent: budgetAgent, name: 'edit', arguments: { file_path: 'zzz-touched.js' } },
   async () => ({ isError: false }),
 )
 nextLlmResponse = JSON.stringify({ verdict: 'pass', summary: 'Second turn reviewed.', findings: [] })
@@ -1460,7 +1462,7 @@ assert.ok(
   const planFail = await gateTools.get('orchestrator_plan').execute({ summary: 'init' }, { agent: gateAgent })
   assert.equal(planFail.unavailable, true)
   failPlan = false
-  await gExec({ agent: gateAgent, name: 'edit', args: { file_path: 'app.js' } }, async () => ({ isError: false }))
+  await gExec({ agent: gateAgent, name: 'edit', arguments: { file_path: 'app.js' } }, async () => ({ isError: false }))
   assert.equal(getSessionOrchestration('session-gate-sync')?.reviewGate, 'needs_review', 'tools/execute syncs reviewGate immediately')
   await gStop({ agent: gateAgent, turn: 1 })
   assert.equal(gateAgent.steered.length, 1, 'early plan unavailable does not bypass turn-stopping quality gate')
@@ -1468,7 +1470,7 @@ assert.ok(
   // #7: review passes -> edit again -> reviewGate immediately flips to needs_review
   await gateTools.get('orchestrator_review').execute({ summary: 'pass', verification: 'ok' }, { agent: gateAgent })
   assert.equal(getSessionOrchestration('session-gate-sync')?.reviewGate, 'passed')
-  await gExec({ agent: gateAgent, name: 'edit', args: { file_path: 'app.js' } }, async () => ({ isError: false }))
+  await gExec({ agent: gateAgent, name: 'edit', arguments: { file_path: 'app.js' } }, async () => ({ isError: false }))
   assert.equal(getSessionOrchestration('session-gate-sync')?.reviewGate, 'needs_review')
 
   // #8: review itself unavailable allows turn-stopping to proceed, until next edit resets reviewUnavailable
@@ -1478,7 +1480,7 @@ assert.ok(
   failReview = false
   await gStop({ agent: gateAgent, turn: 1 })
   assert.equal(gateAgent.steered.length, 1, 'review unavailable allows turn-stopping to proceed')
-  await gExec({ agent: gateAgent, name: 'edit', args: { file_path: 'app.js' } }, async () => ({ isError: false }))
+  await gExec({ agent: gateAgent, name: 'edit', arguments: { file_path: 'app.js' } }, async () => ({ isError: false }))
   await gStop({ agent: gateAgent, turn: 1 })
   assert.equal(gateAgent.steered.length, 2, 'new edit resets reviewUnavailable and re-enables gate')
 }
@@ -1508,7 +1510,7 @@ assert.ok(
   }, { agent: commitAgent, callId: 'commit-sel' })
 
   // The first work tool captures HEAD, then the Executor edits and commits.
-  await runToolExec({ agent: commitAgent, name: 'edit', args: { file_path: 'base.js' } }, async () => {
+  await runToolExec({ agent: commitAgent, name: 'edit', arguments: { file_path: 'base.js' } }, async () => {
     writeFileSync(join(commitRepo, 'base.js'), 'export const BASE = 2\nexport const COMMITTED_MARKER = 7\n', 'utf8')
     execFileSync('git', ['add', '.'], { cwd: commitRepo })
     execFileSync('git', ['commit', '-m', 'feat: committed work'], { cwd: commitRepo })
@@ -1541,7 +1543,7 @@ assert.ok(
   await tools.get('orchestrator_select').execute({
     role: 'orchestrator', provider: 'mock', model: 'top-tier', scope: 'session', userNamed: true,
   }, { agent: unbornTurnAgent, callId: 'ub-sel' })
-  await runToolExec({ agent: unbornTurnAgent, name: 'edit', args: { file_path: 'first.js' } }, async () => {
+  await runToolExec({ agent: unbornTurnAgent, name: 'edit', arguments: { file_path: 'first.js' } }, async () => {
     writeFileSync(join(unbornTurnDir, 'first.js'), 'export const FIRST_COMMIT_MARKER = 1\n', 'utf8')
     execFileSync('git', ['add', '.'], { cwd: unbornTurnDir })
     execFileSync('git', ['commit', '-m', 'feat: first commit'], { cwd: unbornTurnDir })
@@ -1570,7 +1572,7 @@ assert.ok(
   }, { agent: loopAgent, callId: 'loop-sel' })
 
   for (let round = 0; round < 3; round += 1) {
-    await runToolExec({ agent: loopAgent, name: 'edit', args: { file_path: 'app.js' } }, async () => ({ isError: false }))
+    await runToolExec({ agent: loopAgent, name: 'edit', arguments: { file_path: 'app.js' } }, async () => ({ isError: false }))
     await runToolExec({ agent: loopAgent, name: 'bash' }, async () => ({ isError: true }))
   }
   nextLlmResponse = 'Your test imports a stale fixture; inspect it before editing again.'
@@ -1581,7 +1583,7 @@ assert.ok(
 
   // A successful shell call resets the shell streak, so two more failures do not trigger.
   await runToolExec({ agent: loopAgent, name: 'bash' }, async () => ({ isError: false }))
-  await runToolExec({ agent: loopAgent, name: 'edit', args: { file_path: 'app.js' } }, async () => ({ isError: false }))
+  await runToolExec({ agent: loopAgent, name: 'edit', arguments: { file_path: 'app.js' } }, async () => ({ isError: false }))
   await runToolExec({ agent: loopAgent, name: 'bash' }, async () => ({ isError: true }))
   nextLlmResponse = 'No concerns.'
   const quietDecision = await runPreStep({ agent: loopAgent, step: 9 }, async () => ({ kind: 'enter', messages: [] }))
@@ -2099,14 +2101,14 @@ assert.ok(
   await tools.get('orchestrator_select').execute({
     role: 'orchestrator', provider: 'mock', model: 'top-tier', scope: 'session', userNamed: true,
   }, { agent: staleAgent, callId: 'stale-sel' })
-  await runToolExec({ agent: staleAgent, name: 'edit', args: { file_path: 'app.js' } }, async () => {
+  await runToolExec({ agent: staleAgent, name: 'edit', arguments: { file_path: 'app.js' } }, async () => {
     writeFileSync(join(staleRepo, 'app.js'), 'export const V = 2\n', 'utf8')
     return { isError: false }
   })
 
   let editedDuringReview = false
   streamHook = async () => {
-    await runToolExec({ agent: staleAgent, name: 'edit', args: { file_path: 'app.js' } }, async () => {
+    await runToolExec({ agent: staleAgent, name: 'edit', arguments: { file_path: 'app.js' } }, async () => {
       writeFileSync(join(staleRepo, 'app.js'), 'export const V = 3 // MID_REVIEW_EDIT\n', 'utf8')
       return { isError: false }
     })

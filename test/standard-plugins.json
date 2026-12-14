@@ -24,8 +24,9 @@
   "@deepseek-ai/dsh-tool-ask-user",
   "@deepseek-ai/dsh-tool-todo",
   "@deepseek-ai/dsh-tool-web",
+  "@deepseek-ai/dsh-tool-cordis",
   "@deepseek-ai/dsh-tool-present",
-  "@deepseek-ai/dsh-tool-office",
+  "@deepseek-ai/dsh-tool-document",
   "@deepseek-ai/dsh-plugin-manager/tools",
   "@deepseek-ai/dsh-plugin-market/tools"
 ]

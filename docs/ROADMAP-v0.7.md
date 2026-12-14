@@ -1,13 +1,15 @@
-# @fuyu1993/dsh-orchestrator-mode 优化与功能规划清单（v0.6.4 – v0.7.1）
+# @fuyu1993/dsh-orchestrator-mode 优化与功能规划清单（v0.6.4 – v0.7.2）
 
 > 基线版本：`v0.6.3`（commit `38e1d51`）  
 > 整理日期：2026-12-11  
 > 涵盖模块：`index.js`、`ui.js`、`client.js`、`state.js`、`evidence.js`、`review-verdict.js`、`model-catalogue.js`、`cordis.patch.yml`  
 > 前序已完成清单：[OPTIMIZATION.md](./OPTIMIZATION.md)（`v0.2.0` → `v0.3.0`，13 项已落地）、[ROADMAP-v0.6.md](./ROADMAP-v0.6.md)（`v0.5.1` → `v0.6.1`，18 项已落地）
 
-本文档为 `v0.6.3` 之后的迭代规划清单，按「边界 Bug 止血 → 性能与交互打磨 → 核心能力增强 → 调度与易用性进阶」划分为 `v0.6.4`、`v0.6.5`、`v0.7.0`、`v0.7.1` 四个批次，共 20 项可执行条目。
+本文档为 `v0.6.3` 之后的迭代规划清单，按「边界 Bug 止血 → 性能与交互打磨 → 核心能力增强 → 调度与易用性进阶」划分为 `v0.6.4`（已完成）与 `v0.6.6`、`v0.7.1`、`v0.7.2` 三个待排批次，共 20 项可执行条目。
 
-> **实现状态**：`v0.6.4` 已完成（`9 / 20` 已完成），下一批 `v0.6.5` 待排期。
+> **实现状态**：`v0.6.4` 已完成（`9 / 20` 已完成），下一批 `v0.6.6` 待排期。
+>
+> **版本让位**：`v0.6.5` 已用于「适配 DSH 0.3.0-rc.1」的兼容发布，本清单原计划的三个批次整体后移一位（原 `v0.6.5` → `v0.6.6`、原 `v0.7.0` → `v0.7.1`、原 `v0.7.1` → `v0.7.2`）。
 
 ---
 
@@ -24,17 +26,17 @@
 | `v0.6.4` | P1 | `[x]` | 7 | 修复 `unborn` 仓库同文件同时暂存与修改时的 `chunks` 覆盖 | `index.js` | 保证首个提交前多轮增量复核基线准确 |
 | `v0.6.4` | P1 | `[x]` | 8 | 收口单轮重置证据补盲与 JSON 修复后的用量/`replayState` 一致性 | `index.js`, `evidence.js`, `docs/DETAIL.md` | 避免新审查会话盲审历史问题文件，修正修复轮统计与会话前缀 |
 | `v0.6.4` | P1 | `[x]` | 9 | 截图路径校验改用 `realpathSync` 防符号链接越界 | `index.js` | 防止工作区内 symlink 指向外部图片绕过目录边界 |
-| `v0.6.5` | P2 | `[ ]` | 10 | 偏好缓存与模型目录拉取收口（含 `orchestrator_select` 同步执行器） | `state.js`, `index.js`, `ui.js`, `model-catalogue.js` | 消除漏调 `adoptStore`、同毫秒戳碰撞与串行拉取阻塞 |
-| `v0.6.5` | P2 | `[ ]` | 11 | 消除 `/orchestration` 冗余扫描并补全重启回放精度 | `ui.js` | 复用增量 `inspectSession`，恢复多轮历史与缓存占比回放 |
-| `v0.6.5` | P2 | `[ ]` | 12 | 优化大变更下的 Diff 预算切片与省略提示 | `evidence.js` | 防止单个大 `urgent` 文件饿死其余改动，避免 stat 静默截断 |
-| `v0.6.5` | P2 | `[ ]` | 13 | 修复编排面板/Dock 状态滞留与文案文档漂移 | `client.js`, `README.md` | 补齐轮次复位、横幅自动消失、焦点循环与过期文案更新 |
-| `v0.7.0` | P1 | `[ ]` | 14 | 运行时实测验证证据交叉核验（`[runtime-observed checks]`） | `index.js` | 审查者直接看到真实命令退出码与是否 `stale`，防止漏报/虚报 |
-| `v0.7.0` | P1 | `[ ]` | 15 | 按角色拆分推理强度与轻量卡点模型 | `state.js`, `index.js`, `ui.js`, `client.js`, `cordis.patch.yml` | `decide` / `stall` 降延迟省 Token，`plan` / `review` 保持深度 |
-| `v0.7.0` | P1 | `[ ]` | 16 | 编排面板轻量控制与卡点介入历史入栏 | `state.js`, `index.js`, `ui.js`, `client.js` | 支持点停调用、重置审查会话、单次放行、查看自动纠偏轨迹 |
-| `v0.7.0` | P1 | `[ ]` | 17 | 仓库级审查规则与按需代码上下文参数 | `index.js`, `evidence.js` | 自动注入项目红线，支持 `fullDiff` 与只读 `contextFiles` 切片 |
-| `v0.7.1` | P2 | `[ ]` | 18 | 主/备 Orchestrator 模型自动降级（Fallback） | `state.js`, `index.js`, `ui.js`, `client.js` | 限流或超时时自动切备用模型，而非直接跳过规划/放行审查 |
-| `v0.7.1` | P2 | `[ ]` | 19 | 双模型搭配预设（Profiles） | `state.js`, `ui.js`, `client.js` | 一键切换常用 `Orchestrator + Executor + 推理强度` 组合 |
-| `v0.7.1` | P3 | `[ ]` | 20 | 高级参数 UI 化、缓存趋势与回合复盘导出 | `state.js`, `index.js`, `ui.js`, `client.js` | 免改 YAML 热调参数，支持 PR 摘要导出与 finding 快捷回填 |
+| `v0.6.6` | P2 | `[ ]` | 10 | 偏好缓存与模型目录拉取收口（含 `orchestrator_select` 同步执行器） | `state.js`, `index.js`, `ui.js`, `model-catalogue.js` | 消除漏调 `adoptStore`、同毫秒戳碰撞与串行拉取阻塞 |
+| `v0.6.6` | P2 | `[ ]` | 11 | 消除 `/orchestration` 冗余扫描并补全重启回放精度 | `ui.js` | 复用增量 `inspectSession`，恢复多轮历史与缓存占比回放 |
+| `v0.6.6` | P2 | `[ ]` | 12 | 优化大变更下的 Diff 预算切片与省略提示 | `evidence.js` | 防止单个大 `urgent` 文件饿死其余改动，避免 stat 静默截断 |
+| `v0.6.6` | P2 | `[ ]` | 13 | 修复编排面板/Dock 状态滞留与文案文档漂移 | `client.js`, `README.md` | 补齐轮次复位、横幅自动消失、焦点循环与过期文案更新 |
+| `v0.7.1` | P1 | `[ ]` | 14 | 运行时实测验证证据交叉核验（`[runtime-observed checks]`） | `index.js` | 审查者直接看到真实命令退出码与是否 `stale`，防止漏报/虚报 |
+| `v0.7.1` | P1 | `[ ]` | 15 | 按角色拆分推理强度与轻量卡点模型 | `state.js`, `index.js`, `ui.js`, `client.js`, `cordis.patch.yml` | `decide` / `stall` 降延迟省 Token，`plan` / `review` 保持深度 |
+| `v0.7.1` | P1 | `[ ]` | 16 | 编排面板轻量控制与卡点介入历史入栏 | `state.js`, `index.js`, `ui.js`, `client.js` | 支持点停调用、重置审查会话、单次放行、查看自动纠偏轨迹 |
+| `v0.7.1` | P1 | `[ ]` | 17 | 仓库级审查规则与按需代码上下文参数 | `index.js`, `evidence.js` | 自动注入项目红线，支持 `fullDiff` 与只读 `contextFiles` 切片 |
+| `v0.7.2` | P2 | `[ ]` | 18 | 主/备 Orchestrator 模型自动降级（Fallback） | `state.js`, `index.js`, `ui.js`, `client.js` | 限流或超时时自动切备用模型，而非直接跳过规划/放行审查 |
+| `v0.7.2` | P2 | `[ ]` | 19 | 双模型搭配预设（Profiles） | `state.js`, `ui.js`, `client.js` | 一键切换常用 `Orchestrator + Executor + 推理强度` 组合 |
+| `v0.7.2` | P3 | `[ ]` | 20 | 高级参数 UI 化、缓存趋势与回合复盘导出 | `state.js`, `index.js`, `ui.js`, `client.js` | 免改 YAML 热调参数，支持 PR 摘要导出与 finding 快捷回填 |
 
 ---
 
@@ -150,7 +152,7 @@
 
 ---
 
-## 第二批（`v0.6.5`）· P2 性能、状态一致性与交互/文案打磨
+## 第二批（`v0.6.6`）· P2 性能、状态一致性与交互/文案打磨
 
 ### 10. [ ] 偏好缓存与模型目录拉取收口（含 `orchestrator_select` 同步执行器）
 
@@ -200,7 +202,7 @@
 
 ---
 
-## 第三批（`v0.7.0`）· P1 核心功能增强
+## 第三批（`v0.7.1`）· P1 核心功能增强
 
 ### 14. [ ] 运行时实测验证证据交叉核验（`[runtime-observed checks]`）
 
@@ -257,7 +259,7 @@
 
 ---
 
-## 第四批（`v0.7.1`）· P2/P3 调度与易用性进阶
+## 第四批（`v0.7.2`）· P2/P3 调度与易用性进阶
 
 ### 18. [ ] 主/备 Orchestrator 模型自动降级（Fallback）
 

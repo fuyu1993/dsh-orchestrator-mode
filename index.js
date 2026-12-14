@@ -96,7 +96,12 @@ const SHELL_TOOLS = new Set(['bash', 'pwsh', 'terminal_send'])
 const READ_TOOLS = new Set([
   'read', 'read_image', 'grep', 'glob', 'list_files', 'web_fetch', 'web_search',
   'read_page', 'x_search', 'web_fetch_enhanced', 'web_search_enhanced',
-  'skill', 'present', 'office_read',
+  'skill', 'present',
+  // tool-document (0.2.3-alpha.2) replaced tool-office: render/convert/recalculate
+  // read their input and return content, so they never dirty the workspace. The
+  // legacy office_* names stay listed for Sessions recorded before the rename.
+  'document_render', 'document_convert', 'document_recalculate',
+  'office_render', 'office_convert', 'office_recalculate',
   'memory_search', 'memory_get', 'memory_list',
   'list_agents', 'list_subagent_models',
   'list_web_fetch_providers', 'list_web_search_providers',
@@ -2671,7 +2676,9 @@ function applyOrchestratorPreset(ctx, config = {}) {
       const repoRoot = cwd === undefined
         ? undefined
         : await resolveGitRoot(cwd, execution.signal).catch(() => undefined)
-      noteTouchedFiles(state, cwd, repoRoot, writtenPathsOf(execution.args))
+      // 0.2.3 renamed ToolExecution#args to #arguments; read both so a review
+      // keeps seeing which files the turn touched on either release line.
+      noteTouchedFiles(state, cwd, repoRoot, writtenPathsOf(execution.arguments ?? execution.args))
       markWorkspaceDirty()
       return result
     }
