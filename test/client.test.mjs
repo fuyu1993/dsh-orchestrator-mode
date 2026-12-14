@@ -343,8 +343,10 @@ assert.equal(cmd.available({ sessionId: 'sub-orch' }), false)
 assert.equal(cmd.available({ sessionId: 'std-1' }), false)
 
 const cmdOptions = await cmd.ui.options({ sessionId: 'active-orch' })
-assert.equal(cmdOptions[0].id, '__open_dialog__')
-assert.equal(cmdOptions[1].id, '__none__')
+// v0.7.0 #16: the panel entry sits above the settings entry.
+assert.equal(cmdOptions[0].id, '__open_panel__')
+assert.equal(cmdOptions[1].id, '__open_dialog__')
+assert.equal(cmdOptions[2].id, '__none__')
 assert.ok(cmdOptions.some(o => o.id === 'mock/top-tier' && o.active === true))
 
 const renderEl = (el) => (el && typeof el.type === 'function' ? renderEl(el.type(el.props)) : el)
@@ -588,6 +590,51 @@ assert.ok(JSON.stringify(reviewTree).includes('PASS'))
   assert.ok(firstRoundText.includes('Add a unit test'), 'a missing requirement is listed')
   assert.ok(firstRoundText.includes('no output'), 'the missing requirement keeps its evidence')
   assert.ok(!firstRoundText.includes('需求核对 2/2'), 'R1 does not show the newest requirement score')
+
+  // v0.7.0 #16: the review section offers the two panel actions, and the
+  // "allow once" button only appears while the gate is actually locked.
+  const panelActions = []
+  const actionTree = renderDeep(orchestrationBody.component.preview(
+    { ...historySnapshot, reviewGate: 'failed' },
+    { onAction: action => panelActions.push(action) },
+  ))
+  const miniButtons = collectNodes(actionTree, node => node.props?.className === 'dsh-orch-mini')
+  assert.deepEqual(miniButtons.map(node => node.children[0]), ['重置审查会话', '本次放行'])
+  for (const button of miniButtons) button.props.onClick()
+  assert.deepEqual(panelActions, ['reset_review', 'bypass_gate'])
+
+  const passedGateTree = renderDeep(orchestrationBody.component.preview(
+    { ...historySnapshot, reviewGate: 'passed' },
+    { onAction: () => {} },
+  ))
+  assert.equal(
+    collectNodes(passedGateTree, node => node.props?.className === 'dsh-orch-mini').length,
+    1,
+    'an unlocked gate only offers the reset action',
+  )
+
+  // A locked gate before the first review has no trail to reset, but the user
+  // must still be able to release it.
+  const lockedNoTrail = renderDeep(orchestrationBody.component.preview(
+    { active: true, seats: [], reviewGate: 'needs_review', reviewHistory: [] },
+    { onAction: () => {} },
+  ))
+  assert.deepEqual(
+    collectNodes(lockedNoTrail, node => node.props?.className === 'dsh-orch-mini').map(node => node.children[0]),
+    ['本次放行'],
+    'a locked gate without history still offers the bypass',
+  )
+
+  // An already released gate (exhausted) offers nothing to bypass.
+  const exhaustedTree = renderDeep(orchestrationBody.component.preview(
+    { ...historySnapshot, reviewGate: 'exhausted' },
+    { onAction: () => {} },
+  ))
+  assert.equal(
+    collectNodes(exhaustedTree, node => node.props?.className === 'dsh-orch-mini').length,
+    1,
+    'an exhausted gate only offers the reset action',
+  )
 }
 
 // ---------------------------------------------------------------------------
@@ -725,6 +772,34 @@ const findRoleTab = tree => collectNodes(tree, node => node.props?.role === 'tab
       'the stall hint mentions the edit-test loop the runtime actually detects',
     )
 
+    // v0.7.0 #15: the stage-effort block is collapsed by default, expands to one
+    // row per role, and every change is persisted through /select.
+    const posted = []
+    const baseFetch = globalThis.fetch
+    globalThis.fetch = async (url, init) => {
+      posted.push({ url: String(url), body: init?.body === undefined ? undefined : JSON.parse(String(init.body)) })
+      return baseFetch(url, init)
+    }
+    const rolesToggle = collectNodes(tree, node => node.props?.className === 'dsh-orch-roles-toggle')[0]
+    assert.ok(rolesToggle, 'the stage-effort section renders')
+    assert.ok(nodeText(rolesToggle).includes('按阶段微调推理强度'))
+    assert.equal(
+      collectNodes(tree, node => node.props?.className === 'dsh-orch-role-select').length,
+      0,
+      'the section starts collapsed',
+    )
+    rolesToggle.props.onClick()
+    tree = harness.render(hero({ sessionId: 'blank-orch' }))
+    const roleSelects = collectNodes(tree, node => node.props?.className === 'dsh-orch-role-select')
+    assert.equal(roleSelects.length, 4)
+    const reviewSelect = roleSelects[3] ?? roleSelects.at(-1)
+    reviewSelect.props.onChange({ target: { value: 'high' } })
+    await flushAsync()
+    const roleWrite = posted.find(entry => entry.url.endsWith('/api/orchestrator-mode/select'))
+    assert.ok(roleWrite, 'a stage effort change is written through /select')
+    assert.deepEqual(roleWrite.body.roleEfforts, { review: 'high' })
+    globalThis.fetch = baseFetch
+
     // Switch to the Executor tab; its note must describe the real scope rules.
     const executorTab = findRoleTab(tree).find(node => nodeText(node).includes('执行器模型'))
     assert.ok(executorTab, 'the executor tab renders')
@@ -779,7 +854,12 @@ const findRoleTab = tree => collectNodes(tree, node => node.props?.role === 'tab
 // interrupt hint uses the host's real per-call timeout.
 {
   const fallbackFetch = globalThis.fetch
-  const harness = loadClientWithHooks(async (url) => {
+  const actionCalls = []
+  const harness = loadClientWithHooks(async (url, init) => {
+    if (String(url).includes('/api/orchestrator-mode/action')) {
+      actionCalls.push(init?.body === undefined ? undefined : JSON.parse(String(init.body)))
+      return { ok: true, status: 200, json: async () => ({ ok: true }) }
+    }
     const special = String(url).includes('banner-orch')
       ? { live: { status: 'review_pass', kind: 'review', provider: 'mock', model: 'top-tier', summary: 'ok', updatedAt: Date.now() } }
       : String(url).includes('dock-orch')
@@ -806,9 +886,17 @@ const findRoleTab = tree => collectNodes(tree, node => node.props?.role === 'tab
 
     renderDock('dock-orch')
     await flushAsync()
-    const runningText = nodeText(renderDock('dock-orch'))
+    const runningTree = renderDock('dock-orch')
+    const runningText = nodeText(runningTree)
     assert.ok(runningText.includes('单次最长 2 分钟'), 'the interrupt hint follows the configured timeout')
     assert.ok(!runningText.includes('单次最长 5 分钟'), 'the hard-coded five minutes is gone')
+
+    // v0.7.0 #16: the running dock can stop just this call.
+    const stopButton = collectNodes(runningTree, node => node.props?.['aria-label'] === '停止调用')[0]
+    assert.ok(stopButton, 'a running call offers a stop control')
+    stopButton.props.onClick()
+    await flushAsync()
+    assert.deepEqual(actionCalls, [{ sessionId: 'dock-orch', action: 'interrupt' }])
 
     harness.timers.length = 0
     renderDock('banner-orch')

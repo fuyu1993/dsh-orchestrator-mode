@@ -86,6 +86,9 @@ const handlers = new Map()
 let mockSupportsImages = false
 let nextLlmResponse = '**Goal & Constraints**\nBuild retry.\n\n**Execution Plan**\n1. Edit upload.ts\n2. Run tests'
 let lastStreamOptions
+// Every `prepareCall` config in call order, so per-role effort routing can be
+// asserted from the real invocation path.
+const prepareConfigs = []
 let streamDelayMs = 0
 let streamHook
 const streamSessions = []
@@ -148,9 +151,11 @@ ctx.llm = {
     inputModalities: model === 'top-tier' ? ['text', 'image'] : ['text'],
     reasoning: { efforts: [{ id: 'low' }, { id: 'high' }], defaultEffort: 'high' },
   }),
-  prepareCall: async (config) => ({
-    config: { ...config, reasoningEffort: config.reasoningEffort ?? 'high' },
-    context: { contextWindow: 64000 },
+  prepareCall: async (config) => {
+    prepareConfigs.push({ ...config })
+    return {
+      config: { ...config, reasoningEffort: config.reasoningEffort ?? 'high' },
+      context: { contextWindow: 64000 },
     inputModalities: mockSupportsImages ? ['text', 'image'] : ['text'],
     stream: async function* (options) {
       lastStreamOptions = options
@@ -173,8 +178,9 @@ ctx.llm = {
       yield { type: 'text-delta', index: 0, text: responseText }
       yield { type: 'usage', usage: { inputTokens: 200, outputTokens: 60, cacheReadTokens: 100 } }
       yield { type: 'finish', reason: { kind: 'stop' } }
-    },
-  }),
+      },
+    }
+  },
 }
 
 apply(ctx, { maxReviewRounds: 3, diffMaxChars: 4000 })
@@ -2425,6 +2431,334 @@ assert.ok(
   assert.equal(listCalls, 1, 'two concurrent listings share one provider walk')
   assert.ok(one.providers[0].models.some(model => model.model === 'sf-model'))
   assert.deepEqual(two.providers, one.providers)
+}
+
+// 50. v0.7.0 #14: the runtime cites the shell checks it actually observed under
+// the Executor's verification text, and a check older than the last edit is stale.
+{
+  const checksRepo = mkdtempSync(join(tmpdir(), 'orch-checks-'))
+  execFileSync('git', ['init'], { cwd: checksRepo })
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: checksRepo })
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: checksRepo })
+  writeFileSync(join(checksRepo, 'checked.js'), 'export const VALUE = 1\n', 'utf8')
+  execFileSync('git', ['add', '.'], { cwd: checksRepo })
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: checksRepo })
+
+  const checkAgent = {
+    id: 'session-checks',
+    steered: [],
+    steer() {},
+    session: {
+      header: { id: 'session-checks', cwd: checksRepo },
+      deriveMessages: () => [{ role: 'user', content: [{ type: 'text', text: 'Verify VALUE' }] }],
+    },
+  }
+  await tools.get('orchestrator_select').execute({
+    role: 'orchestrator', provider: 'mock', model: 'top-tier', scope: 'session', userNamed: true,
+  }, { agent: checkAgent, callId: 'checks-sel' })
+
+  const runShell = (command) => runToolExec(
+    { agent: checkAgent, name: 'bash', arguments: { command } },
+    async () => ({ isError: false, content: [{ type: 'text', text: `PASS 12 tests for ${command}` }] }),
+  )
+  nextLlmResponse = JSON.stringify({ verdict: 'pass', summary: 'Checked.', findings: [] })
+
+  await runShell('npm test')
+  await tools.get('orchestrator_review').execute({ summary: 'first', verification: 'ran npm test' }, { agent: checkAgent })
+  const firstBody = lastStreamOptions.messages[0].content[0].text
+  assert.ok(firstBody.includes('[runtime-observed shell checks]'), 'the review carries the observed checks block')
+  assert.ok(firstBody.includes('npm test · ok'), 'the command and its exit status are cited')
+  assert.ok(firstBody.includes('· fresh'), 'a check newer than the last edit is fresh')
+  assert.ok(firstBody.includes('PASS 12 tests'), 'the output tail is attached')
+
+  // An edit after the check makes every earlier check stale.
+  writeFileSync(join(checksRepo, 'checked.js'), 'export const VALUE = 2\n', 'utf8')
+  await runToolExec({ agent: checkAgent, name: 'edit', arguments: { file_path: join(checksRepo, 'checked.js') } }, async () => ({ isError: false }))
+  await tools.get('orchestrator_review').execute({ summary: 'second', verification: 'ran npm test' }, { agent: checkAgent })
+  const secondBody = lastStreamOptions.messages.at(-1).content[0].text
+  assert.ok(secondBody.includes('stale (workspace changed after it ran)'), 'a check that predates the edit is stale')
+  assert.ok(!secondBody.includes('npm test · ok · ' + '0ms · fresh'), 'the stale check is not reported as fresh')
+
+  // Re-running the check after the edit restores freshness.
+  await runShell('npm test -- --run')
+  await tools.get('orchestrator_review').execute({ summary: 'third', verification: 'reran tests' }, { agent: checkAgent })
+  const thirdBody = lastStreamOptions.messages.at(-1).content[0].text
+  const thirdLines = thirdBody.split('\n').filter(line => line.startsWith('- npm test -- --run'))
+  assert.equal(thirdLines.length, 1)
+  assert.ok(thirdLines[0].includes('fresh'), 'the re-run check is fresh again')
+
+  // A read-only shell command in an already dirty workspace must not bump the
+  // mutation counter: doing so marked earlier passing checks stale.
+  writeFileSync(join(checksRepo, 'checked.js'), 'export const VALUE = 3\n', 'utf8')
+  await runToolExec({ agent: checkAgent, name: 'edit', arguments: { file_path: join(checksRepo, 'checked.js') } }, async () => ({ isError: false }))
+  await runShell('npm test -- --verify')
+  await runShell('git status --porcelain')
+  await tools.get('orchestrator_review').execute({ summary: 'fifth', verification: 'tested after the edit' }, { agent: checkAgent })
+  const fifthBody = lastStreamOptions.messages.at(-1).content[0].text
+  const stillFresh = fifthBody.split('\n').filter(line => line.startsWith('- npm test -- --verify'))
+  assert.equal(stillFresh.length, 1)
+  assert.ok(stillFresh[0].includes('fresh'), 'a read-only shell call does not stale earlier checks')
+}
+
+// 51. v0.7.0 #15: per-role efforts and the lightweight stall model
+{
+  const { writeOrchestratorPreference } = await import('../state.js')
+  const rolesRepo = mkdtempSync(join(tmpdir(), 'orch-roles-'))
+  execFileSync('git', ['init'], { cwd: rolesRepo })
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: rolesRepo })
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: rolesRepo })
+  writeFileSync(join(rolesRepo, 'roles.js'), 'export const ONE = 1\n', 'utf8')
+  execFileSync('git', ['add', '.'], { cwd: rolesRepo })
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: rolesRepo })
+
+  const roleAgent = {
+    id: 'session-roles',
+    steered: [],
+    steer() {},
+    session: {
+      header: { id: 'session-roles', cwd: rolesRepo },
+      deriveMessages: () => [{ role: 'user', content: [{ type: 'text', text: 'Apply the role split' }] }],
+    },
+  }
+  writeOrchestratorPreference({
+    scope: 'session',
+    sessionId: 'session-roles',
+    hasSelection: true,
+    selection: { provider: 'mock', model: 'top-tier', reasoningEffort: 'high' },
+    hasRoleEfforts: true,
+    roleEfforts: { review: 'low', stall: 'low' },
+    hasStallSelection: true,
+    stallSelection: { provider: 'mock', model: 'fast-exec' },
+  })
+
+  prepareConfigs.length = 0
+  nextLlmResponse = '**Plan**\n1. do it'
+  await tools.get('orchestrator_plan').execute({ summary: 'plan' }, { agent: roleAgent })
+  assert.equal(prepareConfigs.at(-1).reasoningEffort, 'high', 'an unconfigured role keeps the main effort')
+
+  nextLlmResponse = 'Keep the named export.'
+  await tools.get('orchestrator_decide').execute({ question: 'Which export?' }, { agent: roleAgent })
+  assert.equal(prepareConfigs.at(-1).reasoningEffort, 'high', 'decide also falls back while unconfigured')
+
+  nextLlmResponse = JSON.stringify({ verdict: 'pass', summary: 'Roles ok.', findings: [] })
+  await tools.get('orchestrator_review').execute({ summary: 'roles', verification: 'none' }, { agent: roleAgent })
+  assert.equal(prepareConfigs.at(-1).reasoningEffort, 'low', 'review uses its own effort')
+
+  // Two failing shell commands trigger the automatic stall check, which runs on
+  // the lighter dedicated model with its own effort.
+  await runToolExec({ agent: roleAgent, name: 'bash', arguments: { command: 'false' } }, async () => ({ isError: true }))
+  await runToolExec({ agent: roleAgent, name: 'bash', arguments: { command: 'false' } }, async () => ({ isError: true }))
+  nextLlmResponse = 'Re-check the failing assertion before editing again.'
+  prepareConfigs.length = 0
+  await runPreStep({ agent: roleAgent, step: 9 }, async () => ({ kind: 'enter' }))
+  const stallConfig = prepareConfigs.at(-1)
+  assert.equal(stallConfig.provider, 'mock')
+  assert.equal(stallConfig.model, 'fast-exec', 'the stall check runs on the dedicated lighter model')
+  assert.equal(stallConfig.reasoningEffort, 'low')
+}
+
+// 52. v0.7.0 #16: the runtime publishes stop / reset / bypass hooks the panel uses
+{
+  const { getOrchestratorControls } = await import('../state.js')
+  const ctlRepo = mkdtempSync(join(tmpdir(), 'orch-controls-'))
+  execFileSync('git', ['init'], { cwd: ctlRepo })
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: ctlRepo })
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: ctlRepo })
+  writeFileSync(join(ctlRepo, 'ctl.js'), 'export const N = 1\n', 'utf8')
+  execFileSync('git', ['add', '.'], { cwd: ctlRepo })
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: ctlRepo })
+
+  const ctlAgent = {
+    id: 'session-controls',
+    steered: [],
+    steer(message) { this.steered.push(message) },
+    session: {
+      header: { id: 'session-controls', cwd: ctlRepo },
+      deriveMessages: () => [{ role: 'user', content: [{ type: 'text', text: 'Control me' }] }],
+    },
+  }
+  await tools.get('orchestrator_select').execute({
+    role: 'orchestrator', provider: 'mock', model: 'top-tier', scope: 'session', userNamed: true,
+  }, { agent: ctlAgent, callId: 'ctl-sel' })
+
+  const controls = getOrchestratorControls('session-controls')
+  assert.ok(controls, 'the conversation exposes live controls')
+
+  const epochOne = controls.resetReviewSession()
+  const epochTwo = controls.resetReviewSession()
+  assert.equal(typeof epochOne, 'number')
+  assert.equal(epochTwo, epochOne + 1, 'resetting the review session advances the epoch')
+
+  writeFileSync(join(ctlRepo, 'ctl.js'), 'export const N = 2\n', 'utf8')
+  await runToolExec({ agent: ctlAgent, name: 'edit', arguments: { file_path: join(ctlRepo, 'ctl.js') } }, async () => ({ isError: false }))
+  assert.equal(getSessionOrchestration('session-controls').reviewGate, 'needs_review')
+  assert.equal(controls.bypassGateOnce(), true)
+  assert.equal(getSessionOrchestration('session-controls').reviewGate, 'clean', 'the gate is released once')
+  await runTurnStopping({ agent: ctlAgent, turn: 1 })
+  assert.equal(ctlAgent.steered.length, 0, 'a released gate no longer nudges the Executor')
+
+  // An in-flight review is interrupted without ending the conversation. The
+  // review collects git evidence first, so wait for the stream itself to start.
+  nextLlmResponse = JSON.stringify({ verdict: 'pass', summary: 'slow', findings: [] })
+  streamDelayMs = 4000
+  let markStreamStarted
+  const streamStarted = new Promise((resolve) => { markStreamStarted = resolve })
+  streamHook = async () => { markStreamStarted() }
+  const pending = tools.get('orchestrator_review').execute({ summary: 'slow', verification: 'none' }, { agent: ctlAgent })
+  await streamStarted
+  assert.equal(controls.interrupt(), true, 'an active Orchestrator call is reported as interrupted')
+  const interrupted = await pending
+  streamDelayMs = 0
+  assert.equal(interrupted.verdict, 'interrupted')
+}
+
+// 53. v0.7.0 #17: repository rules, forced full diff, and context excerpts
+{
+  const { relative } = await import('node:path')
+  const rulesRepo = mkdtempSync(join(tmpdir(), 'orch-rules-'))
+  execFileSync('git', ['init'], { cwd: rulesRepo })
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: rulesRepo })
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: rulesRepo })
+  mkdirSync(join(rulesRepo, '.dsh'), { recursive: true })
+  writeFileSync(join(rulesRepo, '.dsh', 'orchestrator-review.md'), '- Never use `eval`.\n- Keep every export named.\n', 'utf8')
+  writeFileSync(join(rulesRepo, 'lib.js'), 'export const A = 1\nexport const B = 2\nexport const C = 3\n', 'utf8')
+  writeFileSync(join(rulesRepo, 'other.js'), 'export const OTHER = 1\n', 'utf8')
+  execFileSync('git', ['add', '.'], { cwd: rulesRepo })
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: rulesRepo })
+
+  const outsideDir = mkdtempSync(join(tmpdir(), 'orch-outside-'))
+  writeFileSync(join(outsideDir, 'secret.js'), 'export const SECRET = 1\n', 'utf8')
+  const outsideSpec = relative(rulesRepo, join(outsideDir, 'secret.js'))
+  writeFileSync(join(rulesRepo, 'logo.png'), 'not-really-a-png', 'utf8')
+  // A plain .txt symlink that resolves into `.git`: the raw path looks fine, the
+  // real location must still be filtered.
+  symlinkSync(join(rulesRepo, '.git', 'config'), join(rulesRepo, 'git-link.txt'))
+
+  const rulesAgent = {
+    id: 'session-rules',
+    steered: [],
+    steer() {},
+    session: {
+      header: { id: 'session-rules', cwd: rulesRepo },
+      deriveMessages: () => [{ role: 'user', content: [{ type: 'text', text: 'Add numbers' }] }],
+    },
+  }
+  await tools.get('orchestrator_select').execute({
+    role: 'orchestrator', provider: 'mock', model: 'top-tier', scope: 'session', userNamed: true,
+  }, { agent: rulesAgent, callId: 'rules-sel' })
+  nextLlmResponse = JSON.stringify({ verdict: 'pass', summary: 'Rules applied.', findings: [] })
+
+  writeFileSync(join(rulesRepo, 'lib.js'), 'export const A = 1\nexport const B = 20\nexport const C = 3\n', 'utf8')
+  writeFileSync(join(rulesRepo, 'other.js'), 'export const OTHER = 2\n', 'utf8')
+  await tools.get('orchestrator_review').execute({ summary: 'first', verification: 'none' }, { agent: rulesAgent })
+  const firstBody = lastStreamOptions.messages[0].content[0].text
+  assert.ok(firstBody.includes('[repository review rules]'), 'the repository rules section is attached')
+  assert.ok(firstBody.includes('Never use `eval`'), 'the rules text reaches the reviewer')
+  assert.ok(firstBody.includes('diff --git a/other.js'), 'the first round carries every changed file')
+
+  // Only lib.js changes: the incremental round drops other.js's diff.
+  writeFileSync(join(rulesRepo, 'lib.js'), 'export const A = 2\nexport const B = 20\nexport const C = 3\n', 'utf8')
+  await tools.get('orchestrator_review').execute({ summary: 'second', verification: 'none' }, { agent: rulesAgent })
+  const secondBody = lastStreamOptions.messages.at(-1).content[0].text
+  assert.ok(!secondBody.includes('diff --git a/other.js'), 'the incremental round omits the unchanged file')
+  assert.ok(secondBody.includes('diff --git a/lib.js'))
+
+  // fullDiff forces the complete diff back in.
+  await tools.get('orchestrator_review').execute({ summary: 'third', verification: 'none', fullDiff: true }, { agent: rulesAgent })
+  const thirdBody = lastStreamOptions.messages.at(-1).content[0].text
+  assert.ok(thirdBody.includes('diff --git a/other.js'), 'fullDiff restores the unchanged file')
+
+  // contextFiles attaches numbered excerpts and refuses anything outside the repo.
+  await tools.get('orchestrator_review').execute({
+    summary: 'fourth',
+    verification: 'none',
+    contextFiles: ['lib.js:2-3', outsideSpec, 'missing.js', 'logo.png', 'git-link.txt'],
+  }, { agent: rulesAgent })
+  const fourthBody = lastStreamOptions.messages.at(-1).content[0].text
+  assert.ok(fourthBody.includes('[requested code context'), 'the context block is attached')
+  assert.ok(fourthBody.includes('--- lib.js:2-3'), 'the requested line range is labelled')
+  assert.ok(fourthBody.includes('2: export const B = 20'), 'lines keep their numbers')
+  assert.ok(fourthBody.includes('outside the repository'), 'a path outside the repository is refused')
+  assert.ok(fourthBody.includes('not found'), 'a missing path is reported instead of failing the review')
+  assert.ok(fourthBody.includes('logo.png (binary or ignored path)'), 'a binary extension is skipped')
+  assert.ok(
+    fourthBody.includes('git-link.txt (binary or ignored path)'),
+    'a symlink resolving into an ignored directory is skipped',
+  )
+}
+
+// 54. v0.7.0 #15: preset-config role defaults are not shadowed by an empty store
+{
+  const { resolveEffectiveConfig } = await import('../state.js')
+  // `loadStore()` materializes every key as `undefined`, which used to make a
+  // bare `in` check treat "unset" as "explicitly configured".
+  const emptyStore = {
+    selection: undefined,
+    executorSelection: undefined,
+    stallSelection: undefined,
+    roleEfforts: undefined,
+    requireReview: undefined,
+    autoStallIntervention: undefined,
+    sessions: {},
+  }
+  const resolved = resolveEffectiveConfig(emptyStore, 'session-config-roles', {
+    roleEfforts: { review: 'low', stall: 'low' },
+    stallSelection: { provider: 'mock', model: 'fast-exec' },
+  })
+  assert.deepEqual(resolved.roleEfforts, { review: 'low', stall: 'low' }, 'config role efforts survive an empty store')
+  assert.equal(resolved.stallSelection.model, 'fast-exec', 'config stall selection survives an empty store')
+
+  // End to end: a second instance configured only through `apply(ctx, config)`
+  // must route a review to the configured effort with nothing in the store.
+  const previousHome = process.env.DSH_HOME
+  process.env.DSH_HOME = mkdtempSync(join(tmpdir(), 'orch-config-home-'))
+  try {
+    const configured = await import('../index.js?config-roles=1')
+    const configuredTools = new Map()
+    const configs = []
+    const configuredLlm = {
+      listProviders: () => [],
+      listModels: async () => [],
+      resolveModelInfo: async (provider, model) => ({ provider, id: model, context: { contextWindow: 64000 } }),
+      prepareCall: async (config) => {
+        configs.push({ ...config })
+        return {
+          config: { ...config, reasoningEffort: config.reasoningEffort ?? 'high' },
+          context: { contextWindow: 64000 },
+          inputModalities: ['text'],
+          stream: async function* () {
+            yield { type: 'text-delta', text: JSON.stringify({ verdict: 'pass', summary: 'ok', findings: [] }) }
+            yield { type: 'usage', usage: { inputTokens: 10, outputTokens: 5 } }
+            yield { type: 'finish', reason: { kind: 'stop' } }
+          },
+        }
+      },
+    }
+    const configuredCtx = {
+      tools: { register: definition => configuredTools.set(definition.name, definition) },
+      get: name => (name === 'llm' ? configuredLlm : undefined),
+      effect(fn) { fn(); return () => {} },
+      inject(deps, fn) { if (deps.includes('tools')) fn(configuredCtx) },
+      on() { return () => {} },
+    }
+    configured.apply(configuredCtx, {
+      provider: 'mock',
+      model: 'top-tier',
+      roleEfforts: { review: 'low' },
+      stallSelection: { provider: 'mock', model: 'fast-exec' },
+    })
+    const configuredAgent = {
+      id: 'session-config-roles',
+      steer() {},
+      session: { header: { id: 'session-config-roles' }, deriveMessages: () => [{ role: 'user', content: [{ type: 'text', text: 'x' }] }] },
+    }
+    await configuredTools.get('orchestrator_review').execute({ summary: 'cfg', verification: 'none' }, { agent: configuredAgent })
+    assert.equal(configs.at(-1).provider, 'mock')
+    assert.equal(configs.at(-1).model, 'top-tier')
+    assert.equal(configs.at(-1).reasoningEffort, 'low', 'preset config roleEfforts reaches prepareCall')
+  } finally {
+    process.env.DSH_HOME = previousHome
+  }
 }
 
 console.log('orchestrator-mode tests passed')

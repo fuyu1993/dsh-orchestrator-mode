@@ -936,4 +936,148 @@ assert.ok(sseChunks.some(c => c.includes('review_pass')))
   assert.equal(freshStore(), adopted, 'a later reader reuses the adopted document')
 }
 
+// 9. v0.7.0 #16: the panel action endpoint validates every write and dispatches
+// to the hooks the runtime published for that conversation.
+{
+  const { registerOrchestratorControls } = await import('../state.js')
+  const invoked = []
+  const dispose = registerOrchestratorControls('session-active', {
+    interrupt: () => { invoked.push('interrupt'); return true },
+    resetReviewSession: () => { invoked.push('reset_review'); return 7 },
+    bypassGateOnce: () => { invoked.push('bypass_gate'); return true },
+  })
+  try {
+    const actionUrl = '/api/orchestrator-mode/action'
+    const getRes = await call(actionUrl, request({ url: actionUrl }))
+    assert.equal(getRes.status, 405, 'only POST is accepted')
+
+    const nonLoopback = await call(actionUrl, request({
+      method: 'POST',
+      remote: '10.0.0.5',
+      body: JSON.stringify({ sessionId: 'session-active', action: 'interrupt' }),
+    }))
+    assert.equal(nonLoopback.status, 403)
+
+    const crossSite = await call(actionUrl, request({
+      method: 'POST',
+      origin: 'https://evil.example',
+      body: JSON.stringify({ sessionId: 'session-active', action: 'interrupt' }),
+    }))
+    assert.equal(crossSite.status, 403)
+
+    const wrongType = await call(actionUrl, request({
+      method: 'POST',
+      contentType: 'text/plain',
+      body: JSON.stringify({ sessionId: 'session-active', action: 'interrupt' }),
+    }))
+    assert.equal(wrongType.status, 415)
+
+    const badAction = await call(actionUrl, request({
+      method: 'POST',
+      body: JSON.stringify({ sessionId: 'session-active', action: 'explode' }),
+    }))
+    assert.equal(badAction.status, 400)
+
+    const missingSession = await call(actionUrl, request({
+      method: 'POST',
+      body: JSON.stringify({ action: 'interrupt' }),
+    }))
+    assert.equal(missingSession.status, 400)
+
+    const unknownSession = await call(actionUrl, request({
+      method: 'POST',
+      body: JSON.stringify({ sessionId: 'session-missing', action: 'interrupt' }),
+    }))
+    assert.equal(unknownSession.status, 404)
+
+    const noHooks = await call(actionUrl, request({
+      method: 'POST',
+      body: JSON.stringify({ sessionId: 'session-other', action: 'interrupt' }),
+    }))
+    assert.equal(noHooks.status, 409, 'a conversation without live runtime state says so')
+
+    const interrupted = await call(actionUrl, request({
+      method: 'POST',
+      body: JSON.stringify({ sessionId: 'session-active', action: 'interrupt' }),
+    }))
+    assert.equal(interrupted.status, 200)
+    assert.equal(interrupted.json.changed, true)
+
+    const reset = await call(actionUrl, request({
+      method: 'POST',
+      body: JSON.stringify({ sessionId: 'session-active', action: 'reset_review' }),
+    }))
+    assert.equal(reset.status, 200)
+    assert.equal(reset.json.epoch, 7)
+
+    const bypass = await call(actionUrl, request({
+      method: 'POST',
+      body: JSON.stringify({ sessionId: 'session-active', action: 'bypass_gate' }),
+    }))
+    assert.equal(bypass.status, 200)
+    assert.deepEqual(invoked, ['interrupt', 'reset_review', 'bypass_gate'])
+  } finally {
+    dispose()
+  }
+}
+
+// 10. v0.7.0 #16: an automatic stall intervention is visible in the panel
+{
+  sessions.set('session-stall', {
+    header: { id: 'session-stall', agentPreset: 'orchestrator' },
+    snapshotEvents: () => [],
+  })
+  patchSessionOrchestration('session-stall', {
+    decisions: [{
+      kind: 'stall',
+      step: 7,
+      text: 'Re-run the failing test after the edit.',
+      provider: 'mock',
+      model: 'top-tier',
+    }],
+  })
+  const stallView = await call('/api/orchestrator-mode/orchestration', request({
+    url: '/api/orchestrator-mode/orchestration?sessionId=session-stall',
+  }))
+  assert.equal(stallView.status, 200)
+  assert.equal(stallView.json.decisions.length, 1)
+  assert.equal(stallView.json.decisions[0].kind, 'stall')
+  assert.equal(stallView.json.decisions[0].step, 7)
+  assert.ok(stallView.json.decisions[0].text.includes('Re-run the failing test'))
+}
+
+// 11. v0.7.0 #15: role efforts round-trip through /select and /state
+{
+  const roleWrite = await call('/api/orchestrator-mode/select', request({
+    method: 'POST',
+    body: JSON.stringify({ sessionId: 'session-roles-ui', roleEfforts: { review: 'low', stall: 'high' } }),
+  }))
+  assert.equal(roleWrite.status, 200)
+  assert.deepEqual(roleWrite.json.roleEfforts, { review: 'low', stall: 'high' })
+
+  const roleState = await call('/api/orchestrator-mode/state', request({
+    url: '/api/orchestrator-mode/state?sessionId=session-roles-ui&providers=0',
+  }))
+  assert.deepEqual(roleState.json.roleEfforts, { review: 'low', stall: 'high' })
+
+  const unknownRole = await call('/api/orchestrator-mode/select', request({
+    method: 'POST',
+    body: JSON.stringify({ sessionId: 'session-roles-ui', roleEfforts: { think: 'high' } }),
+  }))
+  assert.equal(unknownRole.status, 400)
+
+  const badValue = await call('/api/orchestrator-mode/select', request({
+    method: 'POST',
+    body: JSON.stringify({ sessionId: 'session-roles-ui', roleEfforts: { review: 42 } }),
+  }))
+  assert.equal(badValue.status, 400)
+
+  const cleared = await call('/api/orchestrator-mode/select', request({
+    method: 'POST',
+    body: JSON.stringify({ sessionId: 'session-roles-ui', roleEfforts: null }),
+  }))
+  assert.equal(cleared.status, 200)
+  assert.equal(cleared.json.roleEfforts, undefined, 'clearing removes the override')
+}
+
 console.log('orchestrator-mode UI tests passed')

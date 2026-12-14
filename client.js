@@ -34,6 +34,7 @@ window.__ModuleLoader__.load({
     // live statuses count as a finished banner.
     const DOCK_BANNER_MS = 15_000
     const TERMINAL_DOCK_STATUSES = new Set(['review_pass', 'review_fail', 'no_concerns', 'unavailable'])
+    const ORCH_ROLE_KEYS = ['plan', 'decide', 'stall', 'review']
     // Elements the dialog's Tab loop may land on. `tabindex="-1"` stays out so
     // the container itself never traps focus.
     const FOCUSABLE_SELECTOR = 'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
@@ -156,6 +157,16 @@ window.__ModuleLoader__.load({
             const label = value % 60 === 0 ? `${value / 60} 分钟` : `${value} 秒`
             return `单次最长 ${label}，发送消息或点击停止可打断`
           },
+          roleEffortsSection: '按阶段微调推理强度',
+          roleEffortsHint: '默认全部继承主 Orchestrator 的推理强度；只在需要时覆盖单个阶段。',
+          inheritEffort: '继承主模型',
+          roleLabels: { plan: '规划 plan', decide: '决策 decide', stall: '卡点诊断 stall', review: '审查 review' },
+          stopCall: '停止调用',
+          resetReview: '重置审查会话',
+          bypassGate: '本次放行',
+          openPanel: '打开编排面板',
+          openPanelDesc: '查看席位、计划、审查轨迹与用量，并提供停止调用 / 重置审查 / 本次放行',
+          stallBadge: '卡点',
           noConcerns: 'Orchestrator 卡点检查：方向正常',
           reviewPassDock: 'Orchestrator 最终审查通过',
           reviewFailDock: 'Orchestrator 审查发现需修复问题',
@@ -291,6 +302,16 @@ window.__ModuleLoader__.load({
             const label = value % 60 === 0 ? `${value / 60} min` : `${value} s`
             return `up to ${label}; send a message or stop to interrupt`
           },
+          roleEffortsSection: 'Per-stage reasoning effort',
+          roleEffortsHint: 'Every stage inherits the main Orchestrator effort by default; override only the stages you need.',
+          inheritEffort: 'Inherit',
+          roleLabels: { plan: 'Plan', decide: 'Decide', stall: 'Stall check', review: 'Review' },
+          stopCall: 'Stop call',
+          resetReview: 'Reset review session',
+          bypassGate: 'Allow once',
+          openPanel: 'Open orchestration panel',
+          openPanelDesc: 'Seats, plan, review trail and spend, plus stop / reset review / allow once',
+          stallBadge: 'Stall',
           noConcerns: 'Orchestrator stall check: on track',
           reviewPassDock: 'Orchestrator final review passed',
           reviewFailDock: 'Orchestrator review requested fixes',
@@ -413,6 +434,15 @@ window.__ModuleLoader__.load({
       .dsh-orch-scope{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:12px;color:var(--dsw-alias-label-secondary,#666)}
       .dsh-orch-checklabel{display:inline-flex;align-items:center;gap:6px;cursor:pointer;color:var(--dsw-alias-label-primary,inherit);user-select:none;font-size:12px}
       .dsh-orch-toggles{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+      .dsh-orch-roles{display:flex;flex-direction:column;gap:6px;margin-top:8px}
+      .dsh-orch-roles-toggle{align-self:flex-start;background:none;border:none;padding:0;cursor:pointer;font:inherit;font-size:12px;color:var(--dsw-alias-label-secondary,#666)}
+      .dsh-orch-roles-toggle:hover{color:var(--dsw-alias-label-primary,#222)}
+      .dsh-orch-roles-body{display:flex;flex-direction:column;gap:6px;padding:8px;border-radius:8px;border:1px solid var(--dsw-alias-border-l1,rgba(127,127,127,.14));background:var(--dsw-alias-bg-module-platform,rgba(127,127,127,.04))}
+      .dsh-orch-role-row{display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:12px}
+      .dsh-orch-role-select{font:inherit;font-size:12px;padding:2px 6px;border-radius:6px;border:1px solid var(--dsw-alias-border-l1,rgba(127,127,127,.2));background:var(--dsw-alias-bg-module-platform,#fff);color:inherit}
+      .dsh-orch-sec-actions{display:flex;align-items:center;gap:6px;margin-left:auto}
+      .dsh-orch-mini{font:inherit;font-size:11px;padding:2px 7px;border-radius:6px;cursor:pointer;border:1px solid var(--dsw-alias-border-l1,rgba(127,127,127,.24));background:transparent;color:var(--dsw-alias-label-secondary,#555)}
+      .dsh-orch-mini:hover{color:var(--dsw-alias-label-primary,#222);border-color:var(--dsw-alias-border-l2,rgba(127,127,127,.4))}
       .dsh-orch-hint{font-size:11px;color:var(--dsw-alias-label-tertiary,#888);line-height:16px}
       .dsh-orch-warn{font-size:11px;line-height:16px;color:var(--dsw-alias-state-warning-primary,#b45309)}
       .dsh-orch-spend{font-size:11px;color:var(--dsw-alias-label-tertiary,#888);line-height:16px}
@@ -951,6 +981,20 @@ window.__ModuleLoader__.load({
         return promise
       }
 
+      async function runAction(sessionId, action) {
+        const response = await fetch('/api/orchestrator-mode/action', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ sessionId, action }),
+        })
+        const data = await response.json().catch(() => ({}))
+        if (!response.ok) throw new Error(data.error ?? `HTTP ${response.status}`)
+        emit()
+        await load(sessionId, false, false).catch(() => {})
+        return data
+      }
+
       async function update(sessionId, payload) {
         const res = await postSelect({ ...payload, ...(sessionId ? { sessionId } : {}) })
         const key = sessionId ?? '__global__'
@@ -966,6 +1010,7 @@ window.__ModuleLoader__.load({
             globalExecutorSelection: res.globalExecutorSelection,
             requireReview: res.requireReview,
             autoStallIntervention: res.autoStallIntervention,
+            ...(res.roleEfforts === undefined ? {} : { roleEfforts: res.roleEfforts }),
           })
         }
         if (payload.role === 'executor' && payload.provider && payload.model && sessionId) {
@@ -1024,6 +1069,7 @@ window.__ModuleLoader__.load({
         retainPoll,
         load,
         update,
+        runAction,
         openDialog,
         closeDialog,
         getDialog: () => ({ open: dialogOpen, sessionId: dialogSessionId, initialTab: dialogTab }),
@@ -1097,6 +1143,7 @@ window.__ModuleLoader__.load({
       const [busy, setBusy] = useState(false)
       const [error, setError] = useState(undefined)
       const [alsoDefault, setAlsoDefault] = useState(false)
+      const [roleEffortsOpen, setRoleEffortsOpen] = useState(false)
       const searchRef = useRef(null)
       const orchTabRef = useRef(null)
       const execTabRef = useRef(null)
@@ -1111,6 +1158,7 @@ window.__ModuleLoader__.load({
         setError(undefined)
         setQuery('')
         setAlsoDefault(false)
+        setRoleEffortsOpen(false)
         void store.load(sessionId, false, true).catch((cause) => {
           setError(cause instanceof Error ? cause.message : String(cause))
         })
@@ -1240,6 +1288,28 @@ window.__ModuleLoader__.load({
         if (roleTab === 'orchestrator') store.closeDialog()
       }
 
+      // Stage-level efforts are offered against the Orchestrator model's own
+      // effort list; a model without efforts simply shows the inherit option.
+      const orchEffortIds = (() => {
+        const sel = orchSelection
+        if (sel === null || sel === undefined) return []
+        for (const provider of state.providers ?? []) {
+          if (provider.provider !== sel.provider) continue
+          const hit = (provider.models ?? []).find(model => model.model === sel.model)
+          if (hit !== undefined) return Array.isArray(hit.efforts) ? hit.efforts : []
+        }
+        return []
+      })()
+      const currentRoleEfforts = state.roleEfforts !== null && typeof state.roleEfforts === 'object'
+        ? state.roleEfforts
+        : {}
+      const applyRoleEffort = async (role, value) => {
+        const next = { ...currentRoleEfforts }
+        if (value === '') delete next[role]
+        else next[role] = value
+        await applyPatch({ roleEfforts: next })
+      }
+
       const spendLine = formatSpend(state.usage)
 
       return ReactDOM.createPortal(
@@ -1337,6 +1407,35 @@ window.__ModuleLoader__.load({
                 h('span', { key: 'txt' }, copy.autoStallLabel),
               ]),
             ]),
+            roleTab === 'orchestrator'
+              ? h('div', { className: 'dsh-orch-roles', key: 'roles' }, [
+                  h('button', {
+                    key: 'toggle',
+                    type: 'button',
+                    className: 'dsh-orch-roles-toggle',
+                    'aria-expanded': roleEffortsOpen,
+                    onClick: () => setRoleEffortsOpen(!roleEffortsOpen),
+                  }, `${roleEffortsOpen ? '▾' : '▸'} ${copy.roleEffortsSection}`),
+                  roleEffortsOpen
+                    ? h('div', { className: 'dsh-orch-roles-body', key: 'body' }, [
+                        h('div', { className: 'dsh-orch-hint', key: 'hint' }, copy.roleEffortsHint),
+                        ...ORCH_ROLE_KEYS.map(role => h('label', { className: 'dsh-orch-role-row', key: role }, [
+                          h('span', { key: 'n' }, copy.roleLabels[role]),
+                          h('select', {
+                            key: 'sel',
+                            className: 'dsh-orch-role-select',
+                            disabled: busy || orchEffortIds.length === 0,
+                            value: typeof currentRoleEfforts[role] === 'string' ? currentRoleEfforts[role] : '',
+                            onChange: (e) => void applyRoleEffort(role, e.target.value),
+                          }, [
+                            h('option', { key: '', value: '' }, copy.inheritEffort),
+                            ...orchEffortIds.map(id => h('option', { key: id, value: id }, id)),
+                          ]),
+                        ])),
+                      ])
+                    : null,
+                ])
+              : null,
             roleTab === 'executor' ? h('div', { className: 'dsh-orch-hint', key: 'execnote' }, copy.execFollowNote) : null,
             sameModel ? h('div', { className: 'dsh-orch-warn', key: 'same' }, copy.sameModelHint) : null,
             spendLine ? h('div', { className: 'dsh-orch-spend', key: 'spend' }, `${copy.spendLabel}: ${spendLine}`) : null,
@@ -1592,6 +1691,20 @@ window.__ModuleLoader__.load({
         return h('div', { className: 'dsh-orch-dock', role: 'status' }, [
           h('span', { className: 'dsh-orch-dot', key: 'd', 'aria-hidden': true }),
           h('span', { className: 'dsh-orch-dock-text', key: 't' }, line),
+          // Interrupt only this Orchestrator call instead of sending a message,
+          // which would interrupt the whole conversation.
+          typeof store.runAction === 'function'
+            ? h('button', {
+                key: 'stop',
+                type: 'button',
+                className: 'dsh-orch-dock-close',
+                title: copy.stopCall,
+                'aria-label': copy.stopCall,
+                onClick: () => {
+                  void store.runAction(sessionId, 'interrupt').catch(() => {})
+                },
+              }, '■')
+            : null,
         ])
       }
 
@@ -2131,7 +2244,13 @@ window.__ModuleLoader__.load({
     }
 
     function DecisionRow({ decision }) {
+      const stallLabel = decision?.kind === 'stall'
+        ? `${copy.stallBadge}${typeof decision.step === 'number' ? ` · #${decision.step}` : ''}`
+        : undefined
       return h('div', { className: 'dsh-orch-decision' }, [
+        stallLabel === undefined
+          ? null
+          : h('div', { className: 'dsh-orch-decision-q', key: 'stall' }, stallLabel),
         typeof decision?.question === 'string' && decision.question.length > 0
           ? h('div', { className: 'dsh-orch-decision-q', key: 'q' }, decision.question)
           : null,
@@ -2141,7 +2260,7 @@ window.__ModuleLoader__.load({
       ])
     }
 
-    function OrchestrationPanelView({ snapshot, now, onOpenSettings, reviewIndex }) {
+    function OrchestrationPanelView({ snapshot, now, onOpenSettings, reviewIndex, onAction }) {
       const seats = Array.isArray(snapshot?.seats)
         ? snapshot.seats.filter(seat => seat !== null && typeof seat === 'object')
         : []
@@ -2258,7 +2377,10 @@ window.__ModuleLoader__.load({
           ])
         : null
 
-      const reviewSection = reviewHistory.length === 0
+      // 'needs_review' and 'failed' are the two states a bypass can release;
+      // 'passed' has nothing to release and 'exhausted' was already released.
+      const gateLocked = reviewGate === 'needs_review' || reviewGate === 'failed'
+      const reviewSection = reviewHistory.length === 0 && !gateLocked
         ? null
         : h('section', { className: 'dsh-orch-sec', key: 'review' }, [
             h('div', { className: 'dsh-orch-sec-head', key: 'head' }, [
@@ -2266,6 +2388,26 @@ window.__ModuleLoader__.load({
               reviewFindings.length > 0
                 ? h('span', { className: 'dsh-orch-sec-count', key: 'c' },
                     `${copy.reviewFindings} ${reviewFindings.length}`)
+                : null,
+              typeof onAction === 'function'
+                ? h('span', { className: 'dsh-orch-sec-actions', key: 'actions' }, [
+                    reviewHistory.length > 0
+                      ? h('button', {
+                          key: 'reset',
+                          type: 'button',
+                          className: 'dsh-orch-mini',
+                          onClick: () => onAction('reset_review'),
+                        }, copy.resetReview)
+                      : null,
+                    gateLocked
+                      ? h('button', {
+                          key: 'bypass',
+                          type: 'button',
+                          className: 'dsh-orch-mini',
+                          onClick: () => onAction('bypass_gate'),
+                        }, copy.bypassGate)
+                      : null,
+                  ])
                 : null,
             ]),
             reviewTrail,
@@ -2466,9 +2608,20 @@ window.__ModuleLoader__.load({
       }
       // Clicking a seat opens the dual-model settings on that role's tab.
       const openSettings = (tab) => store.openDialog(sessionId, null, tab)
+      const runPanelAction = (action) => {
+        void store.runAction(sessionId, action)
+          .then(() => data.retry?.())
+          .catch(() => {})
+      }
       // `key: sessionId` remounts the view when the panel switches conversations,
       // so a round pinned in one chat is never reused in the next.
-      return h(OrchestrationPanelView, { key: sessionId, snapshot, now, onOpenSettings: openSettings })
+      return h(OrchestrationPanelView, {
+        key: sessionId,
+        snapshot,
+        now,
+        onOpenSettings: openSettings,
+        onAction: runPanelAction,
+      })
     }
 
     function OrchestrationTabTitle() {
@@ -2540,6 +2693,7 @@ window.__ModuleLoader__.load({
             now: Date.now(),
             onOpenSettings: options?.onOpenSettings,
             reviewIndex: options?.reviewIndex,
+            onAction: options?.onAction,
           })
           const offBody = ctx.slots.inject('sidebar.right.pane.tab', () => ctx.slots.register({
             name: 'sidebar.right.pane.tab',
@@ -2685,6 +2839,11 @@ window.__ModuleLoader__.load({
                 const cur = st.selection
                 const rows = [
                   {
+                    id: '__open_panel__',
+                    label: copy.openPanel,
+                    detail: copy.openPanelDesc,
+                  },
+                  {
                     id: '__open_dialog__',
                     label: copy.cmdAdvanced,
                     detail: copy.cmdAdvancedDetail,
@@ -2714,6 +2873,10 @@ window.__ModuleLoader__.load({
               },
               onSelect: async (option, session) => {
                 const sid = session?.sessionId
+                if (option.id === '__open_panel__') {
+                  store.openOrchestration(sid)
+                  return
+                }
                 if (option.id === '__open_dialog__') {
                   store.openDialog(sid, null, 'orchestrator')
                   return

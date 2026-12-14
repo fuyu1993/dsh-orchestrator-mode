@@ -12,14 +12,17 @@
 
 import {
   DEFAULT_TIMEOUT_SECONDS,
+  ORCH_ROLE_IDS,
   cacheHitRate,
   freshStore,
   getLiveStatus,
+  getOrchestratorControls,
   getRuntimeDefaults,
   getSessionOrchestration,
   getTaskUsage,
   getTurnPlannerUsage,
   normalizeBoolean,
+  normalizeRoleEfforts,
   resolveEffectiveConfig,
   subscribeLiveStatus,
   totalInputTokens,
@@ -1061,6 +1064,8 @@ function decisionsForSession(record, tailEvents, getFacts) {
       return {
         ...(question.length === 0 ? {} : { question }),
         ...(text.length === 0 ? {} : { text }),
+        ...(entry.kind === 'stall' ? { kind: 'stall' } : {}),
+        ...(typeof entry.step === 'number' ? { step: entry.step } : {}),
         ...(typeof entry.provider === 'string' ? { provider: entry.provider } : {}),
         ...(typeof entry.model === 'string' ? { model: entry.model } : {}),
         ...(typeof entry.at === 'number' ? { at: entry.at } : {}),
@@ -1193,6 +1198,12 @@ export function apply(ctx) {
         ...(effective.globalExecutorSelection === undefined ? {} : { globalExecutorSelection: effective.globalExecutorSelection }),
         requireReview: effective.requireReview,
         autoStallIntervention: effective.autoStallIntervention,
+        ...(effective.roleEfforts !== null && typeof effective.roleEfforts === 'object'
+          ? { roleEfforts: effective.roleEfforts }
+          : {}),
+        ...(effective.stallSelection === null || typeof effective.stallSelection !== 'object'
+          ? {}
+          : { stallSelection: effective.stallSelection }),
         timeoutSeconds: getRuntimeDefaults()?.timeoutSeconds ?? DEFAULT_TIMEOUT_SECONDS,
         ...(live === undefined ? {} : { live }),
         ...(usage === undefined ? {} : { usage }),
@@ -1380,6 +1391,26 @@ export function apply(ctx) {
       if (body.autoStallIntervention !== undefined && autoStallIntervention === undefined) {
         return json(res, 400, { error: 'invalid autoStallIntervention; expected boolean' })
       }
+      // Per-role reasoning efforts: an object of known roles, or null to clear.
+      let hasRoleEfforts = false
+      let roleEfforts
+      if (body.roleEfforts !== undefined) {
+        if (body.roleEfforts !== null) {
+          if (typeof body.roleEfforts !== 'object' || Array.isArray(body.roleEfforts)) {
+            return json(res, 400, { error: 'roleEfforts must be an object or null' })
+          }
+          for (const [key, value] of Object.entries(body.roleEfforts)) {
+            if (!ORCH_ROLE_IDS.includes(key)) {
+              return json(res, 400, { error: `unknown role ${key}; expected one of ${ORCH_ROLE_IDS.join(', ')}` })
+            }
+            if (value !== null && (typeof value !== 'string' || value.length === 0)) {
+              return json(res, 400, { error: `roleEfforts.${key} must be a non-empty string or null` })
+            }
+          }
+        }
+        roleEfforts = normalizeRoleEfforts(body.roleEfforts)
+        hasRoleEfforts = true
+      }
 
       const clear = body.clear === true || body.provider === null
       let hasSelection = false
@@ -1434,7 +1465,7 @@ export function apply(ctx) {
           hasSelection = true
           selection = candidate
         }
-      } else if (requireReview === undefined && autoStallIntervention === undefined) {
+      } else if (requireReview === undefined && autoStallIntervention === undefined && !hasRoleEfforts) {
         return json(res, 400, { error: 'nothing to update' })
       }
 
@@ -1450,6 +1481,7 @@ export function apply(ctx) {
           hasSelection,
           executorSelection,
           hasExecutorSelection,
+          ...(hasRoleEfforts ? { hasRoleEfforts: true, roleEfforts } : {}),
           requireReview,
           autoStallIntervention,
         })
@@ -1485,7 +1517,66 @@ export function apply(ctx) {
         ...(effective.globalExecutorSelection === undefined ? {} : { globalExecutorSelection: effective.globalExecutorSelection }),
         requireReview: effective.requireReview,
         autoStallIntervention: effective.autoStallIntervention,
+        ...(effective.roleEfforts !== null && typeof effective.roleEfforts === 'object'
+          ? { roleEfforts: effective.roleEfforts }
+          : {}),
       })
     },
   }), 'orchestrator-mode: select route')
+
+  // Lightweight panel controls. The panel is read-only by design elsewhere, so
+  // every action goes through the same origin/loopback/JSON gate as /select and
+  // only works when the runtime published live hooks for that conversation.
+  ctx.effect(() => webServer.register({
+    kind: 'exact',
+    path: '/api/orchestrator-mode/action',
+    handler: async (req, res) => {
+      if (!isLoopback(req)) return json(res, 403, { error: 'forbidden: loopback only' })
+      if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
+      if (!sameOrigin(req)) return json(res, 403, { error: 'forbidden: same-origin JSON writes only' })
+      if (!String(req.headers['content-type'] ?? '').toLowerCase().startsWith('application/json')) {
+        return json(res, 415, { error: 'content-type must be application/json' })
+      }
+
+      let body
+      try {
+        body = await readJson(req)
+      } catch (error) {
+        return json(res, 400, { error: error instanceof Error ? error.message : String(error) })
+      }
+      if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+        return json(res, 400, { error: 'body must be an object' })
+      }
+      const action = body.action
+      if (action !== 'interrupt' && action !== 'reset_review' && action !== 'bypass_gate') {
+        return json(res, 400, { error: 'action must be interrupt, reset_review or bypass_gate' })
+      }
+      if (typeof body.sessionId !== 'string' || body.sessionId.length === 0) {
+        return json(res, 400, { error: 'sessionId is required' })
+      }
+      const session = ctx.get('sessions')?.get(body.sessionId)
+      if (session === undefined) return json(res, 404, { error: 'session not found' })
+      const rootId = rootSessionIdOf(ctx, session) ?? body.sessionId
+      const controls = getOrchestratorControls(rootId)
+      if (controls === undefined) {
+        return json(res, 409, { error: 'this conversation has no live Orchestrator state yet' })
+      }
+      try {
+        if (action === 'interrupt') {
+          return json(res, 200, { ok: true, action, changed: controls.interrupt?.() === true })
+        }
+        if (action === 'reset_review') {
+          const epoch = controls.resetReviewSession?.()
+          return json(res, 200, {
+            ok: true,
+            action,
+            ...(typeof epoch === 'number' ? { epoch } : {}),
+          })
+        }
+        return json(res, 200, { ok: true, action, changed: controls.bypassGateOnce?.() === true })
+      } catch (error) {
+        return json(res, 500, { error: `action failed: ${error instanceof Error ? error.message : String(error)}` })
+      }
+    },
+  }), 'orchestrator-mode: action route')
 }

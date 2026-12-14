@@ -39,6 +39,8 @@ import {
   formatDiffStat,
   mixFileFingerprint,
   prioritizeDiff,
+  readContextExcerpts,
+  readReviewRules,
   readUntrackedEvidence,
   repoRelativePath,
   statusPathsOf,
@@ -65,8 +67,10 @@ import {
   freshStore,
   getSessionOrchestration,
   normalizeBoolean,
+  normalizeRoleEfforts,
   normalizeSelection,
   patchSessionOrchestration,
+  registerOrchestratorControls,
   recordOrchestratorUsage,
   recordTurnPlannerUsage,
   resolveEffectiveConfig,
@@ -144,6 +148,12 @@ const NOTICE_SUMMARY_MAX_CHARS = 120
 const MAX_RECENT_TOOL_ERRORS = 3
 const RECENT_TOOL_ERROR_MAX_CHARS = 900
 const SCREENSHOT_MAX_BYTES = 8 * 1024 * 1024
+// Runtime-observed shell checks: how many recent commands the review evidence
+// may cite, and how much of each result is kept.
+const RECENT_CHECK_LIMIT = 6
+const CHECK_TAIL_MAX_CHARS = 240
+const SHELL_COMMAND_MAX_CHARS = 200
+const SHELL_RESULT_TEXT_MAX_CHARS = 20000
 
 const SCREENSHOT_MEDIA_TYPES = new Map([
   ['.png', 'image/png'],
@@ -400,6 +410,7 @@ function syncReviewTurn(state, marker, rootId) {
   state.lastUnavailable = false
   state.turnBaseHead = undefined
   state.shellFailStreak = 0
+  state.recentChecks = []
   // A released ("exhausted") gate belongs to the turn that hit the retry cap;
   // the next turn starts from a neutral gate instead of the previous release.
   if (state.reviewGate === 'exhausted') {
@@ -408,6 +419,110 @@ function syncReviewTurn(state, marker, rootId) {
       patchSessionOrchestration(rootId, { reviewGate: state.reviewGate })
     }
   }
+}
+
+/**
+ * The command a shell tool call asked for, if the arguments are readable.
+ * `bash` / `pwsh` carry `command`, terminal writes carry `text`.
+ */
+function shellCommandOf(execution) {
+  const raw = execution?.arguments ?? execution?.args
+  let parsed = raw
+  if (typeof raw === 'string' && raw.length > 0) {
+    try {
+      parsed = JSON.parse(raw)
+    } catch {
+      return clip(raw.trim(), SHELL_COMMAND_MAX_CHARS)
+    }
+  }
+  if (parsed === null || typeof parsed !== 'object') return undefined
+  for (const key of ['command', 'text', 'input']) {
+    const value = parsed[key]
+    if (typeof value === 'string' && value.trim().length > 0) {
+      return clip(value.trim(), SHELL_COMMAND_MAX_CHARS)
+    }
+  }
+  return undefined
+}
+
+/** Read a tool result's text across the shapes the Host has used. */
+function toolResultTextOf(result) {
+  if (result === undefined || result === null) return ''
+  if (typeof result === 'string') return clip(result, SHELL_RESULT_TEXT_MAX_CHARS)
+  const parts = []
+  const pushContent = (content) => {
+    if (typeof content === 'string') {
+      parts.push(content)
+      return
+    }
+    if (!Array.isArray(content)) return
+    for (const part of content) {
+      if (typeof part === 'string') parts.push(part)
+      else if (part !== null && typeof part === 'object' && typeof part.text === 'string') parts.push(part.text)
+    }
+  }
+  if (typeof result.text === 'string') parts.push(result.text)
+  pushContent(result.content)
+  pushContent(result.message?.content)
+  if (parts.length === 0 && typeof result.message?.text === 'string') parts.push(result.message.text)
+  return clip(parts.join('\n'), SHELL_RESULT_TEXT_MAX_CHARS)
+}
+
+/** Keep the last few shell checks of the turn for the review evidence block. */
+function noteRecentCheck(state, command, outcome, durationMs) {
+  const entry = {
+    command: command === undefined ? undefined : clip(command, SHELL_COMMAND_MAX_CHARS),
+    ok: outcome?.isError !== true,
+    durationMs: Math.max(0, Math.round(Number(durationMs) || 0)),
+    tail: clip(tailOf(outcome?.text), CHECK_TAIL_MAX_CHARS),
+    // Staleness is decided by comparing this against the workspace counter at
+    // review time; a later edit makes every earlier check stale.
+    seq: state.mutationSeq ?? 0,
+  }
+  const list = Array.isArray(state.recentChecks) ? state.recentChecks : []
+  list.push(entry)
+  while (list.length > RECENT_CHECK_LIMIT) list.shift()
+  state.recentChecks = list
+  return entry
+}
+
+/** The last non-empty lines of a command's output, for a compact citation. */
+function tailOf(text) {
+  const value = typeof text === 'string' ? text.trim() : ''
+  if (value.length === 0) return ''
+  const lines = value.split('\n').filter(line => line.trim().length > 0)
+  const tail = lines.slice(-3).join('\n').trim()
+  return tail.length === 0 ? '' : tail
+}
+
+function formatCheckDuration(ms) {
+  const value = Math.max(0, Number(ms) || 0)
+  return value >= 1000 ? `${(value / 1000).toFixed(1)}s` : `${Math.round(value)}ms`
+}
+
+/**
+ * The read-only block appended under the Executor's hand-written verification
+ * text. Each line is what the runtime actually observed: the command, its exit
+ * status, how long it took, and whether it still describes the current
+ * workspace (`fresh`) or predates the last edit (`stale`).
+ */
+function shellCheckLines(state) {
+  const checks = Array.isArray(state?.recentChecks) ? state.recentChecks : []
+  if (checks.length === 0) return []
+  const currentSeq = state.mutationSeq ?? 0
+  const lines = ['[runtime-observed shell checks]']
+  for (const check of checks) {
+    const fresh = typeof check?.seq === 'number' && check.seq === currentSeq
+    const status = check?.ok === true ? 'ok' : 'failed'
+    const command = typeof check?.command === 'string' && check.command.length > 0
+      ? check.command
+      : '(command not recorded)'
+    lines.push(`- ${command} · ${status} · ${formatCheckDuration(check?.durationMs)} · ${fresh ? 'fresh' : 'stale (workspace changed after it ran)'}`)
+    if (typeof check?.tail === 'string' && check.tail.length > 0) {
+      lines.push(`  tail: ${check.tail.replace(/\n/g, ' / ')}`)
+    }
+  }
+  return lines
 }
 
 /**
@@ -448,6 +563,16 @@ function applyOrchestratorPreset(ctx, config = {}) {
     ? config.reviewThread
     : 'auto'
   const threadingAllowed = incrementalReview && reviewThread !== 'off'
+  // Per-role reasoning depth (and an optional lighter model for automatic stall
+  // checks) keeps `decide`/`stall` cheap without flattening `plan`/`review`.
+  const roleEfforts = normalizeRoleEfforts(config.roleEfforts)
+  const stallSelection = normalizeSelection(config.stallSelection)
+  // Repository review rules: a path (relative to the repository root) or false.
+  const reviewRulesFile = config.reviewRulesFile === false
+    ? false
+    : (typeof config.reviewRulesFile === 'string' && config.reviewRulesFile.trim().length > 0
+        ? config.reviewRulesFile.trim()
+        : '.dsh/orchestrator-review.md')
 
   const configDefaults = {
     selection: normalizeSelection(
@@ -466,6 +591,8 @@ function applyOrchestratorPreset(ctx, config = {}) {
     ),
     requireReview: normalizeBoolean(config.requireReview) ?? DEFAULT_REQUIRE_REVIEW,
     autoStallIntervention: normalizeBoolean(config.autoStallIntervention) ?? DEFAULT_AUTO_STALL_INTERVENTION,
+    ...(roleEfforts === undefined ? {} : { roleEfforts }),
+    ...(stallSelection === undefined ? {} : { stallSelection }),
     // The browser reads this back to word the "interrupt" hint with the real
     // per-call timeout instead of assuming the 5 minute default.
     timeoutSeconds,
@@ -504,9 +631,33 @@ function applyOrchestratorPreset(ctx, config = {}) {
         declined: false,
         errorStreak: 0,
         shellFailStreak: 0,
+        // Recent shell commands of this turn with their real exit status, used
+        // to cross-check the Executor's hand-written `verification` text.
+        recentChecks: [],
         usage: emptyUsage(),
       }
       tasks.set(rootId, state)
+      // The host route (and therefore the browser half) reaches these through a
+      // `Symbol.for` registry; without one the panel simply offers no controls.
+      registerOrchestratorControls(rootId, {
+        interrupt: () => interruptActiveCalls(rootId) > 0,
+        resetReviewSession: () => {
+          state.reviewThread = undefined
+          // Drop the incremental baseline too: the fresh reviewer must receive
+          // the complete diff rather than "only what changed since last round".
+          state.reviewEvidence = undefined
+          state.threadCacheIneffective = false
+          state.reviewEpoch = (state.reviewEpoch ?? 0) + 1
+          return state.reviewEpoch
+        },
+        bypassGateOnce: () => {
+          state.reviewGate = 'clean'
+          state.dirty = false
+          state.nudges = 0
+          patchSessionOrchestration(rootId, { reviewGate: state.reviewGate })
+          return true
+        },
+      })
       if (tasks.size > MAX_TRACKED_TASKS) {
         const oldest = tasks.keys().next().value
         if (oldest !== undefined && oldest !== rootId) tasks.delete(oldest)
@@ -531,10 +682,15 @@ function applyOrchestratorPreset(ctx, config = {}) {
 
   function interruptActiveCalls(rootId) {
     const set = activeCalls.get(rootId)
-    if (set === undefined) return
+    if (set === undefined) return 0
+    let count = 0
     for (const entry of set) {
-      try { entry.interruptByUser() } catch {}
+      try {
+        entry.interruptByUser()
+        count += 1
+      } catch {}
     }
+    return count
   }
 
   /**
@@ -585,6 +741,28 @@ function applyOrchestratorPreset(ctx, config = {}) {
     }
     pinInheritedDefaults(effective)
     return effective
+  }
+
+  /**
+   * The model + reasoning effort one Orchestrator role should run with.
+   *
+   * Zero configuration is fully backward compatible: with no `roleEfforts` and
+   * no `stallSelection` every role resolves to the main selection exactly as
+   * before. A configured effort overrides only that role; the automatic stall
+   * check may also run on its own lighter model.
+   */
+  function selectionForKind(effective, kind) {
+    const dedicatedStall = kind === 'stall'
+      && effective.stallSelection !== null
+      && effective.stallSelection !== undefined
+      && typeof effective.stallSelection === 'object'
+    const base = dedicatedStall ? effective.stallSelection : effective.activeSelection
+    if (base === undefined || base === null) return base
+    const effort = effective.roleEfforts !== null && typeof effective.roleEfforts === 'object'
+      ? effective.roleEfforts[kind]
+      : undefined
+    if (typeof effort !== 'string' || effort.length === 0) return base
+    return { ...base, reasoningEffort: effort }
   }
 
   /**
@@ -1483,7 +1661,7 @@ function applyOrchestratorPreset(ctx, config = {}) {
     async execute(args, exec) {
       if (exec.agent === undefined) throw new Error('orchestrator_plan needs a calling agent')
       const effective = effectiveFor(exec.agent)
-      const selection = effective.activeSelection
+      const selection = selectionForKind(effective, 'plan')
       if (selection === undefined) {
         throw new Error('No Orchestrator model is chosen. Tell the user they can pick one in the model menu Orchestrator row (or call orchestrator_select), then retry.')
       }
@@ -1621,7 +1799,7 @@ function applyOrchestratorPreset(ctx, config = {}) {
     async execute(args, exec) {
       if (exec.agent === undefined) throw new Error('orchestrator_decide needs a calling agent')
       const effective = effectiveFor(exec.agent)
-      const selection = effective.activeSelection
+      const selection = selectionForKind(effective, 'decide')
       if (selection === undefined) {
         throw new Error('No Orchestrator model is chosen. Tell the user to pick one in the model menu Orchestrator row.')
       }
@@ -1730,6 +1908,15 @@ function applyOrchestratorPreset(ctx, config = {}) {
         items: { type: 'string' },
         description: 'Paths (relative to the session working directory) to rendered screenshots or visual artifacts inspected for UI/HTML/SVG deliverables. The runtime turns supported PNG/JPEG/WebP/GIF files into real image attachments for the Orchestrator model.',
       },
+      fullDiff: {
+        type: 'boolean',
+        description: 'Send the complete repository diff this round instead of only what changed since the previous review.',
+      },
+      contextFiles: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'Read-only excerpts to attach for cross-file context: "path" or "path:start-end", relative to the workspace. Binary files, ignored paths and anything outside the repository are skipped.',
+      },
     }),
     output: {
       schema: objectSchema({
@@ -1805,7 +1992,7 @@ function applyOrchestratorPreset(ctx, config = {}) {
     async execute(args, exec) {
       if (exec.agent === undefined) throw new Error('orchestrator_review needs a calling agent')
       const effective = effectiveFor(exec.agent)
-      const selection = effective.activeSelection
+      const selection = selectionForKind(effective, 'review')
       if (selection === undefined) {
         throw new Error('No Orchestrator model is chosen. Tell the user to pick one in the model menu Orchestrator row.')
       }
@@ -1856,10 +2043,12 @@ function applyOrchestratorPreset(ctx, config = {}) {
         evidence = await collectRepositoryEvidence(cwd, exec.signal, diffMaxChars, priority, state.turnBaseHead)
       } catch {}
       // A re-review only needs the files that changed since the last round; the
-      // unchanged ones were already judged and are listed by name instead.
+      // unchanged ones were already judged and are listed by name instead. An
+      // explicit `fullDiff` request wins over the incremental window.
+      const wantFullDiff = args.fullDiff === true
       const evidenceText = evidence === undefined
         ? undefined
-        : (incrementalReview
+        : (incrementalReview && !wantFullDiff
             ? (diffEvidenceSince(state.reviewEvidence, evidence, Math.max(2000, diffMaxChars - 4000), priority) ?? evidence.text)
             : evidence.text)
 
@@ -1886,7 +2075,7 @@ function applyOrchestratorPreset(ctx, config = {}) {
       }
       const singleTurnEvidenceText = () => {
         if (evidence === undefined) return undefined
-        if (!incrementalReview) return evidence.text
+        if (!incrementalReview || wantFullDiff) return evidence.text
         return diffEvidenceSince(
           state.reviewEvidence,
           evidence,
@@ -1895,6 +2084,18 @@ function applyOrchestratorPreset(ctx, config = {}) {
           forceIncludePaths,
         ) ?? evidence.text
       }
+
+      // Project red lines and any explicitly requested code excerpts are
+      // read-only context: rules are static (they live in the cached prefix),
+      // excerpts are per-round.
+      const contextRoot = repoRoot ?? cwd
+      const reviewRules = reviewRulesFile === false
+        ? undefined
+        : readReviewRules(contextRoot, reviewRulesFile)
+      const contextExcerpts = readContextExcerpts(
+        contextRoot,
+        Array.isArray(args.contextFiles) ? args.contextFiles.filter(item => typeof item === 'string') : [],
+      )
 
       const round = state.reviewRoundsInTurn + 1
       const buildUserMessage = (textBody, imageList) => {
@@ -1906,6 +2107,10 @@ function applyOrchestratorPreset(ctx, config = {}) {
       }
       const buildSubmissionLines = (attachedImages, extraNotes, unchangedList) => [
         `Verification commands & real outputs:\n${clip(args.verification ?? '(none provided by Executor)', 6000)}`,
+        ...((() => {
+          const observed = shellCheckLines(state)
+          return observed.length === 0 ? [] : ['', ...observed]
+        })()),
         ...(Array.isArray(args.screenshots) && args.screenshots.length > 0
           ? [`Screenshots / visual artifacts:\n${args.screenshots.map(s => `- ${s}`).join('\n')}`]
           : []),
@@ -1935,6 +2140,7 @@ function applyOrchestratorPreset(ctx, config = {}) {
         const sections = [
           '[user requirements]',
           digest.userRequirements,
+          ...(reviewRules === undefined ? [] : ['', '[repository review rules]', reviewRules]),
           ...(state.plan ? ['', '[accepted plan]', clip(state.plan, 2500)] : []),
           ...(state.decisions.length > 0
             ? ['', '[design decisions]', ...state.decisions.slice(-3).map((d, i) => `(${i + 1}) ${d}`)]
@@ -1955,6 +2161,9 @@ function applyOrchestratorPreset(ctx, config = {}) {
               ]
             : []),
           ...(fullEvidence ? ['', fullEvidence] : []),
+          ...(contextExcerpts === undefined
+            ? []
+            : ['', '[requested code context — read only, for cross-file verification]', contextExcerpts.text]),
         ]
         return buildUserMessage(sections.join('\n'), [...digest.images, ...screenshotImages])
       }
@@ -2012,6 +2221,9 @@ function applyOrchestratorPreset(ctx, config = {}) {
           '',
           ...buildSubmissionLines(freshAdmitted.images, followUpNotes, unchangedCandidates),
           ...(evidenceText ? ['', evidenceText] : []),
+          ...(contextExcerpts === undefined
+            ? []
+            : ['', '[requested code context — read only, for cross-file verification]', contextExcerpts.text]),
           '',
           'Re-check the findings from your earlier review against the updated evidence and verification outputs above, and reply with the updated JSON verdict.',
         ]
@@ -2673,10 +2885,25 @@ function applyOrchestratorPreset(ctx, config = {}) {
       await captureTurnBaseHead(state, cwd, execution.signal).catch(() => {})
     }
 
-    const sampleBefore = (isShell || isUnknown) && !state.dirty && cwd !== undefined
+    // Sample around every shell/unknown call, even in an already dirty
+    // workspace: skipping the comparison made each read-only command bump the
+    // mutation counter, which in turn marked earlier passing checks `stale`.
+    const sampleBefore = (isShell || isUnknown) && cwd !== undefined
     const before = sampleBefore ? await workspaceFingerprint(cwd, execution.signal).catch(() => undefined) : undefined
 
+    const startedAt = Date.now()
     const result = await next()
+
+    // Record every shell command with the workspace counter it ran against, so
+    // the review can tell a check that still describes the workspace from one
+    // that predates the last edit. `check.seq` is refreshed below when this
+    // very command is the one that changed files.
+    const check = isShell
+      ? noteRecentCheck(state, shellCommandOf(execution), {
+          isError: result?.isError === true,
+          text: toolResultTextOf(result),
+        }, Date.now() - startedAt)
+      : undefined
 
     if (result?.isError === true) {
       state.errorStreak += 1
@@ -2696,6 +2923,9 @@ function applyOrchestratorPreset(ctx, config = {}) {
     const markWorkspaceDirty = () => {
       state.dirty = true
       state.mutationSeq = (state.mutationSeq ?? 0) + 1
+      // A formatter or coverage run may rewrite files as a side effect: the
+      // check itself is not stale relative to its own write, only to later ones.
+      if (check !== undefined) check.seq = state.mutationSeq
       state.reviewUnavailable = false
       state.reviewGate = 'needs_review'
       if (getSessionOrchestration(rootId)?.reviewGate !== state.reviewGate) {
@@ -2739,7 +2969,7 @@ function applyOrchestratorPreset(ctx, config = {}) {
     try {
       const effective = effectiveFor(agent)
       if (!effective.autoStallIntervention) return decision
-      const selection = effective.activeSelection
+      const selection = selectionForKind(effective, 'stall')
       if (selection === undefined) return decision
 
       const state = stateOf(effective.rootId)
@@ -2792,6 +3022,16 @@ function applyOrchestratorPreset(ctx, config = {}) {
       res.publishLive?.({
         status: 'done',
         summary: clip(guidance.split('\n').find(l => l.trim().length > 0) ?? 'Guidance ready', 120),
+      })
+      // Keep the automatic intervention in the panel's design-decision list so
+      // the user can review what the Orchestrator said without scrolling the
+      // transcript back to a notice message.
+      appendSessionOrchestrationEntry(effective.rootId, 'decisions', {
+        kind: 'stall',
+        step: payload.step,
+        text: clip(guidance, 600),
+        provider: selection.provider,
+        model: selection.model,
       })
       const notice = createNoticeMessage(
         `[Orchestrator stall intervention — step ${payload.step} (${routeLabel(selection.provider, selection.model)})]\n\n${guidance}`,

@@ -25,6 +25,12 @@ export const URGENT_SLICE_MIN_CHARS = 800
 const CLIP_MARKER_RESERVE = 64
 // The per-file stat list stops growing here, but the totals keep counting.
 export const DIFF_STAT_MAX_ROWS = 200
+// Repository review rules (`reviewRulesFile`) and requested code excerpts are
+// both read-only context for the reviewer, each with its own budget.
+export const REVIEW_RULES_MAX_CHARS = 4000
+export const CONTEXT_EXCERPT_MAX_CHARS = 8000
+export const CONTEXT_EXCERPT_MAX_FILES = 8
+export const CONTEXT_EXCERPT_MAX_LINES = 400
 
 /** Extensions no reviewer should ever receive as untracked source text. */
 export const BINARY_FILE_RE = /\.(?:png|jpe?g|gif|webp|ico|bmp|tiff?|psd|pdf|zip|gz|tgz|bz2|xz|7z|rar|jar|war|exe|dll|so|dylib|node|wasm|mp3|mp4|mov|avi|mkv|wav|flac|woff2?|ttf|otf|eot|class|pyc|o|a|dmg|iso|db|sqlite3?|parquet|avro)$/i
@@ -498,4 +504,140 @@ export function diffEvidenceSince(previous, current, charBudget, priority, force
     )
   }
   return sections.join('\n')
+}
+
+/**
+ * Read the repository's review rules file (`.dsh/orchestrator-review.md` by
+ * default), bounded in size and confined to the repository.
+ *
+ * The rules are project red lines the reviewer should always apply, so they
+ * travel in the static prefix of the review prompt. Anything that resolves
+ * outside the repository, is missing, or looks binary is ignored rather than
+ * failing the review.
+ */
+export function readReviewRules(rootDir, relativePath = '.dsh/orchestrator-review.md', maxChars = REVIEW_RULES_MAX_CHARS) {
+  if (rootDir === undefined || rootDir === null) return undefined
+  if (relativePath === false || typeof relativePath !== 'string' || relativePath.length === 0) return undefined
+  try {
+    const rootReal = realpathSync(rootDir)
+    const fileReal = realpathSync(resolve(rootReal, relativePath))
+    if (!isInsideRelative(relative(rootReal, fileReal))) return undefined
+    const stats = statSync(fileReal)
+    if (!stats.isFile() || stats.size === 0) return undefined
+    const text = readFileSync(fileReal, 'utf8')
+    if (text.slice(0, 4096).includes('\u0000')) return undefined
+    const trimmed = text.trim()
+    if (trimmed.length === 0) return undefined
+    return clip(trimmed, maxChars)
+  } catch {
+    return undefined
+  }
+}
+
+/** Parse `path` or `path:start-end` into `{ path, start?, end? }`. */
+export function parseContextSpec(raw) {
+  if (typeof raw !== 'string') return undefined
+  const value = raw.trim()
+  if (value.length === 0) return undefined
+  const ranged = /^(.*):(\d+)-(\d+)$/.exec(value)
+  if (ranged === null) return { path: value }
+  const start = Number(ranged[2])
+  const end = Number(ranged[3])
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start <= 0 || end < start) return undefined
+  return { path: ranged[1], start, end }
+}
+
+/**
+ * Read only the requested files (`contextFiles`) as numbered-line excerpts.
+ *
+ * A reviewer without filesystem tools cannot judge a cross-file contract from
+ * a three-line hunk, so the Executor may attach a bounded, read-only excerpt.
+ * Paths are realpath-checked against the repository root, binary/ignored files
+ * are skipped, and the whole block shares one character budget.
+ */
+export function readContextExcerpts(rootDir, specs, charBudget = CONTEXT_EXCERPT_MAX_CHARS) {
+  if (rootDir === undefined || rootDir === null || charBudget <= 0) return undefined
+  if (!Array.isArray(specs) || specs.length === 0) return undefined
+  const blocks = []
+  const included = []
+  const skipped = []
+  let used = 0
+  for (const raw of specs.slice(0, CONTEXT_EXCERPT_MAX_FILES)) {
+    const spec = parseContextSpec(raw)
+    if (spec === undefined) {
+      skipped.push(`${String(raw)} (invalid spec)`)
+      continue
+    }
+    if (BINARY_FILE_RE.test(spec.path) || UNTRACKED_NOISE_RE.test(spec.path)) {
+      skipped.push(`${spec.path} (binary or ignored path)`)
+      continue
+    }
+    let lines
+    try {
+      const rootReal = realpathSync(rootDir)
+      const fileReal = realpathSync(resolve(rootReal, spec.path))
+      const rel = relative(rootReal, fileReal)
+      if (!isInsideRelative(rel)) {
+        skipped.push(`${spec.path} (outside the repository)`)
+        continue
+      }
+      // The raw path may look harmless while a symlink resolves into `.git` or
+      // `node_modules`; re-check the real location before reading it. The noise
+      // regex is written with `/`, so normalize a Windows `path.relative()`.
+      const normalizedRel = rel.replace(/\\/g, '/')
+      if (BINARY_FILE_RE.test(normalizedRel) || UNTRACKED_NOISE_RE.test(normalizedRel)) {
+        skipped.push(`${spec.path} (binary or ignored path)`)
+        continue
+      }
+      const stats = statSync(fileReal)
+      if (!stats.isFile() || stats.size === 0) {
+        skipped.push(`${spec.path} (not a readable file)`)
+        continue
+      }
+      const text = readFileSync(fileReal, 'utf8')
+      if (text.slice(0, 4096).includes('\u0000')) {
+        skipped.push(`${spec.path} (binary)`)
+        continue
+      }
+      lines = text.split(/\r?\n/)
+    } catch {
+      skipped.push(`${spec.path} (not found)`)
+      continue
+    }
+    const start = spec.start ?? 1
+    if (start > lines.length) {
+      skipped.push(`${spec.path} (line range beyond the file)`)
+      continue
+    }
+    const end = Math.min(spec.end ?? lines.length, lines.length, start + CONTEXT_EXCERPT_MAX_LINES - 1)
+    const header = `--- ${spec.path}${spec.start === undefined ? '' : `:${start}-${end}`}`
+    const remaining = charBudget - used
+    if (remaining < header.length + 80) {
+      skipped.push(`${spec.path} (no budget left)`)
+      break
+    }
+    const body = []
+    let bodyUsed = 0
+    for (let index = start; index <= end; index += 1) {
+      const line = `${index}: ${lines[index - 1] ?? ''}`
+      if (bodyUsed + line.length + 1 > remaining - header.length - 1) break
+      body.push(line)
+      bodyUsed += line.length + 1
+    }
+    if (body.length === 0) {
+      skipped.push(`${spec.path} (no budget left)`)
+      continue
+    }
+    blocks.push(`${header}\n${body.join('\n')}`)
+    used += header.length + 1 + bodyUsed + 1
+    included.push({ path: spec.path, start, end: start + body.length - 1 })
+    if (used >= charBudget) break
+  }
+  if (blocks.length === 0 && skipped.length === 0) return undefined
+  const notes = skipped.length === 0 ? '' : `\n…[not attached: ${clip(skipped.join(', '), 400)}]`
+  return {
+    text: `${blocks.join('\n')}${notes}`,
+    included,
+    skipped,
+  }
 }

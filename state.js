@@ -68,15 +68,40 @@ export function normalizeBoolean(value) {
   return typeof value === 'boolean' ? value : undefined
 }
 
+/** Orchestrator call roles that may carry their own reasoning effort. */
+export const ORCH_ROLE_IDS = ['plan', 'decide', 'stall', 'review']
+
+/**
+ * Normalize a per-role effort map.
+ *
+ * `null` means "use the model's own default for every role" (an explicit
+ * opt-out), `undefined` means "nothing configured here"; an object keeps only
+ * the roles whose entry is a non-empty string.
+ */
+export function normalizeRoleEfforts(raw) {
+  if (raw === null) return null
+  if (typeof raw !== 'object' || raw === undefined || Array.isArray(raw)) return undefined
+  const out = {}
+  for (const role of ORCH_ROLE_IDS) {
+    const value = raw[role]
+    if (typeof value === 'string' && value.length > 0) out[role] = value
+  }
+  return out
+}
+
 function normalizeScopeEntry(raw) {
   if (typeof raw !== 'object' || raw === null) return undefined
   const selection = raw.selection === null ? null : normalizeSelection(raw.selection)
   const executorSelection = raw.executorSelection === null ? null : normalizeSelection(raw.executorSelection)
+  const stallSelection = raw.stallSelection === null ? null : normalizeSelection(raw.stallSelection)
+  const roleEfforts = normalizeRoleEfforts(raw.roleEfforts)
   const requireReview = normalizeBoolean(raw.requireReview)
   const autoStallIntervention = normalizeBoolean(raw.autoStallIntervention)
   if (
     selection === undefined
     && executorSelection === undefined
+    && stallSelection === undefined
+    && roleEfforts === undefined
     && requireReview === undefined
     && autoStallIntervention === undefined
   ) {
@@ -85,6 +110,8 @@ function normalizeScopeEntry(raw) {
   return {
     ...(selection === undefined ? {} : { selection }),
     ...(executorSelection === undefined ? {} : { executorSelection }),
+    ...(stallSelection === undefined ? {} : { stallSelection }),
+    ...(roleEfforts === undefined ? {} : { roleEfforts }),
     ...(requireReview === undefined ? {} : { requireReview }),
     ...(autoStallIntervention === undefined ? {} : { autoStallIntervention }),
     ...(typeof raw.pinnedAt === 'number' ? { pinnedAt: raw.pinnedAt } : {}),
@@ -99,6 +126,8 @@ export function loadStore() {
   const empty = {
     selection: undefined,
     executorSelection: undefined,
+    stallSelection: undefined,
+    roleEfforts: undefined,
     requireReview: undefined,
     autoStallIntervention: undefined,
     sessions: {},
@@ -108,6 +137,8 @@ export function loadStore() {
     if (typeof parsed !== 'object' || parsed === null) return empty
     const selection = parsed.selection === null ? null : normalizeSelection(parsed.selection)
     const executorSelection = parsed.executorSelection === null ? null : normalizeSelection(parsed.executorSelection)
+    const stallSelection = parsed.stallSelection === null ? null : normalizeSelection(parsed.stallSelection)
+    const roleEfforts = normalizeRoleEfforts(parsed.roleEfforts)
     const requireReview = normalizeBoolean(parsed.requireReview)
     const autoStallIntervention = normalizeBoolean(parsed.autoStallIntervention)
     const sessions = {}
@@ -118,7 +149,7 @@ export function loadStore() {
         if (normalized !== undefined) sessions[id] = normalized
       }
     }
-    return { selection, executorSelection, requireReview, autoStallIntervention, sessions }
+    return { selection, executorSelection, stallSelection, roleEfforts, requireReview, autoStallIntervention, sessions }
   } catch {
     return empty
   }
@@ -167,6 +198,8 @@ export function saveStore(doc) {
   const payload = {
     ...(doc.selection === undefined ? {} : { selection: doc.selection }),
     ...(doc.executorSelection === undefined ? {} : { executorSelection: doc.executorSelection }),
+    ...(doc.stallSelection === undefined ? {} : { stallSelection: doc.stallSelection }),
+    ...(doc.roleEfforts === undefined ? {} : { roleEfforts: doc.roleEfforts }),
     ...(doc.requireReview === undefined ? {} : { requireReview: doc.requireReview }),
     ...(doc.autoStallIntervention === undefined ? {} : { autoStallIntervention: doc.autoStallIntervention }),
     ...(entries.length === 0 ? {} : { sessions: Object.fromEntries(entries) }),
@@ -281,6 +314,22 @@ export function resolveEffectiveConfig(store, sessionId, defaults = {}) {
     ?? normalizeBoolean(defaults.autoStallIntervention)
     ?? DEFAULT_AUTO_STALL_INTERVENTION
 
+  // Per-role reasoning efforts follow the same precedence as the other knobs.
+  // `null` at the winning layer is an explicit opt-out ("use the model default").
+  // `loadStore()` always materializes every key (as `undefined` when unset), so
+  // a bare `in` check would make a missing preference shadow the preset config.
+  const roleEfforts = normalizeRoleEfforts(
+    sessionEntry !== undefined && sessionEntry.roleEfforts !== undefined
+      ? sessionEntry.roleEfforts
+      : (store.roleEfforts !== undefined ? store.roleEfforts : defaults.roleEfforts),
+  )
+
+  // A dedicated lightweight model for automatic stall checks; `null`/absent
+  // both mean "reuse the main Orchestrator model".
+  const stallSelection = sessionEntry !== undefined && sessionEntry.stallSelection !== undefined
+    ? sessionEntry.stallSelection
+    : (store.stallSelection !== undefined ? store.stallSelection : normalizeSelection(defaults.stallSelection))
+
   return {
     selection,
     selectionScope,
@@ -288,6 +337,10 @@ export function resolveEffectiveConfig(store, sessionId, defaults = {}) {
     executorSelection,
     executorScope,
     globalExecutorSelection: store.executorSelection,
+    roleEfforts,
+    globalRoleEfforts: store.roleEfforts,
+    stallSelection,
+    globalStallSelection: store.stallSelection,
     requireReview,
     autoStallIntervention,
   }
@@ -303,6 +356,10 @@ export function writeOrchestratorPreference({
   hasSelection = false,
   executorSelection,
   hasExecutorSelection = false,
+  stallSelection,
+  hasStallSelection = false,
+  roleEfforts,
+  hasRoleEfforts = false,
   requireReview,
   autoStallIntervention,
   pinned = false,
@@ -312,6 +369,8 @@ export function writeOrchestratorPreference({
     const next = { ...(target ?? {}) }
     if (hasSelection) next.selection = selection
     if (hasExecutorSelection) next.executorSelection = executorSelection
+    if (hasStallSelection) next.stallSelection = stallSelection
+    if (hasRoleEfforts) next.roleEfforts = roleEfforts
     if (requireReview !== undefined) next.requireReview = requireReview
     if (autoStallIntervention !== undefined) next.autoStallIntervention = autoStallIntervention
     if (pinned) next.pinnedAt = Date.now()
@@ -333,6 +392,8 @@ export function writeOrchestratorPreference({
       )
       if (hasSelection) store.selection = selection
       if (hasExecutorSelection) store.executorSelection = executorSelection
+      if (hasStallSelection) store.stallSelection = stallSelection
+      if (hasRoleEfforts) store.roleEfforts = roleEfforts
       if (requireReview !== undefined) store.requireReview = requireReview
       if (autoStallIntervention !== undefined) store.autoStallIntervention = autoStallIntervention
     }
@@ -345,16 +406,22 @@ export function writeOrchestratorPreference({
     )
     if (hasSelection) store.selection = selection
     if (hasExecutorSelection) store.executorSelection = executorSelection
+    if (hasStallSelection) store.stallSelection = stallSelection
+    if (hasRoleEfforts) store.roleEfforts = roleEfforts
     if (requireReview !== undefined) store.requireReview = requireReview
     if (autoStallIntervention !== undefined) store.autoStallIntervention = autoStallIntervention
     if (typeof sessionId === 'string' && sessionId.length > 0 && store.sessions[sessionId] !== undefined) {
       const entry = { ...store.sessions[sessionId] }
       if (hasSelection) delete entry.selection
       if (hasExecutorSelection) delete entry.executorSelection
+      if (hasStallSelection) delete entry.stallSelection
+      if (hasRoleEfforts) delete entry.roleEfforts
       if (requireReview !== undefined) delete entry.requireReview
       if (autoStallIntervention !== undefined) delete entry.autoStallIntervention
       const hasRemaining = 'selection' in entry
         || 'executorSelection' in entry
+        || 'stallSelection' in entry
+        || 'roleEfforts' in entry
         || entry.requireReview !== undefined
         || entry.autoStallIntervention !== undefined
       if (hasRemaining) {
@@ -672,4 +739,46 @@ export function getTurnPlannerUsage(sessionId, marker) {
   if (typeof sessionId !== 'string' || sessionId.length === 0) return undefined
   if (marker === undefined || marker === null) return undefined
   return turnUsageMap().get(usageKeyOf(sessionId, marker))
+}
+
+// ---------------------------------------------------------------------------
+// Cross-half control hooks (the panel's "stop / reset / bypass" requests)
+// ---------------------------------------------------------------------------
+//
+// The runtime owns the live per-task state (active calls, review session,
+// gate); the host route owns the HTTP endpoint the browser can reach. They run
+// in the same process but in different modules, and the browser half is
+// optional, so the hooks live in a `Symbol.for` registry exactly like the live
+// status map: presence of a hook is what tells the route the action is possible.
+
+const CONTROLS_KEY = Symbol.for('dsh-orchestrator-mode.controls')
+const MAX_CONTROL_TARGETS = 200
+
+function controlsMap() {
+  if (globalThis[CONTROLS_KEY] === undefined) globalThis[CONTROLS_KEY] = new Map()
+  return globalThis[CONTROLS_KEY]
+}
+
+/**
+ * Publish `{ interrupt, resetReviewSession, bypassGateOnce }` for one root
+ * session. Returns a disposer; re-registering replaces the previous hooks.
+ */
+export function registerOrchestratorControls(rootId, controls) {
+  if (typeof rootId !== 'string' || rootId.length === 0) return () => {}
+  if (controls === null || typeof controls !== 'object') return () => {}
+  const map = controlsMap()
+  map.set(rootId, controls)
+  if (map.size > MAX_CONTROL_TARGETS) {
+    const oldest = map.keys().next().value
+    if (oldest !== undefined && oldest !== rootId) map.delete(oldest)
+  }
+  return () => {
+    if (map.get(rootId) === controls) map.delete(rootId)
+  }
+}
+
+/** The live controls for one root session, or undefined when none is known. */
+export function getOrchestratorControls(rootId) {
+  if (typeof rootId !== 'string' || rootId.length === 0) return undefined
+  return controlsMap().get(rootId)
 }

@@ -16,6 +16,7 @@
 ## 为什么更省 Token 且高质量？
 
 - **高频检索与试错留在廉价模型**：`grep`、`glob`、`read`、`edit`、`bash` 构建与单测循环全部由更快、更实惠的执行器模型完成，Orchestrator 不为每一步工具调用重复付费。
+- **实测输出由运行时交叉核验**：执行器提交的 `verification` 文本下方会附上运行时真实观测到的 `[runtime-observed shell checks]`：命令、退出状态、耗时与输出尾部，并标记 `fresh` / `stale`（该检查之后工作区又被改动）。漏贴、复用旧结果会被直接暴露给审查者。
 - **摘要优先而非整段对话重放**：`orchestrator_plan` / `orchestrator_decide` / `orchestrator_review` 仅发送全部用户原始要求、相关文件摘要、真实 `git diff`（自动过滤 lockfile 与构建产物）以及实测输出，避免把数万 token 的原始读取日志灌给顶尖模型。
 - **结构化质量闸门（`orchestrator_review`）**：审查返回结构化 JSON（`pass` / `pass_with_notes` / `fail` + `blocker` / `major` / `minor` / `nit`）。存在任何 `blocker` 或 `major` 时，运行时自动锁住收尾闸门并要求执行器修复后复审（默认最多 3 轮防死循环）。若审查回复不是合法 JSON，会先做一次只重发草稿与 Schema 的轻量修复，仍失败才锁闸门。
 - **送审证据完整**：除 `git diff` 外，还会读取**未跟踪新文件**的源码内容；仓库尚未有首个提交（unborn `HEAD`）时同样包含暂存区改动，避免「只看到文件名、看不到新文件代码」。执行器在送审前先 `git commit` 也不影响审查：运行时按回合起点 `HEAD` 对比，并附上本回合的提交摘要。
@@ -26,6 +27,7 @@
 - **复核延续同一审查会话**：同一任务的多次审查共用一个审查会话（稳定的 `sessionId` + 回传 `replayState`），上一轮结论以 assistant 消息保留在对话里，模型路由可复用前缀、也便于做前缀缓存；模型或需求变化时自动重置会话并发送完整 diff。
 - **共用系统提示前缀**：规划、决策、审查使用同一段系统提示前缀，按用途追加各自的角色段，减少不同调用间的提示差异。
 - **用量里直接显示缓存**：`orchestrator_plan` / `decide` / `review` 的工具结果会显示本次调用 `N in / M out (P% cached)`。
+- **按需补上下文**：`orchestrator_review` 新增 `fullDiff: true`（本轮强制发送完整 diff）与 `contextFiles: ["path", "path:2-40"]`（只读、带行号的摘录，独立 8000 字预算，仓库外/二进制/忽略目录会被拒绝并注明），让没有文件系统工具的审查者也能核对跨文件约定。
 - **截图真的能「看」**：`orchestrator_review` 的 `screenshots` 会把工作区内的 PNG / JPEG / WebP / GIF 经 DSH 附件服务转为**真实图片附件**交给 Orchestrator；模型不支持图像或宿主缺少附件服务时自动退化为路径说明，绝不阻断审查。
 - **连续报错自动介入**：同一任务连续 2 次工具失败时，`agent/pre-step` 会触发 Orchestrator 轻量诊断（无异常输出 `NO_CONCERNS` 静默放行，有偏航则给出具体排查指令）。
 - **只读命令不误判脏状态**：Shell 工具通过 Git 仓库指纹（`status` + `HEAD` + 脏文件内容，不再跑全量 `git diff`）比对前后变更，`ls` / `git status` / 跑单测不会误触发交付审查；已存在的未跟踪文件被改写也能识别。
@@ -46,8 +48,8 @@
 - **计划**：最近一次 `orchestrator_plan` 的完整计划，超过 3 行可展开/收起。
 - **检查清单**：执行器 `todo_write` 的最新清单，带 `✓` / `▶` / `○` 状态与完成数。
 - **步骤流**：本轮工具调用按时间排列，`orchestrator_*` 步标记为规划者、其余标记为执行者，显示 `进行中` / `失败` / `已取消` / 耗时；步骤较多或出现失败时提供 `全部` / `规划者步骤` / `失败步骤` 过滤，失败的步骤可点开查看报错摘要。
-- **审查**：最近一次 `orchestrator_review` 的摘要、`blocker` / `major` 问题清单与「需求核对 N/M」；多轮审查时顶部显示 `R1 ✗ · R2 ✓` 轨迹，点击可回看任一轮。顶部徽标同时显示质量闸门状态（待审查 / 闸门锁定 / 已通过 / 达上限放行）；尚无改动或已通过时不再误显示「待审查」。
-- **设计决策**：本任务 `orchestrator_decide` 的最近几条决策，宿主重启后同样可从会话事件回放。
+- **审查**：最近一次 `orchestrator_review` 的摘要、`blocker` / `major` 问题清单与「需求核对 N/M」；多轮审查时顶部显示 `R1 ✗ · R2 ✓` 轨迹，点击可回看任一轮。顶部徽标同时显示质量闸门状态（待审查 / 闸门锁定 / 已通过 / 达上限放行）；尚无改动或已通过时不再误显示「待审查」。审查区提供 **`重置审查会话`** 与（闸门锁定时）**`本次放行`** 两个轻量控制。
+- **设计决策**：本任务 `orchestrator_decide` 的最近几条决策，宿主重启后同样可从会话事件回放；自动卡点介入的建议也以 `卡点 · #步数` 标记进入同一列表，事后可回看。
 - **缓存占比**：席位、本轮用量与本任务累计均按「总输入 = 未命中输入 + 读缓存 + 写缓存」展示命中率，上游未上报时显示「缓存未上报」。
 - **复核模式**：顶部标签显示当前是多轮复核还是单轮（无缓存 / 超预算 / 线程重建），长线程超过 6 轮会自动换新会话重建，避免破坏上游前缀缓存。
 
@@ -67,6 +69,9 @@
 | `timeoutSeconds` | `300` | 单次 Orchestrator 调用超时（秒） |
 | `diffMaxChars` | `28000` | 送审 `git diff` 字符预算 |
 | `outputMaxChars` | `14000` | 单次规划 / 决策输出截断上限（字符） |
+| `roleEfforts` | 未设置 | 按阶段覆盖推理强度，如 `{ plan: high, decide: low, stall: low, review: high }`；未配置项继承主 Orchestrator 的强度 |
+| `stallSelection` | 未设置 | 自动卡点诊断专用的轻量模型（`{ provider, model, reasoningEffort? }`），未设时复用主 Orchestrator |
+| `reviewRulesFile` | `.dsh/orchestrator-review.md` | 仓库级审查红线文件（相对仓库根，限 4000 字）；设为 `false` 关闭 |
 | `reviewThread` | `'auto'` | 复核是否复用同一审查会话：`'auto'`（默认，前缀缓存可达时复用）、`'always'`、`'off'` |
 | `incrementalReview` | `true` | 复核时只发送自上次审查以来变化的文件；`false` 则每轮发送完整 diff |
 

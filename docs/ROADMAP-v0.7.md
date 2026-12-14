@@ -7,7 +7,7 @@
 
 本文档为 `v0.6.3` 之后的迭代规划清单，按「边界 Bug 止血 → 性能与交互打磨 → 核心能力增强 → 调度与易用性进阶」划分为四个批次：`v0.6.4` 与 `v0.6.6`（已发布），以及待排期的 `v0.7.0`、`v0.7.1`，共 20 项可执行条目。
 
-> **实现状态**：`v0.6.4` 与 `v0.6.6` 已完成（`13 / 20` 已完成），下一批 `v0.7.0` 待排期。
+> **实现状态**：`v0.6.4`、`v0.6.6` 与 `v0.7.0` 已完成（`17 / 20` 已完成），下一批 `v0.7.1` 待排期。
 >
 > **版本序列**：批次版本号保持连续，不再跳号。`v0.6.5` 当初被「适配 DSH 0.3.0-rc.1」的兼容发布占用（不在本清单 20 项内），曾把原计划的批次整体后移一位；`v0.6.6` 落地后，剩余两个批次恢复从 `v0.7.0` 开始连续编号。已发布版本的说明（`docs/release/v0.6.5.md` 等）保留当时表述，不回改。
 >
@@ -16,7 +16,7 @@
 > | `v0.6.4` | 第一批 · P0/P1 边界 Bug 与正确性修复 | 已发布 | 1–9 |
 > | `v0.6.5` | 兼容发布（DSH `0.3.0-rc.1`，不属于本清单） | 已发布 | — |
 > | `v0.6.6` | 第二批 · P2 性能、状态一致性与交互/文案打磨 | 已发布 | 10–13 |
-> | `v0.7.0` | 第三批 · P1 核心功能增强 | 待排期 | 14–17 |
+> | `v0.7.0` | 第三批 · P1 核心功能增强 | 已完成（待发布） | 14–17 |
 > | `v0.7.1` | 第四批 · P2/P3 调度与易用性进阶 | 待排期 | 18–20 |
 
 ---
@@ -38,10 +38,10 @@
 | `v0.6.6` | P2 | `[x]` | 11 | 消除 `/orchestration` 冗余扫描并补全重启回放精度 | `ui.js` | 复用增量 `inspectSession`，恢复多轮历史与缓存占比回放 |
 | `v0.6.6` | P2 | `[x]` | 12 | 优化大变更下的 Diff 预算切片与省略提示 | `evidence.js` | 防止单个大 `urgent` 文件饿死其余改动，避免 stat 静默截断 |
 | `v0.6.6` | P2 | `[x]` | 13 | 修复编排面板/Dock 状态滞留与文案文档漂移 | `client.js`, `README.md` | 补齐轮次复位、横幅自动消失、焦点循环与过期文案更新 |
-| `v0.7.0` | P1 | `[ ]` | 14 | 运行时实测验证证据交叉核验（`[runtime-observed checks]`） | `index.js` | 审查者直接看到真实命令退出码与是否 `stale`，防止漏报/虚报 |
-| `v0.7.0` | P1 | `[ ]` | 15 | 按角色拆分推理强度与轻量卡点模型 | `state.js`, `index.js`, `ui.js`, `client.js`, `cordis.patch.yml` | `decide` / `stall` 降延迟省 Token，`plan` / `review` 保持深度 |
-| `v0.7.0` | P1 | `[ ]` | 16 | 编排面板轻量控制与卡点介入历史入栏 | `state.js`, `index.js`, `ui.js`, `client.js` | 支持点停调用、重置审查会话、单次放行、查看自动纠偏轨迹 |
-| `v0.7.0` | P1 | `[ ]` | 17 | 仓库级审查规则与按需代码上下文参数 | `index.js`, `evidence.js` | 自动注入项目红线，支持 `fullDiff` 与只读 `contextFiles` 切片 |
+| `v0.7.0` | P1 | `[x]` | 14 | 运行时实测验证证据交叉核验（`[runtime-observed checks]`） | `index.js` | 审查者直接看到真实命令退出码与是否 `stale`，防止漏报/虚报 |
+| `v0.7.0` | P1 | `[x]` | 15 | 按角色拆分推理强度与轻量卡点模型 | `state.js`, `index.js`, `ui.js`, `client.js`, `cordis.patch.yml` | `decide` / `stall` 降延迟省 Token，`plan` / `review` 保持深度 |
+| `v0.7.0` | P1 | `[x]` | 16 | 编排面板轻量控制与卡点介入历史入栏 | `state.js`, `index.js`, `ui.js`, `client.js` | 支持点停调用、重置审查会话、单次放行、查看自动纠偏轨迹 |
+| `v0.7.0` | P1 | `[x]` | 17 | 仓库级审查规则与按需代码上下文参数 | `index.js`, `evidence.js` | 自动注入项目红线，支持 `fullDiff` 与只读 `contextFiles` 切片 |
 | `v0.7.1` | P2 | `[ ]` | 18 | 主/备 Orchestrator 模型自动降级（Fallback） | `state.js`, `index.js`, `ui.js`, `client.js` | 限流或超时时自动切备用模型，而非直接跳过规划/放行审查 |
 | `v0.7.1` | P2 | `[ ]` | 19 | 双模型搭配预设（Profiles） | `state.js`, `ui.js`, `client.js` | 一键切换常用 `Orchestrator + Executor + 推理强度` 组合 |
 | `v0.7.1` | P3 | `[ ]` | 20 | 高级参数 UI 化、缓存趋势与回合复盘导出 | `state.js`, `index.js`, `ui.js`, `client.js` | 免改 YAML 热调参数，支持 PR 摘要导出与 finding 快捷回填 |
@@ -213,7 +213,7 @@
 
 ## 第三批（`v0.7.0`）· P1 核心功能增强
 
-### 14. [ ] 运行时实测验证证据交叉核验（`[runtime-observed checks]`）
+### 14. [x] 运行时实测验证证据交叉核验（`[runtime-observed checks]`）
 
 - **位置**：`index.js`（`stateOf`、`tools/execute`、`orchestrator_review.execute` L1689）
 - **背景动机**：
@@ -226,7 +226,7 @@
 - **验收标准**：
   - 先跑测试通过再改文件且未重跑，`orchestrator_review` 发送给 Orchestrator 的消息中包含该命令并标记为 `stale`；改完后重跑通过则标记为 `fresh`。
 
-### 15. [ ] 按角色拆分推理强度与轻量卡点模型
+### 15. [x] 按角色拆分推理强度与轻量卡点模型
 
 - **位置**：`state.js`、`index.js`（`plan` / `decide` / `stall` / `review` 调用入口）、`ui.js`、`client.js`、`cordis.patch.yml`
 - **背景动机**：
@@ -239,7 +239,7 @@
 - **验收标准**：
   - 配置 `roleEfforts: { review: 'high', stall: 'low' }` 后，两次调用实际传入 `prepareCall` 的 `reasoningEffort` 分别匹配，且未配置项回退到主选择。
 
-### 16. [ ] 编排面板轻量控制与卡点介入历史入栏
+### 16. [x] 编排面板轻量控制与卡点介入历史入栏
 
 - **位置**：`state.js`、`index.js`（`interruptActiveCalls` L493–L499、`agent/pre-step` L2543–L2555、`orchestrator_review`）、`ui.js`、`client.js`（Dock、编排面板、`/orchestrator` 命令 L2579–L2611）
 - **背景动机**：
@@ -253,7 +253,7 @@
   - 三个控制动作在非法来源 / 非 loopback 请求下返回 `403`；正常触发可中断活跃调用、递增 `reviewEpoch`、或单次放行当前锁定的闸门。
   - 触发自动卡点介入后，编排面板可见对应建议及触发步数；`/orchestrator` 可直接唤起编排面板。
 
-### 17. [ ] 仓库级审查规则与按需代码上下文参数
+### 17. [x] 仓库级审查规则与按需代码上下文参数
 
 - **位置**：`index.js`（`orchestrator_review` 参数与执行路径）、`evidence.js`
 - **背景动机**：
