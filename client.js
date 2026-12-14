@@ -30,6 +30,13 @@ window.__ModuleLoader__.load({
     const ORCH_TAB_RETRY_MS = 200
     const ORCH_TAB_MAX_RETRIES = 150
     const ORCH_POLL_LIVE_MS = 2_000
+    // How long a finished review banner stays in the composer dock, and which
+    // live statuses count as a finished banner.
+    const DOCK_BANNER_MS = 15_000
+    const TERMINAL_DOCK_STATUSES = new Set(['review_pass', 'review_fail', 'no_concerns', 'unavailable'])
+    // Elements the dialog's Tab loop may land on. `tabindex="-1"` stays out so
+    // the container itself never traps focus.
+    const FOCUSABLE_SELECTOR = 'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
     const ORCH_POLL_IDLE_MS = 8_000
     const ORCH_POLL_ERROR_MS = 15_000
 
@@ -105,7 +112,7 @@ window.__ModuleLoader__.load({
           tabOrchHint: '规划任务 · 设计决策 · 审查最终结果（建议顶尖模型）',
           tabExec: '执行器模型',
           tabExecHint: '检索 · 编辑 · 构建与测试（建议更快、更低成本模型）',
-          execFollowNote: '执行器即当前对话的主运行模型，也可直接在右下角模型菜单的「模型」行中切换；此处修改会同步当前对话模型并保存为新 Orchestrator 对话默认值。',
+          execFollowNote: '执行器即当前对话的主运行模型，也可直接在右下角模型菜单的「模型」行中切换。此处修改默认只作用于当前对话；勾选「同时设为新对话默认」后，才会更新新对话的默认值。',
           execCurrentActive: '当前对话执行器',
           execResetRow: '跟随对话当前模型（不预设覆盖）',
           execResetDesc: '新建 Orchestrator 对话时沿用 DSH 默认模型，不自动切换',
@@ -114,7 +121,7 @@ window.__ModuleLoader__.load({
           requireReviewLabel: '最终审查闸门',
           requireReviewHint: '修改文件后必须通过 orchestrator_review 才能结束回合',
           autoStallLabel: '连续报错自动介入',
-          autoStallHint: '连续 2 次工具失败时由 Orchestrator 诊断卡点',
+          autoStallHint: '连续 2 次工具失败，或连续 3 次 Shell 命令失败（修改-测试循环）时由 Orchestrator 诊断卡点',
           searchPlaceholder: '搜索模型或提供方…',
           loading: '正在读取模型目录…',
           empty: '没有可用的模型路由。',
@@ -144,7 +151,11 @@ window.__ModuleLoader__.load({
           phaseReview: 'Orchestrator 最终审查中',
           waitedPrefix: '已等待',
           progressSuffix: '字',
-          interruptHint: '单次最长 5 分钟，发送消息或点击停止可打断',
+          interruptHint: seconds => {
+            const value = typeof seconds === 'number' && Number.isFinite(seconds) && seconds > 0 ? Math.round(seconds) : 300
+            const label = value % 60 === 0 ? `${value / 60} 分钟` : `${value} 秒`
+            return `单次最长 ${label}，发送消息或点击停止可打断`
+          },
           noConcerns: 'Orchestrator 卡点检查：方向正常',
           reviewPassDock: 'Orchestrator 最终审查通过',
           reviewFailDock: 'Orchestrator 审查发现需修复问题',
@@ -236,7 +247,7 @@ window.__ModuleLoader__.load({
           tabOrchHint: 'Task planning · design decisions · final review (top-tier model recommended)',
           tabExec: 'Executor model',
           tabExecHint: 'Search · edit · build & test (faster, lower-cost model recommended)',
-          execFollowNote: 'The Executor runs the active conversation loop and can also be switched from the native Model row in the model menu. Selecting here syncs the session model and saves a default for new Orchestrator chats.',
+          execFollowNote: 'The Executor runs the active conversation loop and can also be switched from the native Model row in the model menu. Picking here affects this chat only; tick "Also set as default for new chats" to change the default new chats start from.',
           execCurrentActive: 'Active session Executor',
           execResetRow: 'Follow DSH default model (no auto-switch)',
           execResetDesc: 'Keep the default DSH model when opening new Orchestrator chats',
@@ -245,7 +256,7 @@ window.__ModuleLoader__.load({
           requireReviewLabel: 'Final review gate',
           requireReviewHint: 'Require passing orchestrator_review before completing edited turns',
           autoStallLabel: 'Auto stall intervention',
-          autoStallHint: 'Intervene after 2 consecutive tool failures',
+          autoStallHint: 'Intervene after 2 consecutive tool failures, or 3 consecutive failing shell commands (edit-test loop)',
           searchPlaceholder: 'Search models or providers…',
           loading: 'Loading model directory…',
           empty: 'No model routes are available.',
@@ -275,7 +286,11 @@ window.__ModuleLoader__.load({
           phaseReview: 'Orchestrator reviewing',
           waitedPrefix: 'waiting',
           progressSuffix: ' chars',
-          interruptHint: 'up to 5 min; send a message or stop to interrupt',
+          interruptHint: seconds => {
+            const value = typeof seconds === 'number' && Number.isFinite(seconds) && seconds > 0 ? Math.round(seconds) : 300
+            const label = value % 60 === 0 ? `${value / 60} min` : `${value} s`
+            return `up to ${label}; send a message or stop to interrupt`
+          },
           noConcerns: 'Orchestrator stall check: on track',
           reviewPassDock: 'Orchestrator final review passed',
           reviewFailDock: 'Orchestrator review requested fixes',
@@ -703,6 +718,29 @@ window.__ModuleLoader__.load({
       let sidebarReady = false
       const dialogHosts = []
 
+      // A browser tab that stays open all day visits many conversations; the
+      // panel only ever polls one or two, so the rest is pure leak. Both caches
+      // are bounded with Map/Set insertion order as LRU order.
+      const SESSION_CACHE_LIMIT = 200
+
+      function rememberSession(key, value) {
+        bySession.delete(key)
+        bySession.set(key, value)
+        if (bySession.size > SESSION_CACHE_LIMIT) {
+          const oldest = bySession.keys().next().value
+          if (oldest !== undefined && oldest !== key) bySession.delete(oldest)
+        }
+      }
+
+      function markAutoSyncedBlank(sessionId) {
+        autoSyncedBlank.delete(sessionId)
+        autoSyncedBlank.add(sessionId)
+        if (autoSyncedBlank.size > SESSION_CACHE_LIMIT) {
+          const oldest = autoSyncedBlank.values().next().value
+          if (oldest !== undefined && oldest !== sessionId) autoSyncedBlank.delete(oldest)
+        }
+      }
+
       function emit() {
         for (const fn of listeners) {
           try { fn() } catch {}
@@ -851,7 +889,7 @@ window.__ModuleLoader__.load({
             try {
               const payload = JSON.parse(event.data)
               const prev = bySession.get(sessionId) ?? {}
-              bySession.set(sessionId, {
+              rememberSession(sessionId, {
                 ...prev,
                 live: payload.live === null ? undefined : payload.live,
               })
@@ -884,7 +922,7 @@ window.__ModuleLoader__.load({
             const merged = next.providers === undefined && prev?.providers !== undefined
               ? { ...next, providers: prev.providers }
               : next
-            bySession.set(key, merged)
+            rememberSession(key, merged)
             emit()
 
             // When entering a blank Orchestrator session with a saved Executor default,
@@ -897,7 +935,7 @@ window.__ModuleLoader__.load({
               && merged.executorSelection
               && !autoSyncedBlank.has(sessionId)
             ) {
-              autoSyncedBlank.add(sessionId)
+              markAutoSyncedBlank(sessionId)
               const sm = merged.sessionModel
               const ex = merged.executorSelection
               if (!sm || sm.provider !== ex.provider || sm.model !== ex.model || sm.reasoningEffort !== ex.reasoningEffort) {
@@ -918,7 +956,7 @@ window.__ModuleLoader__.load({
         const key = sessionId ?? '__global__'
         const prev = bySession.get(key)
         if (prev !== undefined) {
-          bySession.set(key, {
+          rememberSession(key, {
             ...prev,
             selection: res.selection,
             selectionScope: res.selectionScope,
@@ -1062,6 +1100,7 @@ window.__ModuleLoader__.load({
       const searchRef = useRef(null)
       const orchTabRef = useRef(null)
       const execTabRef = useRef(null)
+      const dialogRef = useRef(null)
 
       const isPrimary = store.isPrimaryDialogHost(hostId)
       const activeOpen = open && isPrimary
@@ -1098,6 +1137,32 @@ window.__ModuleLoader__.load({
             setRoleTab(nextTab)
             const nextEl = nextTab === 'orchestrator' ? orchTabRef.current : execTabRef.current
             nextEl?.focus?.()
+            return
+          }
+          // Keep Tab inside the modal: the overlay is not a native <dialog>, so
+          // without this the focus ring walks into the page behind it.
+          if (event.key === 'Tab') {
+            const container = dialogRef.current
+            if (container === null || typeof container?.querySelectorAll !== 'function') return
+            const focusable = [...container.querySelectorAll(FOCUSABLE_SELECTOR)]
+              .filter(element => element !== null && element.disabled !== true && typeof element.focus === 'function')
+            if (focusable.length === 0) return
+            const first = focusable[0]
+            const last = focusable[focusable.length - 1]
+            const active = typeof document === 'undefined' ? undefined : document.activeElement
+            const current = active ?? event.target
+            const inside = focusable.includes(current)
+            if (event.shiftKey === true) {
+              if (!inside || current === first) {
+                event.preventDefault()
+                last.focus()
+              }
+              return
+            }
+            if (!inside || current === last) {
+              event.preventDefault()
+              first.focus()
+            }
           }
         }
         window.addEventListener('keydown', onKey)
@@ -1105,7 +1170,7 @@ window.__ModuleLoader__.load({
           window.clearTimeout(timer)
           window.removeEventListener('keydown', onKey)
         }
-      }, [activeOpen, initialTab, store])
+      }, [activeOpen, initialTab, sessionId, store])
 
       // A blank conversation is still *one* conversation: its pick must not
       // rewrite the global default, or switching models in a fresh chat would
@@ -1187,6 +1252,7 @@ window.__ModuleLoader__.load({
         }, h('div', {
           className: 'dsh-orch-dialog',
           role: 'dialog',
+          ref: dialogRef,
           'aria-modal': 'true',
           'aria-label': copy.title,
           tabIndex: -1,
@@ -1493,6 +1559,27 @@ window.__ModuleLoader__.load({
         return () => window.clearInterval(id)
       }, [running])
 
+      // A finished review banner is time-based, so it needs a timer of its own:
+      // the old code only re-rendered on incoming events, and a quiet terminal
+      // state left the banner on screen until something unrelated happened.
+      const terminal = state.active && live !== undefined
+        && typeof live.status === 'string'
+        && TERMINAL_DOCK_STATUSES.has(live.status)
+        && typeof live.updatedAt === 'number'
+      const bannerVisible = terminal
+        && live.updatedAt > store.getDismissedAt()
+        && Date.now() - live.updatedAt < DOCK_BANNER_MS
+
+      // Depend on the banner's identity rather than on elapsed time: a clock
+      // reading in the deps would tear down and re-register the timer on every
+      // unrelated store notification.
+      useEffect(() => {
+        if (!bannerVisible) return
+        const remaining = Math.max(0, DOCK_BANNER_MS - Math.max(0, Date.now() - live.updatedAt))
+        const id = window.setTimeout(() => setNow(Date.now()), remaining + 50)
+        return () => window.clearTimeout(id)
+      }, [bannerVisible, live?.updatedAt, live?.status])
+
       if (!state.active || live === undefined) return null
 
       if (running) {
@@ -1501,36 +1588,33 @@ window.__ModuleLoader__.load({
         let line = `${head} (${live.model})`
         if (typeof live.chars === 'number' && live.chars > 0) line += ` · ${live.chars}${copy.progressSuffix}`
         if (secs >= 15) line += ` · ${copy.waitedPrefix} ${secs}s`
-        if (secs >= 35) line += ` · ${copy.interruptHint}`
+        if (secs >= 35) line += ` · ${copy.interruptHint(state?.timeoutSeconds)}`
         return h('div', { className: 'dsh-orch-dock', role: 'status' }, [
           h('span', { className: 'dsh-orch-dot', key: 'd', 'aria-hidden': true }),
           h('span', { className: 'dsh-orch-dock-text', key: 't' }, line),
         ])
       }
 
-      const dismissedAt = store.getDismissedAt()
-      if (typeof live.updatedAt === 'number' && live.updatedAt > dismissedAt && Date.now() - live.updatedAt < 15_000) {
-        if (live.status === 'review_pass' || live.status === 'review_fail' || live.status === 'no_concerns' || live.status === 'unavailable') {
-          const textLine = live.status === 'review_pass'
-            ? `${copy.reviewPassDock}${live.summary ? ` · ${live.summary}` : ''}`
-            : live.status === 'review_fail'
-              ? `${copy.reviewFailDock}${live.summary ? ` · ${live.summary}` : ''}`
-              : live.status === 'unavailable'
-                ? `${copy.unavailableHint}${live.summary ? ` · ${live.summary}` : ''}`
-                : copy.noConcerns
-          const dataState = live.status === 'review_pass' ? 'pass' : (live.status === 'review_fail' || live.status === 'unavailable') ? 'fail' : 'info'
-          return h('div', { className: 'dsh-orch-dock', 'data-state': dataState, role: 'status' }, [
-            h(OrchestratorGlyph, { key: 'g' }),
-            h('span', { className: 'dsh-orch-dock-text', key: 't' }, textLine),
-            h('button', {
-              key: 'x',
-              type: 'button',
-              className: 'dsh-orch-dock-close',
-              'aria-label': copy.close,
-              onClick: () => store.dismissDock(live.updatedAt),
-            }, '×'),
-          ])
-        }
+      if (bannerVisible) {
+        const textLine = live.status === 'review_pass'
+          ? `${copy.reviewPassDock}${live.summary ? ` · ${live.summary}` : ''}`
+          : live.status === 'review_fail'
+            ? `${copy.reviewFailDock}${live.summary ? ` · ${live.summary}` : ''}`
+            : live.status === 'unavailable'
+              ? `${copy.unavailableHint}${live.summary ? ` · ${live.summary}` : ''}`
+              : copy.noConcerns
+        const dataState = live.status === 'review_pass' ? 'pass' : (live.status === 'review_fail' || live.status === 'unavailable') ? 'fail' : 'info'
+        return h('div', { className: 'dsh-orch-dock', 'data-state': dataState, role: 'status' }, [
+          h(OrchestratorGlyph, { key: 'g' }),
+          h('span', { className: 'dsh-orch-dock-text', key: 't' }, textLine),
+          h('button', {
+            key: 'x',
+            type: 'button',
+            className: 'dsh-orch-dock-close',
+            'aria-label': copy.close,
+            onClick: () => store.dismissDock(live.updatedAt),
+          }, '×'),
+        ])
       }
 
       return null
@@ -1585,7 +1669,7 @@ window.__ModuleLoader__.load({
         const secs = Math.max(0, Math.floor((now - startedAt) / 1000))
         const parts = [modelName, requestHint].filter(Boolean)
         if (secs >= 15) parts.push(`${copy.waitedPrefix} ${secs}s`)
-        if (secs >= 35) parts.push(copy.interruptHint)
+        if (secs >= 35) parts.push(copy.interruptHint(state?.timeoutSeconds))
         return h('div', { className: 'dsh-orch-tool' },
           h('div', { className: 'dsh-orch-tool-head' }, [
             h('span', { className: 'dsh-orch-dot', key: 'd', 'aria-hidden': true }),
@@ -2068,10 +2152,18 @@ window.__ModuleLoader__.load({
       const reviewHistory = Array.isArray(snapshot?.reviewHistory)
         ? snapshot.reviewHistory.filter(item => item !== null && typeof item === 'object')
         : (review === undefined ? [] : [review])
-      const [selectedRound, setSelectedRound] = useState(undefined)
+      // A pick is a *pin* on the trail the reader was looking at. Recording the
+      // trail's identity with it means a newly arrived round retires the pin on
+      // its own: no effect, no double render, and the view still follows the
+      // latest round unless the reader deliberately stepped back.
+      const trailKey = `${reviewHistory.length}|${reviewHistory
+        .map(entry => `${typeof entry?.round === 'number' ? entry.round : ''}@${typeof entry?.at === 'number' ? entry.at : ''}`)
+        .join('|')}`
+      const [pinned, setPinned] = useState(undefined)
+      const pinnedRound = pinned !== undefined && pinned.trailKey === trailKey ? pinned.index : undefined
       const trailSelection = typeof reviewIndex === 'number'
         ? reviewIndex
-        : (typeof selectedRound === 'number' ? selectedRound : reviewHistory.length - 1)
+        : (typeof pinnedRound === 'number' ? pinnedRound : reviewHistory.length - 1)
       const activeReview = reviewHistory[trailSelection] ?? review
       const [stepFilter, setStepFilter] = useState('all')
       const reviewGate = typeof snapshot?.reviewGate === 'string' && snapshot.reviewGate.length > 0
@@ -2161,7 +2253,7 @@ window.__ModuleLoader__.load({
               'data-tone': reviewTone(entry.verdict),
               'data-selected': index === trailSelection,
               ...(typeof entry.summary === 'string' && entry.summary.length > 0 ? { title: entry.summary } : {}),
-              onClick: () => setSelectedRound(index),
+              onClick: () => setPinned({ trailKey, index }),
             }, `${typeof entry.round === 'number' ? `R${entry.round}` : `R${index + 1}`} ${reviewTrailGlyph(entry)}`)),
           ])
         : null
@@ -2374,7 +2466,9 @@ window.__ModuleLoader__.load({
       }
       // Clicking a seat opens the dual-model settings on that role's tab.
       const openSettings = (tab) => store.openDialog(sessionId, null, tab)
-      return h(OrchestrationPanelView, { snapshot, now, onOpenSettings: openSettings })
+      // `key: sessionId` remounts the view when the panel switches conversations,
+      // so a round pinned in one chat is never reused in the next.
+      return h(OrchestrationPanelView, { key: sessionId, snapshot, now, onOpenSettings: openSettings })
     }
 
     function OrchestrationTabTitle() {

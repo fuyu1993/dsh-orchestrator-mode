@@ -11,6 +11,7 @@
  */
 
 import {
+  DEFAULT_TIMEOUT_SECONDS,
   cacheHitRate,
   freshStore,
   getLiveStatus,
@@ -24,7 +25,7 @@ import {
   totalInputTokens,
   writeOrchestratorPreference,
 } from './state.js'
-import { MODEL_INFO_CONCURRENCY, cachedModelInfo, mapWithConcurrency } from './model-catalogue.js'
+import { cachedModelInfo, describeAllProviders } from './model-catalogue.js'
 
 export const name = 'orchestrator-mode-api'
 export const inject = ['webServer']
@@ -583,13 +584,19 @@ function fullSessionFacts(session) {
   const events = readSessionEvents(session, ORCH_FULL_SCAN_LIMIT)
   const todos = latestTodoList(events)
   const plan = latestPlanFromEvents(events)
-  const review = latestReviewFromEvents(events)
+  // One pass over the whole log keeps the entire review trail, not just the
+  // newest entry: after a Host restart the earlier rounds can sit far behind the
+  // 480-event tail, and parsing only the latest one collapsed the panel's
+  // convergence trail to a single round.
+  const reviewHistory = reviewHistoryFromEvents(events, ORCH_REVIEW_HISTORY_LIMIT)
+  const review = reviewHistory.length === 0 ? undefined : reviewHistory[reviewHistory.length - 1]
   const decisions = decisionsFromEvents(events)
   const facts = {
     ...(seq === undefined ? {} : { seq }),
     at: Date.now(),
     ...(todos === undefined ? {} : { todos }),
     ...(plan === undefined ? {} : { plan }),
+    ...(reviewHistory.length === 0 ? {} : { reviewHistory }),
     ...(review === undefined ? {} : { review }),
     ...(decisions.length === 0 ? {} : { decisions }),
   }
@@ -699,31 +706,67 @@ function buildSteps(windowEvents, turnEnded) {
   return steps.slice(-ORCH_STEP_LIMIT)
 }
 
+// Tools that actually spend an Orchestrator LLM call. `orchestrator_models` and
+// `orchestrator_select` are local and free (the latter only writes a preference
+// or asks the user), so counting them made the panel overstate planner calls.
+const PLANNER_LLM_TOOLS = new Set(['orchestrator_plan', 'orchestrator_decide', 'orchestrator_review'])
+// `formatCallUsage` renders `N in / M out (82% cached, 12.3k cache-write)`.
+const PLANNER_USAGE_RE = /usage:\s*(\d+)\s+in\s*\/\s*(\d+)\s*out(?:\s*\(([^)]*)\))?/i
+const CACHED_SHARE_RE = /(\d+)\s*%\s*cached/i
+const CACHE_WRITE_RE = /(\d+(?:\.\d+)?)\s*([kKmM]?)\s*cache-write/i
+
+/** `12.3k` / `1.2M` / `840` from a usage-line suffix. */
+function scaledTokens(raw, suffix) {
+  const value = Number(raw)
+  if (!Number.isFinite(value)) return 0
+  const unit = String(suffix ?? '').toLowerCase()
+  if (unit === 'k') return Math.round(value * 1_000)
+  if (unit === 'm') return Math.round(value * 1_000_000)
+  return Math.round(value)
+}
+
 function turnUsage(windowEvents, structuredPlanner) {
   const planner = { calls: 0, inputTokens: 0, outputTokens: 0 }
   const executor = { calls: 0, inputTokens: 0, outputTokens: 0 }
   // Kept outside `executor` so it never leaks into the panel payload: the hit
   // rate needs the uncached part, while `inputTokens` stays the total.
   let executorUncachedTokens = 0
+  // Replay-only cache figures: the runtime's structured bucket is authoritative
+  // when it exists, and merging these in afterwards would leave stale numbers.
+  let plannerCachedTokens = 0
+  let plannerCacheWriteTokens = 0
+  let plannerCacheReported = false
   const callNames = new Map()
   for (const event of windowEvents) {
     if (event?.type === 'tool/call') {
       const data = event.data
       if (typeof data?.callId === 'string' && typeof data?.name === 'string') {
         callNames.set(data.callId, data.name)
-        if (data.name.startsWith('orchestrator_')) planner.calls += 1
+        if (PLANNER_LLM_TOOLS.has(data.name)) planner.calls += 1
       }
       continue
     }
     if (event?.type === 'tool/result') {
       const callId = event.data?.message?.toolCallId
       const name = typeof callId === 'string' ? callNames.get(callId) : undefined
-      if (typeof name !== 'string' || !name.startsWith('orchestrator_')) continue
+      if (typeof name !== 'string' || !PLANNER_LLM_TOOLS.has(name)) continue
       const text = toolResultText(event.data?.message)
-      const usage = /usage:\s*(\d+)\s+in\s*\/\s*(\d+)\s*out/i.exec(text)
+      const usage = PLANNER_USAGE_RE.exec(text)
       if (usage !== null) {
-        planner.inputTokens += Number(usage[1]) || 0
+        const callInput = Number(usage[1]) || 0
+        planner.inputTokens += callInput
         planner.outputTokens += Number(usage[2]) || 0
+        const details = usage[3] ?? ''
+        const share = details.length === 0 ? null : CACHED_SHARE_RE.exec(details)
+        if (share !== null) {
+          // The usage line reports the hit rate, not the byte count, so cached
+          // tokens are reconstructed from this call's own total — the same ratio
+          // the runtime used to print it.
+          plannerCachedTokens += Math.round(callInput * (Number(share[1]) || 0) / 100)
+          plannerCacheReported = true
+        }
+        const write = details.length === 0 ? null : CACHE_WRITE_RE.exec(details)
+        if (write !== null) plannerCacheWriteTokens += scaledTokens(write[1], write[2])
       }
       continue
     }
@@ -765,6 +808,13 @@ function turnUsage(windowEvents, structuredPlanner) {
     if (hitRate !== undefined) planner.cacheHitRate = hitRate
     planner.thinkingTokens = pref.thinking ?? 0
     planner.durationMs = pref.durationMs ?? 0
+  } else if (plannerCacheReported && planner.inputTokens > 0) {
+    planner.cachedTokens = plannerCachedTokens
+    planner.cacheReported = true
+    planner.cacheHitRate = Math.min(100, Math.round((plannerCachedTokens / planner.inputTokens) * 100))
+    if (plannerCacheWriteTokens > 0) planner.cacheWriteTokens = plannerCacheWriteTokens
+  } else if (plannerCacheWriteTokens > 0) {
+    planner.cacheWriteTokens = plannerCacheWriteTokens
   }
   // `executor.inputTokens` is already the *total* prompt size: `totalInputTokens`
   // folds uncached input, cache read and cache write into it. `cacheHitRate`
@@ -782,27 +832,6 @@ function turnUsage(windowEvents, structuredPlanner) {
     if (hitRate !== undefined) executor.cacheHitRate = hitRate
   }
   return { planner, executor }
-}
-
-const sessionInspectionCache = new Map()
-
-/** A whole-log inspection, reused briefly because the panel's cold fallback is rare. */
-function fullSessionInspection(session) {
-  if (session === undefined) return undefined
-  const key = sessionKeyOf(session)
-  if (key !== undefined) {
-    const cached = sessionInspectionCache.get(key)
-    if (cached !== undefined && Date.now() - cached.at < 60_000) return cached.value
-  }
-  const value = inspectSession(session)
-  if (key !== undefined) {
-    sessionInspectionCache.set(key, { at: Date.now(), value })
-    if (sessionInspectionCache.size > ORCH_SCAN_CACHE_LIMIT) {
-      const oldest = sessionInspectionCache.keys().next().value
-      if (oldest !== undefined) sessionInspectionCache.delete(oldest)
-    }
-  }
-  return value
 }
 
 const modelNameCache = new Map()
@@ -942,6 +971,20 @@ function reviewHistoryForSession(record, tailEvents, getFacts) {
     }).filter(Boolean)
   }
   const fromTail = reviewHistoryFromEvents(tailEvents)
+  // The tail holds the last 480 events: a short conversation's tail *is* the
+  // whole log, so nothing is missing and the whole-log scan can stay lazy.
+  const tailComplete = tailEvents.length < ORCH_EVENT_TAIL || fromTail.length >= ORCH_REVIEW_HISTORY_LIMIT
+  if (tailComplete) return fromTail
+  const factsHistory = getFacts()?.reviewHistory
+  if (Array.isArray(factsHistory) && factsHistory.length > fromTail.length) {
+    // The facts cache can lag the tail by its own TTL: keep its older rounds but
+    // append anything the tail already knows and the cache does not.
+    const newestKnown = factsHistory[factsHistory.length - 1]?.at ?? 0
+    const fresh = fromTail.filter(entry => (entry?.at ?? 0) > newestKnown)
+    return fresh.length === 0
+      ? factsHistory
+      : [...factsHistory, ...fresh].slice(-ORCH_REVIEW_HISTORY_LIMIT)
+  }
   if (fromTail.length > 0) return fromTail
   const latest = getFacts()?.review
   return latest === undefined ? [] : [latest]
@@ -1058,24 +1101,22 @@ export function apply(ctx) {
   let catalogueAt = 0
   let cataloguePromise
 
-  async function enrichModels(llm, providerId, models) {
-    return await mapWithConcurrency(models, MODEL_INFO_CONCURRENCY, async (model) => {
-      const info = await cachedModelInfo(llm, providerId, model.id)
-      const efforts = (info?.reasoning?.efforts ?? []).map(effort => effort.id)
-      const defaultEffort = info?.reasoning?.defaultEffort
-      const contextWindow = info?.context?.contextWindow
-      const modalities = info?.inputModalities ?? model.inputModalities
-      const supportsImages = Array.isArray(modalities) && modalities.includes('image')
-      return {
-        model: model.id,
-        name: model.name ?? model.id,
-        ...(model.description === undefined ? {} : { description: model.description }),
-        ...(efforts.length === 0 ? {} : { efforts }),
-        ...(defaultEffort === undefined ? {} : { defaultEffort }),
-        ...(contextWindow === undefined ? {} : { contextWindow }),
-        ...(supportsImages ? { supportsImages: true } : {}),
-      }
-    })
+  /** Project one described model into the shape the model picker renders. */
+  function pickerModel(model, info) {
+    const efforts = (info?.reasoning?.efforts ?? []).map(effort => effort.id)
+    const defaultEffort = info?.reasoning?.defaultEffort
+    const contextWindow = info?.context?.contextWindow
+    const modalities = info?.inputModalities ?? model.inputModalities
+    const supportsImages = Array.isArray(modalities) && modalities.includes('image')
+    return {
+      model: model.id,
+      name: model.name ?? model.id,
+      ...(model.description === undefined ? {} : { description: model.description }),
+      ...(efforts.length === 0 ? {} : { efforts }),
+      ...(defaultEffort === undefined ? {} : { defaultEffort }),
+      ...(contextWindow === undefined ? {} : { contextWindow }),
+      ...(supportsImages ? { supportsImages: true } : {}),
+    }
   }
 
   async function readCatalogue(forceRefresh = false) {
@@ -1091,29 +1132,22 @@ export function apply(ctx) {
         return catalogue
       }
       // Cold-opening the picker used to walk every provider serially, so one slow
-      // provider delayed all the others. List a few at a time and keep the source
-      // order, which is what the picker renders.
-      const providers = await mapWithConcurrency(llm.listProviders(), ORCH_PROVIDER_CONCURRENCY, async (provider) => {
-        try {
-          const models = await llm.listModels(provider.id)
-          seedModelNames(provider.id, models)
-          return {
-            provider: provider.id,
-            name: provider.name ?? provider.id,
-            models: await enrichModels(llm, provider.id, models),
-          }
-        } catch (error) {
-          return {
-            provider: provider.id,
-            name: provider.name ?? provider.id,
-            models: [],
-            error: error instanceof Error ? error.message : String(error),
-          }
-        }
+      // provider delayed all the others. The shared helper lists a few at a time,
+      // keeps the source order the picker renders, and resolves each model's
+      // metadata through the same bounded pool `orchestrator_models` uses.
+      const providers = await describeAllProviders(llm, {
+        providerConcurrency: ORCH_PROVIDER_CONCURRENCY,
+        onModelsListed: seedModelNames,
       })
-      catalogue = providers
+      const mapped = providers.map(entry => ({
+        provider: entry.provider.id,
+        name: entry.provider.name ?? entry.provider.id,
+        models: entry.described.map(item => pickerModel(item.model, item.info)),
+        ...(entry.error === undefined ? {} : { error: entry.error }),
+      }))
+      catalogue = mapped
       catalogueAt = Date.now()
-      return providers
+      return mapped
     })().finally(() => {
       if (cataloguePromise === build) cataloguePromise = undefined
     })
@@ -1159,6 +1193,7 @@ export function apply(ctx) {
         ...(effective.globalExecutorSelection === undefined ? {} : { globalExecutorSelection: effective.globalExecutorSelection }),
         requireReview: effective.requireReview,
         autoStallIntervention: effective.autoStallIntervention,
+        timeoutSeconds: getRuntimeDefaults()?.timeoutSeconds ?? DEFAULT_TIMEOUT_SECONDS,
         ...(live === undefined ? {} : { live }),
         ...(usage === undefined ? {} : { usage }),
         ...(withProviders ? { providers: await readCatalogue(refresh) } : {}),
@@ -1184,40 +1219,16 @@ export function apply(ctx) {
         ? session
         : (ctx.get('sessions')?.get(rootId) ?? session)
 
+      // `inspectSession` already folds the whole log incrementally by `seq`, so
+      // the preset switch and the session model are known even when they sit far
+      // behind the tail. Replaying the tail here (and falling back to a 60s
+      // cold-scan cache) both repeated that work and lagged behind a mode switch
+      // until the cache expired.
+      const inspection = inspectSession(rootSession)
+      const preset = inspection.preset
+      const sessionModel = inspection.sessionModel
+      const currentUserMessageCount = inspection.userMessageCount
       const events = readSessionEvents(rootSession)
-      let preset = rootSession.header?.agentPreset
-      let presetFromTail = false
-      let sessionModel
-      for (const event of events) {
-        if (event?.type === 'agent-preset/selected') {
-          const value = event.data?.agentPreset
-          if (typeof value === 'string' && value.length > 0) {
-            preset = value
-            presetFromTail = true
-          }
-        } else if (event?.type === 'model/selection') {
-          const value = event.data
-          if (value !== null && typeof value === 'object' && typeof value.model === 'string') {
-            sessionModel = {
-              ...(typeof value.provider === 'string' ? { provider: value.provider } : {}),
-              model: value.model,
-              ...(typeof value.reasoningEffort === 'string' && value.reasoningEffort.length > 0
-                ? { reasoningEffort: value.reasoningEffort }
-                : {}),
-            }
-          }
-        }
-      }
-      // A mode switch can sit far behind the 480-event tail. Fall back to the
-      // whole-log inspection so a long running conversation never regresses to
-      // "standard mode" in the panel.
-      if (sessionModel === undefined || !presetFromTail) {
-        const inspection = fullSessionInspection(rootSession)
-        if (sessionModel === undefined) sessionModel = inspection?.sessionModel
-        if (!presetFromTail && typeof inspection?.preset === 'string' && inspection.preset.length > 0) {
-          preset = inspection.preset
-        }
-      }
       const active = preset === 'orchestrator' && rootSession.header?.parentSession === undefined
 
       const store = freshStore()
@@ -1231,7 +1242,6 @@ export function apply(ctx) {
       // new user message arrives before any Orchestrator call runs in the new
       // turn, `record.turnMarker` still holds the previous turn's count and must
       // not leak previous-turn tokens into the fresh turn.
-      const currentUserMessageCount = inspectSession(rootSession).userMessageCount
       let structuredPlanner
       if (typeof record?.turnMarker === 'number' || typeof record?.turnMarker === 'string') {
         structuredPlanner = record.turnMarker === currentUserMessageCount

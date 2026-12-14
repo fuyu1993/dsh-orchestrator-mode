@@ -60,12 +60,14 @@
 | 键 | 默认 | 含义 |
 | --- | --- | --- |
 | `requireReview` | `true` | 工作区有改动时是否在 `turn-stopping` 强制要求通过 `orchestrator_review` |
-| `autoStallIntervention` | `true` | 连续 2 次工具失败时是否由 Orchestrator 自动诊断介入 |
+| `autoStallIntervention` | `true` | 连续 2 次工具失败，或连续 3 次 Shell 命令失败（修改-测试循环）时是否由 Orchestrator 自动诊断介入 |
 | `maxReviewRounds` | `3` | 单轮连续审查失败的最多自动拦截次数 |
 | `maxCallsPerTask` | `30` | 单任务 Orchestrator 最多调用次数 |
 | `maxNudges` | `2` | 忘记调用 `orchestrator_review` 时的最多提醒次数 |
 | `timeoutSeconds` | `300` | 单次 Orchestrator 调用超时（秒） |
 | `diffMaxChars` | `28000` | 送审 `git diff` 字符预算 |
+| `outputMaxChars` | `14000` | 单次规划 / 决策输出截断上限（字符） |
+| `reviewThread` | `'auto'` | 复核是否复用同一审查会话：`'auto'`（默认，前缀缓存可达时复用）、`'always'`、`'off'` |
 | `incrementalReview` | `true` | 复核时只发送自上次审查以来变化的文件；`false` 则每轮发送完整 diff |
 
 模型元信息（推理强度、上下文窗口、图像支持）由 `model-catalogue.js` 统一解析：60s TTL 缓存、每模型 2s 超时、最多 6 个并发，模型菜单与 `orchestrator_models` 共用同一份结果。

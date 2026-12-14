@@ -23,6 +23,9 @@ import { randomUUID } from 'node:crypto'
 
 export const DEFAULT_REQUIRE_REVIEW = true
 export const DEFAULT_AUTO_STALL_INTERVENTION = true
+// Per-call Orchestrator timeout. Shared so the host route can tell the browser
+// what the interrupt hint should say instead of hard-coding "5 minutes".
+export const DEFAULT_TIMEOUT_SECONDS = 300
 const MAX_PERSISTED_SESSIONS = 200
 
 export function dshHome() {
@@ -33,11 +36,17 @@ export function preferenceFilePath() {
   return join(dshHome(), 'orchestrator-mode.json')
 }
 
+// `mtimeMs` alone can repeat: two atomic renames inside the same millisecond
+// leave the newer file with the same stamp as the one the cache holds, and every
+// reader then serves a stale document until something else touches the path.
+// Size and inode make an accidental collision effectively impossible, and the
+// inode also distinguishes "replaced by a rename" from "rewritten in place".
 export function preferenceStamp() {
   try {
-    return statSync(preferenceFilePath()).mtimeMs
+    const stats = statSync(preferenceFilePath())
+    return `${stats.mtimeMs}:${stats.size}:${stats.ino}`
   } catch {
-    return 0
+    return ''
   }
 }
 
@@ -120,7 +129,7 @@ export function loadStore() {
 // stamp, and both halves of the plugin go through this one cache, so a write from
 // the preset runtime is visible to the host route (and vice versa) immediately.
 let storeCache
-let storeCacheStamp = -1
+let storeCacheStamp
 
 /** Load the preference document, reusing it while the file's mtime is unchanged. */
 export function freshStore() {
@@ -139,7 +148,13 @@ export function adoptStore(doc) {
   return doc
 }
 
-/** Atomically persist the configuration document, pruning old session entries. */
+/**
+ * Atomically persist the configuration document, pruning old session entries.
+ *
+ * Returns the pruned `sessions` map that actually landed on disk, so a caller
+ * can keep its in-memory document identical to the file instead of holding
+ * entries the next load will never see.
+ */
 export function saveStore(doc) {
   const dir = dshHome()
   mkdirSync(dir, { recursive: true })
@@ -161,6 +176,7 @@ export function saveStore(doc) {
   const temporary = `${target}.${randomUUID()}.tmp`
   writeFileSync(temporary, `${JSON.stringify(payload, null, 2)}\n`, 'utf8')
   renameSync(temporary, target)
+  return Object.fromEntries(entries)
 }
 
 /**
@@ -349,8 +365,13 @@ export function writeOrchestratorPreference({
     }
   }
 
-  saveStore(store)
-  return store
+  // Adopt the document this write just produced instead of leaving every caller
+  // to remember `adoptStore`: the host route and the preset runtime both write
+  // here, and a missed adoption used to serve the previous document until the
+  // file's stamp changed again. Pruning happens in `saveStore`, so the cache
+  // adopts the pruned map that is actually on disk.
+  store.sessions = saveStore(store)
+  return adoptStore(store)
 }
 
 // ---------------------------------------------------------------------------

@@ -2251,4 +2251,180 @@ assert.ok(
   assert.equal(capped.selection.model, 'new-default')
 }
 
+// 47. v0.6.6 #10: a preference write adopts itself, the stamp cannot collide
+// inside one millisecond, and both halves describe providers through one helper.
+{
+  const { statSync } = await import('node:fs')
+  const { describeAllProviders } = await import('../model-catalogue.js')
+  const { freshStore, preferenceStamp, writeOrchestratorPreference } = await import('../state.js')
+
+  const first = writeOrchestratorPreference({
+    scope: 'global',
+    hasSelection: true,
+    selection: { provider: 'mock', model: 'adopt-probe-1' },
+  })
+  assert.equal(freshStore(), first, 'the write is adopted without a second read of the file')
+  const second = writeOrchestratorPreference({
+    scope: 'global',
+    hasSelection: true,
+    selection: { provider: 'mock', model: 'adopt-probe-2' },
+  })
+  assert.equal(freshStore(), second)
+  assert.equal(freshStore().selection.model, 'adopt-probe-2', 'two writes in the same millisecond cannot be missed')
+  assert.equal(loadStore().selection.model, 'adopt-probe-2')
+  // mtime alone repeats when two atomic renames land in one millisecond; size and
+  // inode make the stamp usable as a cache key.
+  assert.match(preferenceStamp(), /^[\d.]+:\d+:\d+$/)
+
+  const catalogueMode = statSync(new URL('../model-catalogue.js', import.meta.url)).mode & 0o777
+  assert.equal(catalogueMode.toString(8), '644', 'shared helper is readable like the other sources')
+
+  let active = 0
+  let maxActive = 0
+  const listed = []
+  const slowLlm = {
+    listProviders: () => [{ id: 'p1', name: 'P1' }, { id: 'p2' }, { id: 'broken' }],
+    listModels: async (providerId) => {
+      active += 1
+      maxActive = Math.max(maxActive, active)
+      await new Promise(resolve => setTimeout(resolve, 15))
+      if (providerId === 'broken') throw new Error('missing credential')
+      active -= 1
+      return [{ id: `${providerId}-model` }]
+    },
+    resolveModelInfo: async (provider, model) => ({ provider, id: model, context: { contextWindow: 32000 } }),
+  }
+  const described = await describeAllProviders(slowLlm, {
+    onModelsListed: (providerId, models) => listed.push(`${providerId}:${models.length}`),
+  })
+  assert.deepEqual(described.map(entry => entry.provider.id), ['p1', 'p2', 'broken'], 'source order is preserved')
+  assert.ok(maxActive >= 2, 'providers are listed concurrently')
+  assert.equal(described[2].error, 'missing credential', 'one broken provider does not empty the catalogue')
+  assert.equal(described[2].described.length, 0)
+  assert.equal(described[0].described[0].info.context.contextWindow, 32000)
+  assert.deepEqual(listed.sort(), ['p1:1', 'p2:1'])
+
+  // A metadata lookup that never answers must not hold the model pick open.
+  const hangLlm = {
+    listProviders: () => [{ id: 'hang-provider' }],
+    listModels: async () => [{ id: 'hang-model' }],
+    resolveModelInfo: () => new Promise(() => {}),
+  }
+  const previousLlm = ctx.llm
+  ctx.llm = hangLlm
+  const hangAgent = {
+    id: 'session-hang',
+    steer() {},
+    session: { header: { id: 'session-hang' }, deriveMessages: () => [] },
+  }
+  const startedAt = Date.now()
+  // The lookup's timeout timer is unref'd, so an otherwise idle test process
+  // would exit before it fires; a keep-alive interval stands in for the Host's
+  // live event loop.
+  const keepAlive = setInterval(() => {}, 25)
+  try {
+    const out = await tools.get('orchestrator_select').execute({
+      role: 'orchestrator',
+      provider: 'hang-provider',
+      model: 'hang-model',
+      reasoningEffort: 'high',
+      scope: 'session',
+      userNamed: true,
+    }, { agent: hangAgent, callId: 'hang-select' })
+    const elapsed = Date.now() - startedAt
+    assert.ok(elapsed < 3500, `a hanging resolveModelInfo is bounded by the timeout (${elapsed}ms)`)
+    assert.equal(out.selection.model, 'hang-model', 'the choice is still saved')
+    assert.ok(String(out.warning ?? '').includes('could not be verified'), 'the skipped effort check is reported')
+    assert.equal(loadStore().sessions['session-hang'].selection.model, 'hang-model')
+  } finally {
+    clearInterval(keepAlive)
+    ctx.llm = previousLlm
+  }
+}
+
+// 48. v0.6.6 #12: a large change keeps a focus file's head, the stat counts every
+// file, and oversized untracked files are reported apart from quota truncation.
+{
+  const { formatDiffStat, readUntrackedEvidence } = await import('../evidence.js')
+  const chunkOf = (name, body) => `diff --git a/${name} b/${name}\n--- a/${name}\n+++ b/${name}\n@@ -1 +1 @@\n${body}\n`
+  const firstFocus = chunkOf('focus-a.js', `+${'A'.repeat(1200)}`)
+  const secondFocus = chunkOf('focus-b.js', `+${'B'.repeat(1400)}`)
+  const priority = new Set(['focus-a.js', 'focus-b.js'])
+
+  const sliced = prioritizeDiff(`${firstFocus}${secondFocus}`, 2500, priority)
+  assert.ok(sliced.diff.includes('AAAA'), 'the first focus file is kept whole')
+  assert.ok(sliced.diff.includes('BBBB'), 'the second focus file keeps its head instead of vanishing')
+  assert.ok(sliced.diff.includes('truncated'), 'the head slice is marked as cut')
+  assert.ok(sliced.omittedPaths.has('focus-b.js'), 'a sliced file still counts as unreviewed next round')
+  assert.ok(!sliced.omittedPaths.has('focus-a.js'))
+  assert.ok(sliced.diff.length <= 2600, `the slice stays near the budget (${sliced.diff.length})`)
+
+  const tooTight = prioritizeDiff(`${firstFocus}${secondFocus}`, 1500, priority)
+  assert.ok(!tooTight.diff.includes('BBBB'), 'below the slice threshold the file is omitted whole')
+  assert.ok(tooTight.omittedPaths.has('focus-b.js'))
+
+  // 205 files: the rendered listing is capped, the totals are not
+  const many = Array.from({ length: 205 }, (_, index) => chunkOf(`bulk-${index}.js`, '-old\n+new')).join('')
+  const stat = formatDiffStat(many)
+  assert.equal(stat.files, 205)
+  assert.equal(stat.added, 205)
+  assert.equal(stat.removed, 205)
+  assert.ok(stat.text.includes('…(+5 more file(s))'))
+  assert.equal(stat.text.split('\n').filter(line => line.includes(' | ')).length, 200)
+
+  const untrackedRepo = mkdtempSync(join(tmpdir(), 'orch-untracked-'))
+  writeFileSync(join(untrackedRepo, 'huge-new.js'), 'x'.repeat(100 * 1024), 'utf8')
+  writeFileSync(join(untrackedRepo, 'small-new.js'), 'export const SMALL = 1\n', 'utf8')
+  const untracked = readUntrackedEvidence(untrackedRepo, '?? huge-new.js\n?? small-new.js\n', 4000)
+  assert.deepEqual([...untracked.blocks.keys()], ['small-new.js'])
+  assert.deepEqual(untracked.tooLarge.map(item => item.split(' ')[0]), ['huge-new.js'])
+  assert.ok(untracked.text.includes('skipped (too large)'))
+  assert.ok(!untracked.text.includes('more untracked file(s) omitted'), 'a too-large file is not a quota omission')
+
+  const onlyHuge = readUntrackedEvidence(untrackedRepo, '?? huge-new.js\n', 4000)
+  assert.equal(onlyHuge.blocks.size, 0)
+  assert.ok(onlyHuge.text.includes('too large'), 'an annotation-only result is still reported')
+}
+
+// 49. v0.6.6 #10: concurrent catalogue consumers share one in-flight build, so a
+// plan and a listing in the same turn pay for one provider walk, not two.
+{
+  const fresh = await import('../index.js?single-flight=1')
+  const freshTools = new Map()
+  let listCalls = 0
+  const sharedLlm = {
+    listProviders: () => [{ id: 'sf', name: 'SF' }],
+    listModels: async () => {
+      listCalls += 1
+      await new Promise(resolve => setTimeout(resolve, 15))
+      return [{ id: 'sf-model', name: 'SFModel' }]
+    },
+    resolveModelInfo: async (provider, model) => ({ provider, id: model, context: { contextWindow: 1000 } }),
+  }
+  const freshCtx = {
+    tools: { register: definition => freshTools.set(definition.name, definition) },
+    get(name) {
+      return name === 'llm' ? sharedLlm : undefined
+    },
+    effect(fn) { fn(); return () => {} },
+    inject(deps, fn) { if (deps.includes('tools')) fn(freshCtx) },
+    on() { return () => {} },
+  }
+  fresh.apply(freshCtx, {})
+  const listing = freshTools.get('orchestrator_models')
+  assert.ok(listing, 'the second instance registers its tools')
+  const agent = {
+    id: 'session-single-flight',
+    steer() {},
+    session: { header: { id: 'session-single-flight' }, deriveMessages: () => [] },
+  }
+  const [one, two] = await Promise.all([
+    listing.execute({}, { agent }),
+    listing.execute({}, { agent }),
+  ])
+  assert.equal(listCalls, 1, 'two concurrent listings share one provider walk')
+  assert.ok(one.providers[0].models.some(model => model.model === 'sf-model'))
+  assert.deepEqual(two.providers, one.providers)
+}
+
 console.log('orchestrator-mode tests passed')

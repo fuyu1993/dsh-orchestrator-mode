@@ -359,7 +359,17 @@ assert.deepEqual(orchestration.json.steps.map(step => [step.tool, step.seat, ste
   ['orchestrator_review', 'planner', 'DONE'],
 ])
 assert.equal(orchestration.json.steps[1].brief, 'client.js')
-assert.deepEqual(orchestration.json.usage.planner, { calls: 2, inputTokens: 2100, outputTokens: 420 })
+// v0.6.6 #11: a replay of the tool text now recovers the cache share too — the
+// review line says `(85% cached)`, so 85% of its 900 input tokens are counted as
+// cached and the planner hit rate follows from the turn total.
+assert.deepEqual(orchestration.json.usage.planner, {
+  calls: 2,
+  inputTokens: 2100,
+  outputTokens: 420,
+  cachedTokens: 765,
+  cacheReported: true,
+  cacheHitRate: 36,
+})
 assert.deepEqual(orchestration.json.usage.executor, { calls: 1, inputTokens: 2000, outputTokens: 500 })
 assert.equal(orchestration.json.taskUsage.calls, 3)
 
@@ -809,5 +819,121 @@ await routes.get('/api/orchestrator-mode/events').handler(sseReq, sseRes)
 setLiveStatus('session-active', { status: 'review_pass', kind: 'review', provider: 'mock', model: 'top-tier', summary: 'ok' })
 for (const fn of closeHandlers) fn()
 assert.ok(sseChunks.some(c => c.includes('review_pass')))
+
+// 6. v0.6.6 #11: one incremental inspection feeds the panel, so a preset switch
+// is immediate, the whole review trail replays after a restart, and free local
+// tools do not inflate the planner call count.
+{
+  const replayEvents = []
+  const push = event => replayEvents.push({ seq: replayEvents.length, time: 2000 + replayEvents.length, ...event })
+  const reviewResult = (callId, round, verdict, usage) => ({
+    type: 'tool/result',
+    data: {
+      turn: 1,
+      step: round,
+      message: {
+        role: 'tool',
+        toolCallId: callId,
+        content: [{
+          type: 'text',
+          text: `Orchestrator Review · mock / top-tier · round ${round} · [${verdict}]\n\nRound ${round} note.\n\n${usage}`,
+        }],
+      },
+    },
+  })
+  push({ type: 'agent-preset/selected', data: { agentPreset: 'orchestrator' } })
+  for (const round of [1, 2]) {
+    push({ type: 'tool/call', data: { turn: 1, step: round, callId: `rt${round}`, name: 'orchestrator_review', arguments: '{}' } })
+    push(reviewResult(`rt${round}`, round, round === 1 ? 'FAIL' : 'PASS', 'usage: 4000 in / 200 out'))
+  }
+  // Push both reviews behind the 480-event tail, exactly like a Host restart.
+  for (let index = 0; index < 520; index += 1) {
+    push({ type: 'assistant/message', data: { turn: 2, message: { role: 'assistant', content: [] }, usage: { inputTokens: 1, outputTokens: 1 } } })
+  }
+  push({ type: 'turn/start', data: { turn: 3 } })
+  push({ type: 'tool/call', data: { turn: 3, step: 1, callId: 'rm', name: 'orchestrator_models', arguments: '{}' } })
+  push({ type: 'tool/result', data: { turn: 3, step: 1, message: { role: 'tool', toolCallId: 'rm', content: [{ type: 'text', text: 'Orchestrator: mock / top-tier' }] } } })
+  push({ type: 'tool/call', data: { turn: 3, step: 2, callId: 'rs', name: 'orchestrator_select', arguments: '{}' } })
+  push({ type: 'tool/result', data: { turn: 3, step: 2, message: { role: 'tool', toolCallId: 'rs', content: [{ type: 'text', text: 'Orchestrator: mock / top-tier (session)' }] } } })
+  push({ type: 'tool/call', data: { turn: 3, step: 3, callId: 'rt3', name: 'orchestrator_review', arguments: '{}' } })
+  push(reviewResult('rt3', 3, 'PASS', 'usage: 10000 in / 500 out (82% cached, 12.3k cache-write)'))
+  sessions.set('session-replay', {
+    header: { id: 'session-replay', agentPreset: 'standard' },
+    seq: replayEvents.length,
+    eventAt: index => replayEvents[index],
+    snapshotEvents: () => replayEvents,
+  })
+
+  const replay = await call('/api/orchestrator-mode/orchestration', request({
+    url: '/api/orchestrator-mode/orchestration?sessionId=session-replay',
+  }))
+  assert.equal(replay.status, 200)
+  assert.equal(replay.json.active, true, 'a preset switch behind the tail is still honoured')
+  assert.equal(replay.json.reviewHistory.length, 3, 'earlier rounds survive the tail limit')
+  assert.deepEqual(replay.json.reviewHistory.map(entry => entry.round), [1, 2, 3])
+  assert.equal(replay.json.reviewHistory[0].verdict, 'fail')
+  assert.equal(replay.json.usage.planner.calls, 1, 'orchestrator_models / orchestrator_select are free')
+  assert.equal(replay.json.usage.planner.cachedTokens, 8200, 'the cached share is replayed from the usage line')
+  assert.equal(replay.json.usage.planner.cacheWriteTokens, 12300)
+  assert.equal(replay.json.usage.planner.cacheHitRate, 82)
+  assert.equal(replay.json.usage.planner.cacheReported, true)
+  assert.deepEqual(replay.json.steps.map(step => [step.tool, step.seat]), [
+    ['orchestrator_models', 'planner'],
+    ['orchestrator_select', 'planner'],
+    ['orchestrator_review', 'planner'],
+  ], 'the step flow still labels them as planner steps')
+
+  // A new round can land while the whole-log facts are still inside their 30s
+  // cache. The tail already sees it, so the merge must append it instead of
+  // showing a trail that is missing its newest round.
+  replayEvents.push({ seq: replayEvents.length, time: 8000, type: 'tool/call', data: { turn: 3, step: 4, callId: 'rt4', name: 'orchestrator_review', arguments: '{}' } })
+  push(reviewResult('rt4', 4, 'FAIL', 'usage: 1000 in / 100 out'))
+  sessions.get('session-replay').seq = replayEvents.length
+  const grown = await call('/api/orchestrator-mode/orchestration', request({
+    url: '/api/orchestrator-mode/orchestration?sessionId=session-replay',
+  }))
+  assert.deepEqual(grown.json.reviewHistory.map(entry => entry.round), [1, 2, 3, 4], 'a round the cached facts do not know yet is appended from the tail')
+
+  // The switch back to Standard appends at the tail: it must show up on the very
+  // next poll, not after a cold-scan cache expires.
+  replayEvents.push({ seq: replayEvents.length, time: 9000, type: 'agent-preset/selected', data: { agentPreset: 'standard' } })
+  sessions.get('session-replay').seq = replayEvents.length
+  const switched = await call('/api/orchestrator-mode/orchestration', request({
+    url: '/api/orchestrator-mode/orchestration?sessionId=session-replay',
+  }))
+  assert.equal(switched.json.active, false, 'a mode switch is reflected immediately')
+}
+
+// 7. v0.6.6 #13: the host hands the browser its real per-call timeout
+{
+  const { getRuntimeDefaults, setRuntimeDefaults } = await import('../state.js')
+  const defaults = await call('/api/orchestrator-mode/state', request({
+    url: '/api/orchestrator-mode/state?sessionId=session-active&providers=0',
+  }))
+  assert.equal(defaults.json.timeoutSeconds, 300, 'the default is reported when the preset sets nothing')
+
+  const originalDefaults = getRuntimeDefaults()
+  setRuntimeDefaults({ ...(originalDefaults ?? {}), timeoutSeconds: 120 })
+  try {
+    const shortened = await call('/api/orchestrator-mode/state', request({
+      url: '/api/orchestrator-mode/state?sessionId=session-active&providers=0',
+    }))
+    assert.equal(shortened.json.timeoutSeconds, 120)
+  } finally {
+    setRuntimeDefaults(originalDefaults)
+  }
+}
+
+// 8. v0.6.6 #10: a select write is adopted by the preference cache immediately
+{
+  const adoptWrite = await call('/api/orchestrator-mode/select', request({
+    method: 'POST',
+    body: JSON.stringify({ sessionId: 'session-adopt', provider: 'mock', model: 'top-tier', scope: 'session' }),
+  }))
+  assert.equal(adoptWrite.status, 200)
+  const adopted = freshStore()
+  assert.equal(adopted.sessions['session-adopt'].selection.model, 'top-tier', 'the write needs no re-read to be visible')
+  assert.equal(freshStore(), adopted, 'a later reader reuses the adopted document')
+}
 
 console.log('orchestrator-mode UI tests passed')

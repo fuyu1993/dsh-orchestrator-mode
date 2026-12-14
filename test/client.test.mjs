@@ -590,4 +590,294 @@ assert.ok(JSON.stringify(reviewTree).includes('PASS'))
   assert.ok(!firstRoundText.includes('需求核对 2/2'), 'R1 does not show the newest requirement score')
 }
 
+// ---------------------------------------------------------------------------
+// A small harness for the parts of the browser half that only make sense with
+// re-renders: stateful hooks, effects that actually run, captured window
+// listeners and captured timers. The stub React above renders once with no-op
+// state, which cannot exercise `useEffect`-driven behaviour.
+// ---------------------------------------------------------------------------
+function loadClientWithHooks(fetchImpl) {
+  const listeners = new Map()
+  const timers = []
+  const win = {
+    __ModuleLoader__: { load(mod) { registeredModule = mod } },
+    setInterval: () => 1,
+    clearInterval: () => {},
+    setTimeout(fn, delay) {
+      const handle = { fn, delay, cleared: false }
+      timers.push(handle)
+      return handle
+    },
+    clearTimeout(handle) {
+      if (handle !== null && typeof handle === 'object') handle.cleared = true
+    },
+    addEventListener(type, fn) { listeners.set(type, fn) },
+    removeEventListener(type) { listeners.delete(type) },
+  }
+  globalThis.window = win
+  if (typeof fetchImpl === 'function') globalThis.fetch = fetchImpl
+  vm.runInThisContext(clientSource, { filename: 'client.js' })
+
+  // One slot array per hook index, like #6's stub, plus stable `useRef` values
+  // (a ref is a per-instance identity, so it must survive a re-render).
+  const slots = []
+  let cursor = 0
+  const react = {
+    Fragment: Symbol('Fragment'),
+    createElement: (type, props, ...children) => ({ type, props: props ?? {}, children }),
+    useState(init) {
+      const index = cursor++
+      if (slots[index] === undefined) {
+        slots[index] = { kind: 'state', value: typeof init === 'function' ? init() : init }
+      }
+      const slot = slots[index]
+      return [slot.value, (next) => { slot.value = typeof next === 'function' ? next(slot.value) : next }]
+    },
+    useEffect(fn) { fn() },
+    useMemo: (fn) => fn(),
+    useRef(init) {
+      const index = cursor++
+      if (slots[index] === undefined) slots[index] = { kind: 'ref', current: init }
+      return slots[index]
+    },
+  }
+  const plugin = registeredModule.factory((id) => {
+    if (id === 'react') return react
+    if (id === 'react-dom') return ReactDOMStub
+    throw new Error(`Unexpected require: ${id}`)
+  })
+  const registrations = []
+  const slotCtx = {
+    ...ctx,
+    slots: {
+      inject: (_name, factory) => factory(),
+      register(opts, component) {
+        registrations.push({ opts, component })
+        return () => {}
+      },
+    },
+    inject() {},
+    get: service => ctx.get(service),
+  }
+  plugin.apply(slotCtx)
+
+  const walk = (el) => {
+    if (el === null || el === undefined || typeof el !== 'object') return el
+    if (Array.isArray(el)) return el.map(walk)
+    if (el.type === react.Fragment) return (el.children ?? []).map(walk)
+    if (typeof el.type === 'function') {
+      if (typeof harness.onElement === 'function') harness.onElement(el)
+      const out = el.type(el.props)
+      return walk(out)
+    }
+    // Stand in for the DOM ref React would attach: the dialog's Tab loop reads
+    // `dialogRef.current.querySelectorAll`.
+    if (el.props?.role === 'dialog' && el.props?.ref !== null && typeof el.props?.ref === 'object') {
+      el.props.ref.current = harness.dialogContainer
+    }
+    if (Array.isArray(el.children)) return { ...el, children: el.children.map(walk) }
+    return el
+  }
+  const harness = {
+    win,
+    react,
+    listeners,
+    timers,
+    registrations,
+    dialogContainer: { querySelectorAll: () => [] },
+    onElement: undefined,
+    render(el) {
+      cursor = 0
+      listeners.delete('keydown')
+      return walk(el)
+    },
+    slot(name, key) {
+      return registrations.find(item => item.opts.name === name && (key === undefined || item.opts.key === key))
+    },
+  }
+  return harness
+}
+
+const flushAsync = async () => {
+  for (let index = 0; index < 3; index += 1) await new Promise(resolve => setImmediate(resolve))
+}
+
+const nodeText = tree => JSON.stringify(tree)
+const findRoleTab = tree => collectNodes(tree, node => node.props?.role === 'tab')
+
+// 8. v0.6.6 #13: the settings dialog words its hints like the runtime behaves,
+// and Tab / Shift+Tab are trapped inside the overlay.
+{
+  const fallbackFetch = globalThis.fetch
+  const harness = loadClientWithHooks(fallbackFetch)
+  try {
+    const hero = harness.slot('conversation.hero.options').component
+    let tree = harness.render(hero({ sessionId: 'blank-orch' }))
+    const pill = findByClass(tree, 'dsh-orch-pill')
+    assert.ok(pill, 'the hero pill renders')
+    pill.props.onClick()
+
+    tree = harness.render(hero({ sessionId: 'blank-orch' }))
+    const dialogText = nodeText(tree)
+    assert.ok(dialogText.includes('Orchestrator 双模型设置'), 'the dialog opens on the primary host')
+    assert.ok(
+      dialogText.includes('连续 3 次 Shell 命令失败'),
+      'the stall hint mentions the edit-test loop the runtime actually detects',
+    )
+
+    // Switch to the Executor tab; its note must describe the real scope rules.
+    const executorTab = findRoleTab(tree).find(node => nodeText(node).includes('执行器模型'))
+    assert.ok(executorTab, 'the executor tab renders')
+    executorTab.props.onClick()
+    tree = harness.render(hero({ sessionId: 'blank-orch' }))
+    assert.ok(
+      nodeText(tree).includes('默认只作用于当前对话'),
+      'the executor note no longer claims a silent global default change',
+    )
+
+    const first = { name: 'first', focused: false, focus() { this.focused = true } }
+    const middle = { name: 'middle', focused: false, focus() { this.focused = true } }
+    const last = { name: 'last', focused: false, focus() { this.focused = true } }
+    harness.dialogContainer = { querySelectorAll: () => [first, middle, last] }
+    tree = harness.render(hero({ sessionId: 'blank-orch' }))
+    const onKey = harness.listeners.get('keydown')
+    assert.ok(typeof onKey === 'function', 'the dialog key handler is registered')
+
+    const press = (overrides) => {
+      const event = { key: 'Tab', shiftKey: false, prevented: false, preventDefault() { this.prevented = true }, ...overrides }
+      onKey(event)
+      return event
+    }
+
+    documentStub.activeElement = last
+    const fromLast = press({ target: last })
+    assert.equal(fromLast.prevented, true, 'Tab on the last control is intercepted')
+    assert.equal(first.focused, true, 'Tab wraps to the first control')
+
+    first.focused = false
+    documentStub.activeElement = first
+    const fromFirst = press({ target: first, shiftKey: true })
+    assert.equal(fromFirst.prevented, true, 'Shift+Tab on the first control is intercepted')
+    assert.equal(last.focused, true, 'Shift+Tab wraps to the last control')
+
+    documentStub.activeElement = middle
+    const fromMiddle = press({ target: middle })
+    assert.equal(fromMiddle.prevented, false, 'Tab in the middle is left to the browser')
+
+    middle.focused = false
+    documentStub.activeElement = undefined
+    const fromOutside = press({ target: {} })
+    assert.equal(fromOutside.prevented, true, 'focus outside the dialog is pulled back in')
+    assert.equal(first.focused, true)
+    delete documentStub.activeElement
+  } finally {
+    globalThis.fetch = fallbackFetch
+  }
+}
+
+// 9. v0.6.6 #13: the finished-review dock banner hides itself on a timer, and the
+// interrupt hint uses the host's real per-call timeout.
+{
+  const fallbackFetch = globalThis.fetch
+  const harness = loadClientWithHooks(async (url) => {
+    const special = String(url).includes('banner-orch')
+      ? { live: { status: 'review_pass', kind: 'review', provider: 'mock', model: 'top-tier', summary: 'ok', updatedAt: Date.now() } }
+      : String(url).includes('dock-orch')
+        ? { timeoutSeconds: 120, live: { status: 'running', kind: 'plan', provider: 'mock', model: 'top-tier', startedAt: Date.now() - 60_000 } }
+        : {}
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        active: true,
+        isBlank: false,
+        selection: { provider: 'mock', model: 'top-tier' },
+        requireReview: true,
+        autoStallIntervention: true,
+        timeoutSeconds: 300,
+        providers: [],
+        ...special,
+      }),
+    }
+  })
+  try {
+    const dock = harness.slot('conversation.composer.dock').component
+    const renderDock = sessionId => harness.render(dock({ sessionId }))
+
+    renderDock('dock-orch')
+    await flushAsync()
+    const runningText = nodeText(renderDock('dock-orch'))
+    assert.ok(runningText.includes('单次最长 2 分钟'), 'the interrupt hint follows the configured timeout')
+    assert.ok(!runningText.includes('单次最长 5 分钟'), 'the hard-coded five minutes is gone')
+
+    harness.timers.length = 0
+    renderDock('banner-orch')
+    await flushAsync()
+    const bannerTree = renderDock('banner-orch')
+    assert.ok(nodeText(bannerTree).includes('最终审查通过'), 'a finished review renders a banner')
+    const bannerTimer = harness.timers.find(timer => timer.delay > 14_000 && timer.delay <= 15_100)
+    assert.ok(bannerTimer, 'the banner schedules its own hide timer')
+
+    const realNow = Date.now
+    Date.now = () => realNow() + 16_000
+    try {
+      const expired = nodeText(renderDock('banner-orch'))
+      assert.ok(!expired.includes('最终审查通过'), 'the banner is gone once its window has passed')
+    } finally {
+      Date.now = realNow
+    }
+  } finally {
+    globalThis.fetch = fallbackFetch
+  }
+}
+
+// 10. v0.6.6 #13: the panel follows the newest review round unless the reader
+// pinned one, and the page remounts when the conversation changes.
+{
+  const fallbackFetch = globalThis.fetch
+  const harness = loadClientWithHooks(fallbackFetch)
+  try {
+    const body = harness.slot('sidebar.right.pane.tab', '@fuyu1993/dsh-orchestrator-mode/orchestration')
+    assert.ok(body, 'the orchestration page is registered')
+    const snapshotWith = rounds => ({
+      active: true,
+      seats: [],
+      reviewHistory: Array.from({ length: rounds }, (_, index) => ({
+        verdict: index === 0 ? 'fail' : 'pass',
+        summary: `round ${index + 1}`,
+        round: index + 1,
+      })),
+      review: { verdict: 'pass', summary: `round ${rounds}`, round: rounds },
+    })
+    const renderPanel = rounds => harness.render(body.component.preview(snapshotWith(rounds)))
+    const trailButtons = tree => collectNodes(tree, node => node.props?.className === 'dsh-orch-review-round')
+
+    let tree = renderPanel(2)
+    assert.equal(trailButtons(tree).length, 2)
+    assert.equal(trailButtons(tree)[1].props['data-selected'], true, 'the newest round is selected by default')
+
+    trailButtons(tree)[0].props.onClick()
+    tree = renderPanel(2)
+    assert.equal(trailButtons(tree)[0].props['data-selected'], true, 'a manual pick holds while the trail is unchanged')
+
+    tree = renderPanel(3)
+    assert.equal(trailButtons(tree).length, 3)
+    assert.equal(trailButtons(tree)[2].props['data-selected'], true, 'a new round retires the pin and follows the latest')
+
+    // Every panel is keyed by its conversation, so switching chats remounts it
+    // instead of reusing the previous chat's round selection.
+    let capturedKey
+    harness.onElement = (node) => {
+      if (node.type.name === 'OrchestrationPanelView') capturedKey = node.props?.key
+    }
+    const pageProps = { sessionId: 'active-orch', tab: { visible: true, actions: { close() {} } } }
+    harness.render(body.component(pageProps))
+    await flushAsync()
+    harness.render(body.component(pageProps))
+    assert.equal(capturedKey, 'active-orch', 'the panel view is keyed by session id')
+  } finally {
+    globalThis.fetch = fallbackFetch
+  }
+}
+
 console.log('orchestrator-mode client tests passed')

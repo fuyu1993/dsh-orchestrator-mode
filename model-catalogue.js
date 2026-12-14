@@ -12,6 +12,10 @@
 
 export const MODEL_INFO_TIMEOUT_MS = 2_000
 export const MODEL_INFO_CONCURRENCY = 6
+// Listing providers is usually one cheap round-trip each, but a Host can carry
+// a dozen of them. A small pool keeps a cold picker fast without opening every
+// provider's connection at once.
+export const PROVIDER_CONCURRENCY = 3
 
 const INFO_CACHE_TTL_MS = 60_000
 // A failed lookup is cached only briefly: a provider coming back should be
@@ -103,12 +107,44 @@ export async function mapWithConcurrency(items, limit, worker) {
 /**
  * List one provider's models and resolve each model's metadata concurrently.
  * Throws when `listModels` itself fails; missing metadata stays `undefined`.
+ * `options.onListed(models)` fires right after the model list arrives, so a
+ * caller can seed its own name cache before the slower metadata pass finishes.
  */
 export async function describeProviderModels(llm, providerId, options = {}) {
   const models = await llm.listModels(providerId)
+  if (typeof options.onListed === 'function') options.onListed(models)
   const described = await mapWithConcurrency(models, options.concurrency ?? MODEL_INFO_CONCURRENCY, async (model) => ({
     model,
     info: await cachedModelInfo(llm, providerId, model.id, options.timeoutMs),
   }))
   return described
+}
+
+/**
+ * Describe every registered provider, a few providers at a time.
+ *
+ * One provider failing (a missing credential, an unreachable endpoint) must not
+ * empty the whole catalogue, so each provider resolves to
+ * `{ provider, described, error? }` and the source order is preserved — the
+ * model pickers render in that order. `options.onModelsListed(providerId, models)`
+ * forwards the per-provider list event described above.
+ */
+export async function describeAllProviders(llm, options = {}) {
+  const providers = await llm.listProviders()
+  return await mapWithConcurrency(providers, options.providerConcurrency ?? PROVIDER_CONCURRENCY, async (provider) => {
+    try {
+      const described = await describeProviderModels(llm, provider.id, {
+        ...(options.concurrency === undefined ? {} : { concurrency: options.concurrency }),
+        ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+        onListed: models => options.onModelsListed?.(provider.id, models),
+      })
+      return { provider, described }
+    } catch (error) {
+      return {
+        provider,
+        described: [],
+        error: error instanceof Error ? error.message : String(error),
+      }
+    }
+  })
 }

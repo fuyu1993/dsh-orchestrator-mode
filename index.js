@@ -28,7 +28,7 @@ import { execFile } from 'node:child_process'
 import { readFileSync, readdirSync, realpathSync, statSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { apply as applyOrchestratorUi } from './ui.js'
-import { cachedModelInfo, mapWithConcurrency, MODEL_INFO_CONCURRENCY } from './model-catalogue.js'
+import { MODEL_INFO_TIMEOUT_MS, cachedModelInfo, describeAllProviders } from './model-catalogue.js'
 import {
   FINGERPRINT_INLINE_MAX_BYTES,
   FINGERPRINT_MAX_PATHS,
@@ -58,7 +58,7 @@ export { unquoteGitPath, diffChunkPath, prioritizeDiff, formatDiffStat } from '.
 import {
   DEFAULT_AUTO_STALL_INTERVENTION,
   DEFAULT_REQUIRE_REVIEW,
-  adoptStore,
+  DEFAULT_TIMEOUT_SECONDS,
   appendSessionOrchestrationEntry,
   cacheHitRate,
   emptyUsage,
@@ -138,7 +138,6 @@ const NON_WORK_TOOLS = new Set([
 const SELECT_WAIT_MS = 10 * 60 * 1000
 const MAX_TRACKED_TASKS = 200
 const ERROR_STREAK_TRIGGER = 2
-const DEFAULT_TIMEOUT_SECONDS = 300
 const DEFAULT_MAX_REVIEW_ROUNDS = 3
 const MAX_FORWARDED_IMAGES = 4
 const NOTICE_SUMMARY_MAX_CHARS = 120
@@ -467,6 +466,9 @@ function applyOrchestratorPreset(ctx, config = {}) {
     ),
     requireReview: normalizeBoolean(config.requireReview) ?? DEFAULT_REQUIRE_REVIEW,
     autoStallIntervention: normalizeBoolean(config.autoStallIntervention) ?? DEFAULT_AUTO_STALL_INTERVENTION,
+    // The browser reads this back to word the "interrupt" hint with the real
+    // per-call timeout instead of assuming the 5 minute default.
+    timeoutSeconds,
   }
 
   setRuntimeDefaults(configDefaults)
@@ -610,13 +612,15 @@ function applyOrchestratorPreset(ctx, config = {}) {
       && (entry === undefined || !('executorSelection' in entry))
     if (!pinSelection && !pinExecutor) return
     try {
-      adoptStore(writeOrchestratorPreference({
+      // `writeOrchestratorPreference` adopts its own write, so the preference
+      // cache is current for the rest of this turn without an extra call here.
+      writeOrchestratorPreference({
         scope: 'session',
         sessionId: rootId,
         ...(pinSelection ? { hasSelection: true, selection: effective.selection } : {}),
         ...(pinExecutor ? { hasExecutorSelection: true, executorSelection: effective.executorSelection } : {}),
         pinned: true,
-      }))
+      })
     } catch {
       // Pinning is best-effort; the conversation still resolves correctly now.
     }
@@ -624,46 +628,70 @@ function applyOrchestratorPreset(ctx, config = {}) {
 
   let catalogue
   const catalogueAt = { value: 0 }
+  let cataloguePromise
 
+  /**
+   * Flatten every provider's models into one route list, with metadata attached.
+   *
+   * Providers are listed a few at a time instead of one after another, and the
+   * metadata already resolved here is carried on the route so `orchestrator_models`
+   * does not pay a second pass. Concurrent callers share one in-flight build:
+   * a plan and a model listing in the same turn would otherwise both walk every
+   * provider.
+   */
   async function loadCatalogue() {
     if (catalogue !== undefined && Date.now() - catalogueAt.value < 60_000) return catalogue
+    if (cataloguePromise !== undefined) return cataloguePromise
     const llm = ctx.get('llm')
     if (llm === undefined) throw new Error('The llm service is not available in this Host.')
-    const routes = []
-    for (const provider of llm.listProviders()) {
-      try {
-        const models = await llm.listModels(provider.id)
-        for (const model of models) {
+    const build = (async () => {
+      const providers = await describeAllProviders(llm)
+      const routes = []
+      for (const entry of providers) {
+        const provider = entry.provider
+        const providerName = provider.name ?? provider.id
+        if (entry.error !== undefined) {
+          routes.push({ provider: provider.id, providerName, error: entry.error })
+          continue
+        }
+        for (const item of entry.described) {
+          const model = item.model
           routes.push({
             provider: provider.id,
-            providerName: provider.name ?? provider.id,
+            providerName,
             model: model.id,
             modelName: model.name ?? model.id,
             description: model.description,
             inputModalities: model.inputModalities,
+            info: item.info,
           })
         }
-      } catch (error) {
-        routes.push({
-          provider: provider.id,
-          providerName: provider.name ?? provider.id,
-          error: error instanceof Error ? error.message : String(error),
-        })
       }
-    }
-    catalogue = routes
-    catalogueAt.value = Date.now()
-    return routes
-  }
-
-  async function describeRoute(selection, signal) {
-    const llm = ctx.get('llm')
-    if (llm === undefined) throw new Error('The llm service is not available in this Host.')
-    return await llm.resolveModelInfo(selection.provider, selection.model, signal)
+      catalogue = routes
+      catalogueAt.value = Date.now()
+      return routes
+    })().finally(() => {
+      if (cataloguePromise === build) cataloguePromise = undefined
+    })
+    cataloguePromise = build
+    return build
   }
 
   function effortIds(info) {
-    return (info.reasoning?.efforts ?? []).map(effort => effort.id)
+    return (info?.reasoning?.efforts ?? []).map(effort => effort.id)
+  }
+
+  /** Panel-facing summary of one catalogue route, reusing the resolved metadata. */
+  function routeSummary(route) {
+    const metadata = route.info
+    const modalities = metadata?.inputModalities ?? route.inputModalities
+    return {
+      model: route.model,
+      name: route.modelName,
+      ...(metadata?.reasoning?.efforts ? { efforts: effortIds(metadata) } : {}),
+      ...(metadata?.context === undefined ? {} : { contextWindow: metadata.context.contextWindow }),
+      ...(Array.isArray(modalities) && modalities.includes('image') ? { supportsImages: true } : {}),
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -1109,9 +1137,14 @@ function applyOrchestratorPreset(ctx, config = {}) {
       sections.push('', '(no tracked diff)')
     }
     if (untracked !== undefined) {
+      // Only oversized new files: say so, instead of advertising "full contents"
+      // over a block that carries annotations and no source.
+      const onlySkipped = untracked.blocks.size === 0 && untracked.tooLarge.length > 0
       sections.push(
         '',
-        'Untracked new files (full contents; `git diff` cannot show them):',
+        onlySkipped
+          ? 'Untracked new files (not shown: each is over the per-file evidence limit):'
+          : 'Untracked new files (full contents; `git diff` cannot show them):',
         '```diff',
         untracked.text,
         '```',
@@ -1333,7 +1366,6 @@ function applyOrchestratorPreset(ctx, config = {}) {
       durationMs,
       replayState,
       sentMessages: streamMessages,
-      contextWindow: prepared.context?.contextWindow,
       publishLive,
     }
   }
@@ -2324,7 +2356,14 @@ function applyOrchestratorPreset(ctx, config = {}) {
         if (value.pending) return text(value.message ?? 'Waiting for user selection.')
         if (value.cleared) return text(value.message ?? 'Selection cleared.')
         if (!value.selection) return text(value.message ?? 'Updated settings.')
-        return text(`${value.role === 'executor' ? 'Executor' : 'Orchestrator'}: ${routeLabel(value.selection.provider, value.selection.model)}${value.selection.reasoningEffort ? ` · effort ${value.selection.reasoningEffort}` : ''} (${value.scope})`)
+        const line = `${value.role === 'executor' ? 'Executor' : 'Orchestrator'}: ${routeLabel(value.selection.provider, value.selection.model)}${value.selection.reasoningEffort ? ` · effort ${value.selection.reasoningEffort}` : ''} (${value.scope})`
+        // The Executor *is* this chat's model. The browser half switches the
+        // session model for the user; a Host without that half only has the saved
+        // preference, so say so instead of implying the live chat changed.
+        if (value.role === 'executor') {
+          return text(`${line}\nThis chat keeps its current model until it is switched from the model menu; the saved Executor preference applies to new Orchestrator chats.`)
+        }
+        return text(line)
       },
     },
     timeoutMs: 15 * 60 * 1000,
@@ -2346,7 +2385,7 @@ function applyOrchestratorPreset(ctx, config = {}) {
       if (args.clear === true) {
         let warning
         try {
-          adoptStore(writeOrchestratorPreference({
+          writeOrchestratorPreference({
             scope,
             sessionId: rootId,
             ...(role === 'executor'
@@ -2354,7 +2393,7 @@ function applyOrchestratorPreset(ctx, config = {}) {
               : { hasSelection: true, selection: null }),
             requireReview,
             autoStallIntervention,
-          }))
+          })
         } catch (error) {
           warning = error instanceof Error ? error.message : String(error)
         }
@@ -2435,12 +2474,20 @@ function applyOrchestratorPreset(ctx, config = {}) {
 
       let info
       let finalSelection
+      let metadataWarning
       if (chosen !== undefined && chosen !== null) {
-        info = await describeRoute(chosen, exec.signal)
+        // Bounded like the picker's own lookup: a provider that never answers
+        // must not pin a model-selection call open for the whole turn. Missing
+        // metadata is "unknown", not a hard failure — the choice is still saved
+        // and the caller is told the reasoning effort was not verified.
+        info = await cachedModelInfo(llm, chosen.provider, chosen.model, MODEL_INFO_TIMEOUT_MS)
         if (chosen.reasoningEffort !== undefined) {
           const allowed = effortIds(info)
           if (allowed.length > 0 && !allowed.includes(chosen.reasoningEffort)) {
             throw new Error(`Model ${chosen.model} does not accept effort ${chosen.reasoningEffort}. Available: ${allowed.join(', ')}`)
+          }
+          if (info === undefined) {
+            metadataWarning = `Model metadata for ${chosen.provider} / ${chosen.model} was unavailable; reasoning effort ${chosen.reasoningEffort} could not be verified.`
           }
         }
         finalSelection = {
@@ -2454,9 +2501,9 @@ function applyOrchestratorPreset(ctx, config = {}) {
         taskState.declined = false
         taskState.reviewUnavailable = false
       }
-      let warning
+      let warning = metadataWarning
       try {
-        adoptStore(writeOrchestratorPreference({
+        writeOrchestratorPreference({
           scope,
           sessionId: rootId,
           ...(finalSelection !== undefined
@@ -2466,9 +2513,10 @@ function applyOrchestratorPreset(ctx, config = {}) {
             : {}),
           requireReview,
           autoStallIntervention,
-        }))
+        })
       } catch (error) {
-        warning = error instanceof Error ? error.message : String(error)
+        const failure = error instanceof Error ? error.message : String(error)
+        warning = warning === undefined ? failure : `${warning} ${failure}`
       }
 
       return {
@@ -2551,42 +2599,25 @@ function applyOrchestratorPreset(ctx, config = {}) {
     },
     timeoutMs: 120 * 1000,
     async execute(_args, exec) {
+      // The catalogue already carries resolved metadata: listing here is pure
+      // projection, so a second provider/model walk would only repeat work the
+      // shared cache did a moment ago.
       const routes = await loadCatalogue()
       const byProvider = new Map()
       for (const route of routes) {
         let entry = byProvider.get(route.provider)
         if (entry === undefined) {
-          entry = { provider: route.provider, name: route.providerName, models: [], routes: [] }
+          entry = { provider: route.provider, name: route.providerName, models: [] }
           byProvider.set(route.provider, entry)
         }
         if (route.error !== undefined) {
           entry.error = route.error
           continue
         }
-        if (entry.routes.some(candidate => candidate.model === route.model)) continue
-        entry.routes.push(route)
+        if (entry.models.some(candidate => candidate.model === route.model)) continue
+        entry.models.push(routeSummary(route))
       }
       const providers = [...byProvider.values()]
-      const llm = ctx.get('llm')
-      // Resolve providers in parallel and each provider's models through the
-      // same bounded pool the picker uses, so one slow route cannot stall the
-      // whole listing behind a serial loop.
-      await mapWithConcurrency(providers, 2, async (entry) => {
-        if (entry.error !== undefined || entry.routes.length === 0) return
-        entry.models = await mapWithConcurrency(entry.routes, MODEL_INFO_CONCURRENCY, async (route) => {
-          const metadata = await cachedModelInfo(llm, route.provider, route.model)
-          const modalities = metadata?.inputModalities ?? route.inputModalities
-          const supportsImages = Array.isArray(modalities) && modalities.includes('image')
-          return {
-            model: route.model,
-            name: route.modelName,
-            ...(metadata?.reasoning?.efforts ? { efforts: effortIds(metadata) } : {}),
-            ...(metadata?.context ? { contextWindow: metadata.context.contextWindow } : {}),
-            ...(supportsImages ? { supportsImages: true } : {}),
-          }
-        })
-      })
-      for (const entry of providers) delete entry.routes
       const effective = effectiveFor(exec.agent)
       const spend = usageLine(stateOf(effective.rootId).usage)
       return {

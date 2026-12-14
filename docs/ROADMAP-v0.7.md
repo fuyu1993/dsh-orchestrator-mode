@@ -7,7 +7,7 @@
 
 本文档为 `v0.6.3` 之后的迭代规划清单，按「边界 Bug 止血 → 性能与交互打磨 → 核心能力增强 → 调度与易用性进阶」划分为 `v0.6.4`（已完成）与 `v0.6.6`、`v0.7.1`、`v0.7.2` 三个待排批次，共 20 项可执行条目。
 
-> **实现状态**：`v0.6.4` 已完成（`9 / 20` 已完成），下一批 `v0.6.6` 待排期。
+> **实现状态**：`v0.6.4` 与 `v0.6.6` 已完成（`13 / 20` 已完成），下一批 `v0.7.1` 待排期。
 >
 > **版本让位**：`v0.6.5` 已用于「适配 DSH 0.3.0-rc.1」的兼容发布，本清单原计划的三个批次整体后移一位（原 `v0.6.5` → `v0.6.6`、原 `v0.7.0` → `v0.7.1`、原 `v0.7.1` → `v0.7.2`）。
 
@@ -26,10 +26,10 @@
 | `v0.6.4` | P1 | `[x]` | 7 | 修复 `unborn` 仓库同文件同时暂存与修改时的 `chunks` 覆盖 | `index.js` | 保证首个提交前多轮增量复核基线准确 |
 | `v0.6.4` | P1 | `[x]` | 8 | 收口单轮重置证据补盲与 JSON 修复后的用量/`replayState` 一致性 | `index.js`, `evidence.js`, `docs/DETAIL.md` | 避免新审查会话盲审历史问题文件，修正修复轮统计与会话前缀 |
 | `v0.6.4` | P1 | `[x]` | 9 | 截图路径校验改用 `realpathSync` 防符号链接越界 | `index.js` | 防止工作区内 symlink 指向外部图片绕过目录边界 |
-| `v0.6.6` | P2 | `[ ]` | 10 | 偏好缓存与模型目录拉取收口（含 `orchestrator_select` 同步执行器） | `state.js`, `index.js`, `ui.js`, `model-catalogue.js` | 消除漏调 `adoptStore`、同毫秒戳碰撞与串行拉取阻塞 |
-| `v0.6.6` | P2 | `[ ]` | 11 | 消除 `/orchestration` 冗余扫描并补全重启回放精度 | `ui.js` | 复用增量 `inspectSession`，恢复多轮历史与缓存占比回放 |
-| `v0.6.6` | P2 | `[ ]` | 12 | 优化大变更下的 Diff 预算切片与省略提示 | `evidence.js` | 防止单个大 `urgent` 文件饿死其余改动，避免 stat 静默截断 |
-| `v0.6.6` | P2 | `[ ]` | 13 | 修复编排面板/Dock 状态滞留与文案文档漂移 | `client.js`, `README.md` | 补齐轮次复位、横幅自动消失、焦点循环与过期文案更新 |
+| `v0.6.6` | P2 | `[x]` | 10 | 偏好缓存与模型目录拉取收口（含 `orchestrator_select` 同步执行器） | `state.js`, `index.js`, `ui.js`, `model-catalogue.js` | 消除漏调 `adoptStore`、同毫秒戳碰撞与串行拉取阻塞 |
+| `v0.6.6` | P2 | `[x]` | 11 | 消除 `/orchestration` 冗余扫描并补全重启回放精度 | `ui.js` | 复用增量 `inspectSession`，恢复多轮历史与缓存占比回放 |
+| `v0.6.6` | P2 | `[x]` | 12 | 优化大变更下的 Diff 预算切片与省略提示 | `evidence.js` | 防止单个大 `urgent` 文件饿死其余改动，避免 stat 静默截断 |
+| `v0.6.6` | P2 | `[x]` | 13 | 修复编排面板/Dock 状态滞留与文案文档漂移 | `client.js`, `README.md` | 补齐轮次复位、横幅自动消失、焦点循环与过期文案更新 |
 | `v0.7.1` | P1 | `[ ]` | 14 | 运行时实测验证证据交叉核验（`[runtime-observed checks]`） | `index.js` | 审查者直接看到真实命令退出码与是否 `stale`，防止漏报/虚报 |
 | `v0.7.1` | P1 | `[ ]` | 15 | 按角色拆分推理强度与轻量卡点模型 | `state.js`, `index.js`, `ui.js`, `client.js`, `cordis.patch.yml` | `decide` / `stall` 降延迟省 Token，`plan` / `review` 保持深度 |
 | `v0.7.1` | P1 | `[ ]` | 16 | 编排面板轻量控制与卡点介入历史入栏 | `state.js`, `index.js`, `ui.js`, `client.js` | 支持点停调用、重置审查会话、单次放行、查看自动纠偏轨迹 |
@@ -154,7 +154,7 @@
 
 ## 第二批（`v0.6.6`）· P2 性能、状态一致性与交互/文案打磨
 
-### 10. [ ] 偏好缓存与模型目录拉取收口（含 `orchestrator_select` 同步执行器）
+### 10. [x] 偏好缓存与模型目录拉取收口（含 `orchestrator_select` 同步执行器）
 
 - **位置**：`state.js`（`preferenceStamp` L36–L42、`writeOrchestratorPreference` L257–L317）、`index.js`（`loadCatalogue` L563–L598、`runOrchestrator` L1189、`orchestrator_select` L2232 / L2252–L2265）、`ui.js`（`/select` L1399–L1409）、`model-catalogue.js`（L107–L114 及文件权限）
 - **改造方案**：
@@ -164,8 +164,9 @@
   4. 将 `model-catalogue.js` 文件权限由 `0600` 统一修正为 `0644`。
 - **验收标准**：
   - 通过 `POST /api/orchestrator-mode/select` 写入后立即读 `freshStore()` 不重读盘且命中新值；`orchestrator_select` 遇到挂起的 `resolveModelInfo` 在超时内返回；`ls -l model-catalogue.js` 为 `-rw-r--r--`。
+- **落地备注（`0.6.6`）**：预设运行时侧没有 DSH 提供的「切换当前对话模型」服务契约（前端同步走浏览器 SDK，见 `client.js` 的 `trySyncSessionModel`），因此在 `orchestrator_select` 中猜测私有方法或直接注入 `model/selection` 事件风险过高——执行器角色只保存偏好，工具结果与发布说明提示「非前端环境请在模型菜单切换当前对话模型」。`res.contextWindow` 直接删除（`prepared.context` 只含上下文窗口，回写共享 `infoCache` 会让模型选择器在 60s 内丢失推理强度与视觉标记）。
 
-### 11. [ ] 消除 `/orchestration` 冗余扫描并补全重启回放精度
+### 11. [x] 消除 `/orchestration` 冗余扫描并补全重启回放精度
 
 - **位置**：`ui.js`（`fullSessionFacts` L541–L570、`buildSteps` L655、`turnUsage` L668–L751、`fullSessionInspection` L756–L772、`reviewHistoryForSession` L892–L914、`/orchestration` L1153–L1200）
 - **改造方案**：
@@ -175,7 +176,7 @@
 - **验收标准**：
   - 切换会话模式后 `/orchestration` 立即反映新 `preset`（不受 60s 缓存滞后）；重启后回放 `orchestrator_review` 文本时仍正确显示缓存占比，且调用 `orchestrator_models` 不增加规划者 LLM 调用数。
 
-### 12. [ ] 优化大变更下的 Diff 预算切片与省略提示
+### 12. [x] 优化大变更下的 Diff 预算切片与省略提示
 
 - **位置**：`evidence.js`（`prioritizeDiff` L151–L184、`formatDiffStat` L190–L213、`readUntrackedEvidence` L291）
 - **改造方案**：
@@ -185,7 +186,7 @@
 - **验收标准**：
   - 两个大 `urgent` 文件合计略超预算时，审查 diff 同时包含第二个文件的前部切片且其路径仍在 `omittedPaths` 中；205 个文件的 diff 统计总数准确显示 `205 file(s)`。
 
-### 13. [ ] 修复编排面板/Dock 状态滞留与文案文档漂移
+### 13. [x] 修复编排面板/Dock 状态滞留与文案文档漂移
 
 - **位置**：`client.js`（L108/L238、L117/L247、L147/L277、L691–L694、L1067–L1106、L1509–L1532、L2068–L2072、L2368）、`README.md`（L60–L69）
 - **改造方案**：

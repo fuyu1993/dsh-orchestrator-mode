@@ -18,6 +18,13 @@ export const UNTRACKED_FILE_MAX_BYTES = 24 * 1024
 export const UNTRACKED_SNIFF_BYTES = 4096
 export const FINGERPRINT_INLINE_MAX_BYTES = 64 * 1024
 export const FINGERPRINT_MAX_PATHS = 200
+// Below this much leftover budget a focus file's head slice is too short to be
+// worth showing; the file is then omitted whole as before.
+export const URGENT_SLICE_MIN_CHARS = 800
+// Room reserved for `clip`'s `…[truncated N chars]` marker when slicing.
+const CLIP_MARKER_RESERVE = 64
+// The per-file stat list stops growing here, but the totals keep counting.
+export const DIFF_STAT_MAX_ROWS = 200
 
 /** Extensions no reviewer should ever receive as untracked source text. */
 export const BINARY_FILE_RE = /\.(?:png|jpe?g|gif|webp|ico|bmp|tiff?|psd|pdf|zip|gz|tgz|bz2|xz|7z|rar|jar|war|exe|dll|so|dylib|node|wasm|mp3|mp4|mov|avi|mkv|wav|flac|woff2?|ttf|otf|eot|class|pyc|o|a|dmg|iso|db|sqlite3?|parquet|avro)$/i
@@ -210,6 +217,11 @@ export function diffChunkPath(chunk) {
  * Executor named as focus areas or actually edited this turn, then ordinary
  * changes, then lockfiles and build output. Without the first tier an
  * unrelated pre-existing change could consume the whole review window.
+ *
+ * A focus file that does not fit whole is still worth its head: when at least
+ * `URGENT_SLICE_MIN_CHARS` of budget is left, the beginning of that chunk is
+ * kept so the reviewer sees what the Executor was working on, while the file
+ * stays in `omittedPaths` (so the next incremental round treats it as unreviewed).
  */
 export function prioritizeDiff(diffText, charBudget, priority) {
   if (diffText.length <= charBudget) return { diff: diffText, omitted: [], omittedPaths: new Set() }
@@ -226,16 +238,31 @@ export function prioritizeDiff(diffText, charBudget, priority) {
   const kept = []
   const omitted = []
   const omittedPaths = new Set()
+  const ordered = [
+    ...urgent.map(chunk => ({ chunk, focus: true })),
+    ...primary.map(chunk => ({ chunk, focus: false })),
+    ...secondary.map(chunk => ({ chunk, focus: false })),
+  ]
   let used = 0
-  for (const chunk of [...urgent, ...primary, ...secondary]) {
+  for (const { chunk, focus } of ordered) {
     if (used + chunk.length <= charBudget) {
       kept.push(chunk)
       used += chunk.length
       continue
     }
+    const remaining = charBudget - used
     if (kept.length === 0) {
       kept.push(clip(chunk, charBudget))
       used = charBudget
+    } else if (focus && remaining >= URGENT_SLICE_MIN_CHARS) {
+      const separator = kept[kept.length - 1].endsWith('\n') ? '' : '\n'
+      // `clip` appends `…[truncated N chars]`; reserving room for that marker
+      // keeps the slice inside the budget it was fitted into.
+      const room = remaining - separator.length - CLIP_MARKER_RESERVE
+      if (room > 0) {
+        kept.push(`${separator}${clip(chunk, room)}`)
+        used = charBudget
+      }
     }
     const header = chunk.split('\n', 1)[0] ?? ''
     omitted.push(header.replace(/^diff --git /, ''))
@@ -249,6 +276,10 @@ export function prioritizeDiff(diffText, charBudget, priority) {
 /**
  * Compact per-file `+N -M` stats counted from the diff text itself, so a review
  * no longer pays a second `git diff --stat` pass over the working tree.
+ *
+ * The rendered list is capped at `DIFF_STAT_MAX_ROWS` rows, but the totals keep
+ * counting every file: a 205-file change must still say `205 file(s)` and a
+ * silent `break` used to report 200 as if that were the real size.
  */
 export function formatDiffStat(diffText) {
   const text = String(diffText ?? '')
@@ -256,6 +287,7 @@ export function formatDiffStat(diffText) {
   const rows = []
   let added = 0
   let removed = 0
+  let files = 0
   for (const chunk of text.split(/^(?=diff --git )/m)) {
     if (chunk.length === 0) continue
     const path = diffChunkPath(chunk)
@@ -268,11 +300,13 @@ export function formatDiffStat(diffText) {
     }
     added += plus
     removed += minus
-    rows.push(`${path} | +${plus} -${minus}`)
-    if (rows.length >= 200) break
+    files += 1
+    if (rows.length < DIFF_STAT_MAX_ROWS) rows.push(`${path} | +${plus} -${minus}`)
   }
   if (rows.length === 0) return undefined
-  return { text: rows.join('\n'), added, removed, files: rows.length }
+  const hidden = files - rows.length
+  const listing = hidden > 0 ? `${rows.join('\n')}\n…(+${hidden} more file(s))` : rows.join('\n')
+  return { text: listing, added, removed, files }
 }
 
 /**
@@ -345,13 +379,19 @@ export function readUntrackedEvidence(cwd, status, charBudget, priority) {
   }
 
   const blocks = new Map()
+  // Skipped because the file itself is too big, not because the budget ran out:
+  // reporting both as "omitted" hid a large new file behind a quota message.
+  const tooLarge = []
   let used = 0
   for (const path of paths.slice(0, UNTRACKED_MAX_FILES)) {
     let buffer
     try {
       const stats = statSync(join(cwd, path))
       if (!stats.isFile() || stats.size === 0) continue
-      if (stats.size > UNTRACKED_FILE_MAX_BYTES * 4) continue
+      if (stats.size > UNTRACKED_FILE_MAX_BYTES * 4) {
+        tooLarge.push(`${path} (${Math.ceil(stats.size / 1024)}KB)`)
+        continue
+      }
       buffer = readFileSync(join(cwd, path))
     } catch {
       continue
@@ -366,11 +406,18 @@ export function readUntrackedEvidence(cwd, status, charBudget, priority) {
     used += block.length + 1
     if (used >= charBudget) break
   }
-  if (blocks.size === 0) return undefined
-  const omitted = paths.length - blocks.size
+  if (blocks.size === 0 && tooLarge.length === 0) return undefined
+  const omitted = Math.max(0, paths.length - blocks.size - tooLarge.length)
+  const notes = [
+    ...(tooLarge.length === 0
+      ? []
+      : [`…[${tooLarge.length} untracked file(s) skipped (too large): ${clip(tooLarge.join(', '), 500)}]`]),
+    ...(omitted > 0 ? [`…[${omitted} more untracked file(s) omitted]`] : []),
+  ]
   return {
-    text: `${[...blocks.values()].join('\n')}${omitted > 0 ? `\n…[${omitted} more untracked file(s) omitted]` : ''}`,
+    text: `${[...blocks.values()].join('\n')}${notes.length === 0 ? '' : `${blocks.size === 0 ? '' : '\n'}${notes.join('\n')}`}`,
     blocks,
+    tooLarge,
   }
 }
 
