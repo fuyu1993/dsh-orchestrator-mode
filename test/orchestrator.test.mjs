@@ -84,6 +84,10 @@ const tools = new Map()
 const handlers = new Map()
 
 let mockSupportsImages = false
+// Models the mock Host reports as unavailable (quota/timeout style failure).
+let failModels = new Set()
+// Models whose `prepareCall` hangs until aborted (an interrupt during prepare).
+let hangPrepareModels = new Set()
 let nextLlmResponse = '**Goal & Constraints**\nBuild retry.\n\n**Execution Plan**\n1. Edit upload.ts\n2. Run tests'
 let lastStreamOptions
 // Every `prepareCall` config in call order, so per-role effort routing can be
@@ -151,8 +155,18 @@ ctx.llm = {
     inputModalities: model === 'top-tier' ? ['text', 'image'] : ['text'],
     reasoning: { efforts: [{ id: 'low' }, { id: 'high' }], defaultEffort: 'high' },
   }),
-  prepareCall: async (config) => {
+  prepareCall: async (config, signal) => {
     prepareConfigs.push({ ...config })
+    if (failModels.has(config.model)) throw new Error(`model ${config.model} is unavailable`)
+    if (hangPrepareModels.has(config.model)) {
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(resolve, 4000)
+        signal?.addEventListener('abort', () => {
+          clearTimeout(timer)
+          reject(new Error('aborted'))
+        }, { once: true })
+      })
+    }
     return {
       config: { ...config, reasoningEffort: config.reasoningEffort ?? 'high' },
       context: { contextWindow: 64000 },
@@ -2759,6 +2773,289 @@ assert.ok(
   } finally {
     process.env.DSH_HOME = previousHome
   }
+}
+
+// 55. v0.7.1 #18: the backup model answers when the primary route is unavailable
+{
+  const { writeOrchestratorPreference, getOrchestratorControls } = await import('../state.js')
+  const fbRepo = mkdtempSync(join(tmpdir(), 'orch-fallback-'))
+  execFileSync('git', ['init'], { cwd: fbRepo })
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: fbRepo })
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: fbRepo })
+  writeFileSync(join(fbRepo, 'a.js'), 'export const A = 1\n', 'utf8')
+  writeFileSync(join(fbRepo, 'b.js'), 'export const B = 1\n', 'utf8')
+  execFileSync('git', ['add', '.'], { cwd: fbRepo })
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: fbRepo })
+
+  const fbAgent = {
+    id: 'session-fallback',
+    steered: [],
+    steer() {},
+    session: {
+      header: { id: 'session-fallback', cwd: fbRepo },
+      deriveMessages: () => [{ role: 'user', content: [{ type: 'text', text: 'Prove fallback works' }] }],
+    },
+  }
+  writeOrchestratorPreference({
+    scope: 'session',
+    sessionId: 'session-fallback',
+    hasSelection: true,
+    selection: { provider: 'mock', model: 'top-tier', reasoningEffort: 'high' },
+    hasFallbackSelection: true,
+    fallbackSelection: { provider: 'mock', model: 'fast-exec' },
+  })
+
+  // Planning: the primary fails at prepareCall, the backup answers.
+  failModels = new Set(['top-tier'])
+  prepareConfigs.length = 0
+  nextLlmResponse = '**Plan from the backup model**\n1. proceed'
+  const planOut = await tools.get('orchestrator_plan').execute({ summary: 'fb' }, { agent: fbAgent })
+  assert.equal(planOut.model, 'fast-exec', 'the plan came from the backup model')
+  assert.equal(planOut.provider, 'mock')
+  assert.ok(String(planOut.note ?? '').includes('fallback'), 'the fallback disclosure rides on the result')
+  assert.equal(prepareConfigs.filter(c => c.model === 'fast-exec').length, 1, 'the backup is attempted once')
+
+  // Review, first round on the primary to establish an incremental baseline.
+  failModels = new Set()
+  writeFileSync(join(fbRepo, 'a.js'), 'export const A = 2\n', 'utf8')
+  writeFileSync(join(fbRepo, 'b.js'), 'export const B = 2\n', 'utf8')
+  nextLlmResponse = JSON.stringify({ verdict: 'pass', summary: 'Baseline reviewed.', findings: [] })
+  await tools.get('orchestrator_review').execute({ summary: 'baseline', verification: 'none' }, { agent: fbAgent })
+
+  // Second round: only a.js changed, but the primary is down, so the backup
+  // must receive the complete diff on a fresh reviewer session.
+  writeFileSync(join(fbRepo, 'a.js'), 'export const A = 3\n', 'utf8')
+  failModels = new Set(['top-tier'])
+  nextLlmResponse = JSON.stringify({ verdict: 'pass', summary: 'Backup reviewed everything.', findings: [] })
+  streamSessions.length = 0
+  const reviewOut = await tools.get('orchestrator_review').execute({ summary: 'fallback review', verification: 'ran npm test' }, { agent: fbAgent })
+  assert.equal(reviewOut.model, 'fast-exec')
+  assert.equal(reviewOut.fallback.model, 'fast-exec', 'the tool result discloses the fallback')
+  assert.ok(String(reviewOut.note ?? '').includes('fallback'))
+  const fallbackBody = lastStreamOptions.messages[0].content[0].text
+  assert.ok(fallbackBody.includes('diff --git a/b.js'), 'the backup reviewer sees the unchanged file too (full diff)')
+  assert.ok(fallbackBody.includes('diff --git a/a.js'))
+  assert.ok(String(streamSessions.at(-1)).includes('-fb'), 'the backup starts a fresh reviewer session')
+  const recorded = getSessionOrchestration('session-fallback').reviews.at(-1)
+  assert.equal(recorded.fallback.model, 'fast-exec', 'the panel record carries the fallback')
+
+  // A user interrupt is never retried on the backup model.
+  failModels = new Set()
+  const controls = getOrchestratorControls('session-fallback')
+  assert.ok(controls, 'controls exist for the conversation')
+  let markStarted
+  const started = new Promise((resolve) => { markStarted = resolve })
+  streamHook = async () => { markStarted() }
+  streamDelayMs = 4000
+  const backupAttemptsBefore = prepareConfigs.filter(c => c.model === 'fast-exec').length
+  const pending = tools.get('orchestrator_review').execute({ summary: 'interrupt', verification: 'none' }, { agent: fbAgent })
+  await started
+  controls.interrupt()
+  const interrupted = await pending
+  streamDelayMs = 0
+  assert.equal(interrupted.verdict, 'interrupted')
+  assert.equal(
+    prepareConfigs.filter(c => c.model === 'fast-exec').length,
+    backupAttemptsBefore,
+    'an interrupted call does not fall back',
+  )
+
+  // Interrupting the *backup* run is reported as interrupted, not as the
+  // primary's earlier unavailability.
+  failModels = new Set(['top-tier'])
+  let markBackupStream
+  const backupStarted = new Promise((resolve) => { markBackupStream = resolve })
+  streamHook = async () => { markBackupStream() }
+  streamDelayMs = 4000
+  const pendingBackup = tools.get('orchestrator_review').execute({ summary: 'interrupt backup', verification: 'none' }, { agent: fbAgent })
+  await backupStarted
+  controls.interrupt()
+  const backupInterrupted = await pendingBackup
+  streamDelayMs = 0
+  assert.equal(backupInterrupted.verdict, 'interrupted', 'a backup interrupt is not reported as unavailable')
+  assert.equal(backupInterrupted.interrupted, true)
+
+  // An interrupt during the backup's own prepareCall is still an interrupt.
+  failModels = new Set(['top-tier'])
+  hangPrepareModels = new Set(['fast-exec'])
+  const pendingHungPlan = tools.get('orchestrator_plan').execute({ summary: 'hung backup' }, { agent: fbAgent })
+  await new Promise(resolve => setTimeout(resolve, 40))
+  controls.interrupt()
+  const hungPlan = await pendingHungPlan
+  hangPrepareModels = new Set()
+  assert.equal(hungPlan.interrupted, true, 'an abort during the backup prepareCall is reported as interrupted')
+  assert.equal(hungPlan.unavailable, undefined, 'it is not reported as the primary being unavailable')
+
+  // A malformed backup reply is repaired on the backup model, not the primary.
+  failModels = new Set(['top-tier'])
+  nextLlmResponse = 'not json at all'
+  const repairAttemptsBefore = prepareConfigs.filter(c => c.model === 'fast-exec').length
+  const malformed = await tools.get('orchestrator_review').execute({ summary: 'malformed', verification: 'none' }, { agent: fbAgent })
+  assert.equal(malformed.verdict, 'fail')
+  const repairAttempts = prepareConfigs.filter(c => c.model === 'fast-exec').length - repairAttemptsBefore
+  assert.equal(repairAttempts >= 2, true, 'the JSON repair call also runs on the backup model')
+
+  // Leave the shared mock healthy for the following blocks.
+  failModels = new Set()
+  hangPrepareModels = new Set()
+  streamDelayMs = 0
+  streamHook = undefined
+}
+
+// 56. v0.7.1 #20: a runtime override changes the next review round
+{
+  const { writeOrchestratorPreference, getSessionOrchestration } = await import('../state.js')
+  const ovRepo = mkdtempSync(join(tmpdir(), 'orch-override-'))
+  execFileSync('git', ['init'], { cwd: ovRepo })
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: ovRepo })
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: ovRepo })
+  writeFileSync(join(ovRepo, 'ov.js'), 'export const OV = 1\n', 'utf8')
+  execFileSync('git', ['add', '.'], { cwd: ovRepo })
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: ovRepo })
+
+  const ovAgent = {
+    id: 'session-override',
+    steered: [],
+    steer(message) { this.steered.push(message) },
+    session: {
+      header: { id: 'session-override', cwd: ovRepo },
+      deriveMessages: () => [{ role: 'user', content: [{ type: 'text', text: 'Override the cadence' }] }],
+    },
+  }
+  writeOrchestratorPreference({
+    scope: 'session',
+    sessionId: 'session-override',
+    hasSelection: true,
+    selection: { provider: 'mock', model: 'top-tier' },
+    hasAdvanced: true,
+    advanced: { maxReviewRounds: 1 },
+  })
+
+  writeFileSync(join(ovRepo, 'ov.js'), 'export const OV = 2\n', 'utf8')
+  await runToolExec({ agent: ovAgent, name: 'edit', arguments: { file_path: join(ovRepo, 'ov.js') } }, async () => ({ isError: false }))
+  nextLlmResponse = JSON.stringify({
+    verdict: 'fail',
+    summary: 'Still wrong.',
+    findings: [{ severity: 'major', file: 'ov.js', problem: 'Value is wrong' }],
+  })
+  await tools.get('orchestrator_review').execute({ summary: 'fail', verification: 'none' }, { agent: ovAgent })
+  assert.equal(getSessionOrchestration('session-override').reviewGate, 'failed')
+
+  // The session override says one round: the very next turn-stopping releases
+  // the gate instead of nudging for another attempt (the preset default is 3).
+  await runTurnStopping({ agent: ovAgent, turn: 1 })
+  assert.equal(
+    getSessionOrchestration('session-override').reviewGate,
+    'exhausted',
+    'maxReviewRounds: 1 applies to the next round without a restart',
+  )
+  assert.ok(String(ovAgent.steered.at(-1)?.content?.[0]?.text ?? '').includes('1 times in a row'))
+}
+
+// 57. v0.7.1 #20: a runtime reviewThread override applies to the next round
+{
+  const { writeOrchestratorPreference, getSessionOrchestration } = await import('../state.js')
+  const rtRepo = mkdtempSync(join(tmpdir(), 'orch-threadmode-'))
+  execFileSync('git', ['init'], { cwd: rtRepo })
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: rtRepo })
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: rtRepo })
+  writeFileSync(join(rtRepo, 'rt.js'), 'export const RT = 1\n', 'utf8')
+  execFileSync('git', ['add', '.'], { cwd: rtRepo })
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: rtRepo })
+
+  const rtAgent = {
+    id: 'session-threadmode',
+    steered: [],
+    steer() {},
+    session: {
+      header: { id: 'session-threadmode', cwd: rtRepo },
+      deriveMessages: () => [{ role: 'user', content: [{ type: 'text', text: 'Single-turn please' }] }],
+    },
+  }
+  writeOrchestratorPreference({
+    scope: 'session',
+    sessionId: 'session-threadmode',
+    hasSelection: true,
+    selection: { provider: 'mock', model: 'top-tier' },
+    hasAdvanced: true,
+    advanced: { reviewThread: 'off' },
+  })
+
+  writeFileSync(join(rtRepo, 'rt.js'), 'export const RT = 2\n', 'utf8')
+  nextLlmResponse = JSON.stringify({ verdict: 'pass', summary: 'Single-turn ok.', findings: [] })
+  const out = await tools.get('orchestrator_review').execute({ summary: 'rt', verification: 'none' }, { agent: rtAgent })
+  assert.equal(out.verdict, 'pass')
+  assert.equal(
+    getSessionOrchestration('session-threadmode').reviewMode,
+    'single_config',
+    'reviewThread: off takes effect on the next round',
+  )
+}
+
+// 58. v0.7.1 #18/#20: preset-config fallback and advanced are honoured
+{
+  // This block is about *config* defaults, so pin the store at the same primary
+  // earlier tests would otherwise leave behind (the store wins over the preset).
+  const { writeOrchestratorPreference: writeConfigPref } = await import('../state.js')
+  writeConfigPref({ scope: 'global', hasSelection: true, selection: { provider: 'mock-config', model: 'primary-model' } })
+  const fresh = await import('../index.js?config-fallback=1')
+  const freshTools = new Map()
+  const configs = []
+  let configuredStreams = 0
+  const configuredLlm = {
+    listProviders: () => [],
+    listModels: async () => [],
+    resolveModelInfo: async (provider, model) => ({ provider, id: model, context: { contextWindow: 64000 } }),
+    prepareCall: async (config) => {
+      configs.push({ ...config })
+      if (config.model === 'primary-model') throw new Error('primary route is down')
+      return {
+        config: { ...config },
+        context: { contextWindow: 64000 },
+        inputModalities: ['text'],
+        stream: async function* () {
+          configuredStreams += 1
+          // First successful call is the plan, the second is the review.
+          const text = configuredStreams === 1
+            ? '**Plan from the configured backup**'
+            : JSON.stringify({ verdict: 'pass', summary: 'Configured backup reviewed.', findings: [] })
+          yield { type: 'text-delta', text }
+          yield { type: 'usage', usage: { inputTokens: 8, outputTokens: 4 } }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        },
+      }
+    },
+  }
+  const freshCtx = {
+    tools: { register: definition => freshTools.set(definition.name, definition) },
+    get: name => (name === 'llm' ? configuredLlm : undefined),
+    effect(fn) { fn(); return () => {} },
+    inject(deps, fn) { if (deps.includes('tools')) fn(freshCtx) },
+    on() { return () => {} },
+  }
+  fresh.apply(freshCtx, {
+    provider: 'mock-config',
+    model: 'primary-model',
+    fallbackSelection: { provider: 'mock-config', model: 'backup-model' },
+    advanced: { reviewThread: 'off' },
+  })
+  const configuredAgent = {
+    id: 'session-config-fallback',
+    steer() {},
+    session: { header: { id: 'session-config-fallback' }, deriveMessages: () => [{ role: 'user', content: [{ type: 'text', text: 'cfg' }] }] },
+  }
+  const plan = await freshTools.get('orchestrator_plan').execute({ summary: 'cfg' }, { agent: configuredAgent })
+  assert.equal(plan.model, 'backup-model', 'config-level fallbackSelection applies')
+  assert.ok(String(plan.note ?? '').includes('fallback'))
+
+  const { getSessionOrchestration } = await import('../state.js')
+  const review = await freshTools.get('orchestrator_review').execute({ summary: 'cfg', verification: 'none' }, { agent: configuredAgent })
+  assert.equal(review.verdict, 'pass')
+  assert.equal(
+    getSessionOrchestration('session-config-fallback').reviewMode,
+    'single_config',
+    'config-level advanced.reviewThread applies',
+  )
 }
 
 console.log('orchestrator-mode tests passed')

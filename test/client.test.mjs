@@ -37,6 +37,15 @@ globalThis.fetch = async (url) => ({
     executorSelection: { provider: 'mock', model: 'fast-exec', reasoningEffort: 'low' },
     requireReview: true,
     autoStallIntervention: true,
+    profiles: [{ id: 'p1', name: 'Pair A' }],
+    advanced: {
+      maxReviewRounds: 3,
+      maxCallsPerTask: 30,
+      diffMaxChars: 28000,
+      timeoutSeconds: 300,
+      reviewThread: 'auto',
+      incrementalReview: true,
+    },
     providers: [{
       provider: 'mock',
       name: 'Mock',
@@ -349,6 +358,24 @@ assert.equal(cmdOptions[1].id, '__open_dialog__')
 assert.equal(cmdOptions[2].id, '__none__')
 assert.ok(cmdOptions.some(o => o.id === 'mock/top-tier' && o.active === true))
 
+// v0.7.1 #19: a saved pairing is one command away.
+const commandPosts = []
+const commandFetch = globalThis.fetch
+globalThis.fetch = async (url, init) => {
+  commandPosts.push({ url: String(url), body: init?.body === undefined ? undefined : JSON.parse(String(init.body)) })
+  return commandFetch(url, init)
+}
+try {
+  assert.ok(cmdOptions.some(option => option.id === 'profile:p1'), 'saved pairings appear in the command list')
+  await cmd.ui.onSelect({ id: 'profile:p1' }, { sessionId: 'active-orch' })
+  assert.ok(
+    commandPosts.some(entry => entry.url.endsWith('/profiles') && entry.body?.action === 'apply' && entry.body?.id === 'p1'),
+    'selecting a pairing applies it to the conversation',
+  )
+} finally {
+  globalThis.fetch = commandFetch
+}
+
 const renderEl = (el) => (el && typeof el.type === 'function' ? renderEl(el.type(el.props)) : el)
 
 // 3. Model Menu "Orchestrator" row renders cleanly
@@ -635,6 +662,55 @@ assert.ok(JSON.stringify(reviewTree).includes('PASS'))
     1,
     'an exhausted gate only offers the reset action',
   )
+
+  // v0.7.1 #20: a round with a known previous rate reports the delta.
+  const trendSnapshot = {
+    ...historySnapshot,
+    reviewHistory: [
+      { ...historySnapshot.reviewHistory[0], cacheHitRate: 12 },
+      { ...historySnapshot.reviewHistory[1], cacheHitRate: 52 },
+    ],
+  }
+  const trendTree = renderDeep(orchestrationBody.component.preview(trendSnapshot, {}))
+  const trendRounds = collectNodes(trendTree, node => node.props?.className === 'dsh-orch-review-round')
+  assert.ok(String(trendRounds[1].props.title ?? '').includes('(+40)'), 'the trail shows the cache delta')
+
+  // v0.7.1 #20: the trail carries the per-round cache trend, and the panel can
+  // export this round (or one finding) as Markdown.
+  const copied = []
+  const previousClipboard = globalThis.navigator.clipboard
+  globalThis.navigator.clipboard = { writeText: (text) => { copied.push(text) } }
+  try {
+    const exportTree = renderDeep(orchestrationBody.component.preview(historySnapshot, {}))
+    const rounds = collectNodes(exportTree, node => node.props?.className === 'dsh-orch-review-round')
+    assert.ok(String(rounds[0].props.title ?? '').includes('缓存 12%'), 'the first round reports its cache rate')
+
+    const summaryButton = collectNodes(exportTree, node =>
+      node.props?.className === 'dsh-orch-copy' && String(node.children?.[0] ?? '').includes('摘要'))[0]
+    assert.ok(summaryButton, 'the panel offers a round-summary export')
+    summaryButton.props.onClick()
+    const summary = copied.at(-1)
+    assert.ok(summary.startsWith('## Orchestrator round summary'))
+    assert.ok(summary.includes('### Plan'))
+    assert.ok(summary.includes('### Decisions'))
+    assert.ok(summary.includes('### Review'))
+    assert.ok(summary.includes('Verdict: PASS'))
+    assert.ok(summary.includes('### Usage'))
+    assert.ok(summary.includes('Planner:'), 'the usage section is exported')
+    assert.ok(!summary.includes('forSession'), 'no internal snapshot fields leak into the export')
+    assert.ok(!summary.includes('liveness'), 'no internal transport fields leak into the export')
+
+    const findingTree = renderDeep(orchestrationBody.component.preview(historySnapshot, { reviewIndex: 0 }))
+    const findingButton = collectNodes(findingTree, node =>
+      node.props?.className === 'dsh-orch-copy' && node.props['aria-label'] === '复制问题')[0]
+    assert.ok(findingButton, 'each finding offers a copy action')
+    findingButton.props.onClick()
+    const findingText = copied.at(-1)
+    assert.ok(findingText.includes('[major] app.js No test covers subtract'))
+  } finally {
+    if (previousClipboard === undefined) delete globalThis.navigator.clipboard
+    else globalThis.navigator.clipboard = previousClipboard
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -764,6 +840,7 @@ const findRoleTab = tree => collectNodes(tree, node => node.props?.role === 'tab
     assert.ok(pill, 'the hero pill renders')
     pill.props.onClick()
 
+    await flushAsync()
     tree = harness.render(hero({ sessionId: 'blank-orch' }))
     const dialogText = nodeText(tree)
     assert.ok(dialogText.includes('Orchestrator 双模型设置'), 'the dialog opens on the primary host')
@@ -776,9 +853,22 @@ const findRoleTab = tree => collectNodes(tree, node => node.props?.role === 'tab
     // row per role, and every change is persisted through /select.
     const posted = []
     const baseFetch = globalThis.fetch
+    // A tiny stateful pairing store: save/delete change the list and /state
+    // reflects it, so the dialog's refresh can be observed.
+    let stubProfiles = [{ id: 'p1', name: 'Pair A' }]
     globalThis.fetch = async (url, init) => {
-      posted.push({ url: String(url), body: init?.body === undefined ? undefined : JSON.parse(String(init.body)) })
-      return baseFetch(url, init)
+      const target = String(url)
+      const body = init?.body === undefined ? undefined : JSON.parse(String(init.body))
+      posted.push({ url: target, body })
+      if (target.includes('/api/orchestrator-mode/profiles') && init?.method === 'POST') {
+        if (body?.action === 'delete') stubProfiles = stubProfiles.filter(entry => entry.id !== body.id)
+        if (body?.action === 'save') stubProfiles = [...stubProfiles, { id: `s${stubProfiles.length}`, name: body.name }]
+        return { ok: true, status: 200, json: async () => ({ ok: true, profiles: stubProfiles }) }
+      }
+      const response = await baseFetch(url, init)
+      if (!target.includes('/api/orchestrator-mode/state')) return response
+      const data = await response.json()
+      return { ...response, json: async () => ({ ...data, profiles: stubProfiles }) }
     }
     const rolesToggle = collectNodes(tree, node => node.props?.className === 'dsh-orch-roles-toggle')[0]
     assert.ok(rolesToggle, 'the stage-effort section renders')
@@ -798,6 +888,101 @@ const findRoleTab = tree => collectNodes(tree, node => node.props?.role === 'tab
     const roleWrite = posted.find(entry => entry.url.endsWith('/api/orchestrator-mode/select'))
     assert.ok(roleWrite, 'a stage effort change is written through /select')
     assert.deepEqual(roleWrite.body.roleEfforts, { review: 'high' })
+
+    // v0.7.1 #19: saved pairings can be applied to this chat. Re-render once the
+    // dialog's state fetch has settled so the options are the route's list.
+    await flushAsync()
+    tree = harness.render(hero({ sessionId: 'blank-orch' }))
+    const profileSelect = collectNodes(tree, node => node.props?.className === 'dsh-orch-profile-select')[0]
+    assert.ok(profileSelect, 'the saved-pairing row renders')
+    assert.equal(
+      collectNodes(profileSelect, node => node.type === 'option').length,
+      2,
+      'one saved pairing plus the placeholder',
+    )
+    profileSelect.props.onChange({ target: { value: 'p1' } })
+    tree = harness.render(hero({ sessionId: 'blank-orch' }))
+    const applyButton = collectNodes(tree, node =>
+      node.props?.className === 'dsh-orch-mini' && String(node.children?.[0] ?? '') === '应用')[0]
+    assert.ok(applyButton, 'a pairing can be applied')
+    applyButton.props.onClick()
+    await flushAsync()
+    assert.ok(
+      posted.some(entry => entry.url.endsWith('/profiles') && entry.body?.action === 'apply' && entry.body?.id === 'p1'),
+      'applying a pairing posts to /profiles',
+    )
+
+    const nameInput = collectNodes(tree, node => node.props?.className === 'dsh-orch-profile-name')[0]
+    assert.ok(nameInput, 'a pairing name can be typed')
+    nameInput.props.onChange({ target: { value: 'Pair B' } })
+    tree = harness.render(hero({ sessionId: 'blank-orch' }))
+    const saveButton = collectNodes(tree, node =>
+      node.props?.className === 'dsh-orch-mini' && String(node.children?.[0] ?? '') === '存为预设')[0]
+    assert.ok(saveButton)
+    saveButton.props.onClick()
+    await flushAsync()
+    assert.ok(
+      posted.some(entry => entry.url.endsWith('/profiles') && entry.body?.action === 'save' && entry.body?.name === 'Pair B'),
+      'saving a pairing posts the current setup',
+    )
+
+    // Deleting a pairing refreshes the dialog's cached state immediately.
+    const reselect = collectNodes(tree, node => node.props?.className === 'dsh-orch-profile-select')[0]
+    reselect.props.onChange({ target: { value: 'p1' } })
+    tree = harness.render(hero({ sessionId: 'blank-orch' }))
+    const deleteButton = collectNodes(tree, node =>
+      node.props?.className === 'dsh-orch-mini' && String(node.children?.[0] ?? '') === '删除')[0]
+    assert.ok(deleteButton, 'a selected pairing can be deleted')
+    const stateFetchesBefore = posted.filter(entry => entry.url.includes('/api/orchestrator-mode/state')).length
+    deleteButton.props.onClick()
+    await flushAsync()
+    const deleteEntry = posted.filter(entry => entry.url.endsWith('/profiles') && entry.body?.action === 'delete').at(-1)
+    assert.ok(deleteEntry, 'deleting a pairing posts to /profiles')
+    assert.ok(
+      posted.filter(entry => entry.url.includes('/api/orchestrator-mode/state')).length > stateFetchesBefore,
+      'the dialog refreshes its state right after a delete',
+    )
+    tree = harness.render(hero({ sessionId: 'blank-orch' }))
+    const afterDelete = collectNodes(tree, node => node.props?.className === 'dsh-orch-profile-select')[0]
+    const remainingNames = collectNodes(afterDelete, node => node.type === 'option')
+      .map(option => String(nodeText(option)))
+    assert.equal(remainingNames.some(name => name.includes('Pair A')), false, 'the deleted pairing disappears')
+    assert.equal(remainingNames.some(name => name.includes('Pair B')), true, 'the other pairing survives')
+
+    // v0.7.1 #20: the advanced section is collapsed, validates through /select.
+    const advancedToggle = collectNodes(tree, node =>
+      node.props?.className === 'dsh-orch-roles-toggle' && nodeText(node).includes('高级设置'))[0]
+    assert.ok(advancedToggle, 'the advanced section renders collapsed')
+    assert.equal(
+      collectNodes(tree, node => node.props?.type === 'number').length,
+      0,
+      'advanced inputs stay hidden until expanded',
+    )
+    advancedToggle.props.onClick()
+    tree = harness.render(hero({ sessionId: 'blank-orch' }))
+    const numberInputs = collectNodes(tree, node => node.props?.type === 'number')
+    assert.equal(numberInputs.length, 4, 'four numeric runtime overrides')
+    assert.equal(numberInputs[0].props.min, 1, 'the input carries its lower bound')
+    assert.equal(numberInputs[0].props.max, 10, 'the input carries its upper bound')
+    // The value is edited as a draft and committed on blur, so a half-typed
+    // number is never posted (which the route would reject with 400).
+    numberInputs[0].props.onChange({ target: { value: '4' } })
+    numberInputs[0].props.onBlur()
+    await flushAsync()
+    assert.equal(
+      posted.filter(entry => entry.url.endsWith('/select')).some(entry => entry.body?.advanced?.maxReviewRounds === 4),
+      true,
+      'the committed draft replaces the override',
+    )
+    // An out-of-range draft is dropped locally instead of producing a 400.
+    numberInputs[0].props.onChange({ target: { value: '99' } })
+    numberInputs[0].props.onBlur()
+    await flushAsync()
+    assert.equal(
+      posted.filter(entry => entry.url.endsWith('/select')).some(entry => entry.body?.advanced?.maxReviewRounds === 99),
+      false,
+      'an out-of-range draft is not posted',
+    )
     globalThis.fetch = baseFetch
 
     // Switch to the Executor tab; its note must describe the real scope rules.

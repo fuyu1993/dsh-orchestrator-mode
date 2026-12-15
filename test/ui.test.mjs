@@ -1080,4 +1080,180 @@ assert.ok(sseChunks.some(c => c.includes('review_pass')))
   assert.equal(cleared.json.roleEfforts, undefined, 'clearing removes the override')
 }
 
+// 12. v0.7.1 #19: saved pairings are stored, applied session-scoped, deleted
+{
+  // Give session-active its own pairing first, so the snapshot has something to save.
+  await call('/api/orchestrator-mode/select', request({
+    method: 'POST',
+    body: JSON.stringify({ sessionId: 'session-active', provider: 'mock', model: 'top-tier', scope: 'session' }),
+  }))
+  await call('/api/orchestrator-mode/select', request({
+    method: 'POST',
+    body: JSON.stringify({
+      sessionId: 'session-active',
+      role: 'executor',
+      provider: 'mock',
+      model: 'fast-exec',
+      scope: 'session',
+    }),
+  }))
+  await call('/api/orchestrator-mode/select', request({
+    method: 'POST',
+    body: JSON.stringify({ sessionId: 'session-active', roleEfforts: { review: 'low' } }),
+  }))
+  const saved = await call('/api/orchestrator-mode/profiles', request({
+    method: 'POST',
+    body: JSON.stringify({ action: 'save', name: 'Pair one', sessionId: 'session-active' }),
+  }))
+  assert.equal(saved.status, 200)
+  const profile = saved.json.profiles.at(-1)
+  assert.equal(profile.name, 'Pair one')
+  assert.equal(profile.orchestrator.model, 'top-tier')
+  assert.equal(profile.executor.model, 'fast-exec', 'the pairing snapshots both seats')
+  assert.deepEqual(profile.roleEfforts, { review: 'low' }, 'stage efforts travel with the pairing')
+
+  const listed = await call('/api/orchestrator-mode/profiles', request({ url: '/api/orchestrator-mode/profiles' }))
+  assert.equal(listed.status, 200)
+  assert.ok(listed.json.profiles.some(entry => entry.id === profile.id), 'the pairing is listed')
+
+  const stateWithProfiles = await call('/api/orchestrator-mode/state', request({
+    url: '/api/orchestrator-mode/state?sessionId=session-active&providers=0',
+  }))
+  assert.ok(stateWithProfiles.json.profiles.some(entry => entry.id === profile.id), '/state exposes pairings')
+
+  const applied = await call('/api/orchestrator-mode/profiles', request({
+    method: 'POST',
+    body: JSON.stringify({ action: 'apply', id: profile.id, sessionId: 'session-other' }),
+  }))
+  assert.equal(applied.status, 200)
+  const otherState = await call('/api/orchestrator-mode/state', request({
+    url: '/api/orchestrator-mode/state?sessionId=session-other&providers=0',
+  }))
+  assert.equal(otherState.json.selection.model, 'top-tier')
+  assert.equal(otherState.json.executorSelection.model, 'fast-exec', 'the Executor is applied too')
+  assert.deepEqual(otherState.json.roleEfforts, { review: 'low' })
+  assert.equal(otherState.json.selectionScope, 'session', 'applying writes the session scope')
+  const unrelated = await call('/api/orchestrator-mode/state', request({
+    url: '/api/orchestrator-mode/state?sessionId=session-switched&providers=0',
+  }))
+  assert.notEqual(unrelated.json.selectionScope, 'session', 'another conversation keeps its own scope')
+
+  const removed = await call('/api/orchestrator-mode/profiles', request({
+    method: 'POST',
+    body: JSON.stringify({ action: 'delete', id: profile.id }),
+  }))
+  assert.equal(removed.status, 200)
+  assert.equal(removed.json.profiles.some(entry => entry.id === profile.id), false)
+
+  const noName = await call('/api/orchestrator-mode/profiles', request({
+    method: 'POST',
+    body: JSON.stringify({ action: 'save', name: '   ' }),
+  }))
+  assert.equal(noName.status, 400)
+  const unknown = await call('/api/orchestrator-mode/profiles', request({
+    method: 'POST',
+    body: JSON.stringify({ action: 'apply', id: 'nope', sessionId: 'session-active' }),
+  }))
+  assert.equal(unknown.status, 404, 'an unknown pairing is not applied')
+  const badAction = await call('/api/orchestrator-mode/profiles', request({
+    method: 'POST',
+    body: JSON.stringify({ action: 'explode' }),
+  }))
+  assert.equal(badAction.status, 400)
+}
+
+// 13. v0.7.1 #20: advanced overrides validate and surface the effective values
+{
+  const ok = await call('/api/orchestrator-mode/select', request({
+    method: 'POST',
+    body: JSON.stringify({
+      sessionId: 'session-active',
+      advanced: { maxReviewRounds: 2, reviewThread: 'off', incrementalReview: false, timeoutSeconds: 120 },
+    }),
+  }))
+  assert.equal(ok.status, 200)
+  const state = await call('/api/orchestrator-mode/state', request({
+    url: '/api/orchestrator-mode/state?sessionId=session-active&providers=0',
+  }))
+  assert.equal(state.json.advanced.maxReviewRounds, 2)
+  assert.equal(state.json.advanced.reviewThread, 'off')
+  assert.equal(state.json.advanced.incrementalReview, false)
+  assert.equal(state.json.timeoutSeconds, 120, '/state reports the overridden timeout')
+
+  const rejected = [
+    { maxReviewRounds: 0 },
+    { maxReviewRounds: 11 },
+    { maxCallsPerTask: 'many' },
+    { diffMaxChars: 100 },
+    { timeoutSeconds: 5 },
+    { reviewThread: 'sometimes' },
+    { incrementalReview: 'yes' },
+    { unknownKey: 1 },
+  ]
+  for (const advanced of rejected) {
+    const response = await call('/api/orchestrator-mode/select', request({
+      method: 'POST',
+      body: JSON.stringify({ sessionId: 'session-active', advanced }),
+    }))
+    assert.equal(response.status, 400, `invalid advanced patch must be rejected: ${JSON.stringify(advanced)}`)
+  }
+}
+
+// 14. v0.7.1 #18: the panel record discloses which model actually answered
+{
+  sessions.set('session-fallback-ui', {
+    header: { id: 'session-fallback-ui', agentPreset: 'orchestrator' },
+    snapshotEvents: () => [],
+  })
+  patchSessionOrchestration('session-fallback-ui', {
+    reviews: [{
+      verdict: 'pass',
+      summary: 'Backup answered.',
+      round: 1,
+      provider: 'mock',
+      model: 'fast-exec',
+      fallback: { provider: 'mock', model: 'fast-exec', reason: 'primary model is unavailable' },
+    }],
+  })
+  const view = await call('/api/orchestrator-mode/orchestration', request({
+    url: '/api/orchestrator-mode/orchestration?sessionId=session-fallback-ui',
+  }))
+  assert.equal(view.status, 200)
+  assert.equal(view.json.review.fallback.model, 'fast-exec')
+  assert.ok(view.json.review.fallback.reason.includes('unavailable'))
+  assert.equal(view.json.reviewHistory[0].fallback.model, 'fast-exec')
+}
+
+// 15. v0.7.1 #18: /select accepts, validates and clears a backup model
+{
+  const accepted = await call('/api/orchestrator-mode/select', request({
+    method: 'POST',
+    body: JSON.stringify({
+      sessionId: 'session-active',
+      fallbackSelection: { provider: 'mock', model: 'fast-exec', reasoningEffort: 'low' },
+    }),
+  }))
+  assert.equal(accepted.status, 200)
+  const withFallback = await call('/api/orchestrator-mode/state', request({
+    url: '/api/orchestrator-mode/state?sessionId=session-active&providers=0',
+  }))
+  assert.equal(withFallback.json.fallbackSelection.model, 'fast-exec')
+
+  const rejected = await call('/api/orchestrator-mode/select', request({
+    method: 'POST',
+    body: JSON.stringify({ sessionId: 'session-active', fallbackSelection: { provider: 'mock' } }),
+  }))
+  assert.equal(rejected.status, 400, 'a backup without a model is refused')
+
+  const cleared = await call('/api/orchestrator-mode/select', request({
+    method: 'POST',
+    body: JSON.stringify({ sessionId: 'session-active', fallbackSelection: null }),
+  }))
+  assert.equal(cleared.status, 200)
+  const withoutFallback = await call('/api/orchestrator-mode/state', request({
+    url: '/api/orchestrator-mode/state?sessionId=session-active&providers=0',
+  }))
+  assert.equal(withoutFallback.json.fallbackSelection, undefined, 'null clears the backup route')
+}
+
 console.log('orchestrator-mode UI tests passed')

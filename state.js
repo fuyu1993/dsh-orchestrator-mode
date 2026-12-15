@@ -71,6 +71,90 @@ export function normalizeBoolean(value) {
 /** Orchestrator call roles that may carry their own reasoning effort. */
 export const ORCH_ROLE_IDS = ['plan', 'decide', 'stall', 'review']
 
+// Runtime knobs the user may override without editing `cordis.patch.yml`.
+export const MAX_PROFILES = 20
+export const ADVANCED_BOUNDS = {
+  maxReviewRounds: { min: 1, max: 10 },
+  maxCallsPerTask: { min: 1, max: 200 },
+  diffMaxChars: { min: 2_000, max: 200_000 },
+  timeoutSeconds: { min: 10, max: 3_600 },
+}
+
+function clampInteger(value, bounds) {
+  if (!Number.isFinite(value)) return undefined
+  const rounded = Math.round(value)
+  if (rounded < bounds.min || rounded > bounds.max) return undefined
+  return rounded
+}
+
+/**
+ * Validate a runtime-override patch. Only known keys survive; an out-of-range
+ * or wrong-typed value is dropped instead of silently clamped, so a typo cannot
+ * quietly change the review cadence.
+ */
+export function normalizeAdvanced(raw) {
+  if (raw === null) return null
+  if (typeof raw !== 'object' || raw === undefined || Array.isArray(raw)) return undefined
+  const out = {}
+  for (const [key, bounds] of Object.entries(ADVANCED_BOUNDS)) {
+    if (raw[key] === undefined) continue
+    if (raw[key] === null) {
+      out[key] = null
+      continue
+    }
+    const value = clampInteger(raw[key], bounds)
+    if (value !== undefined) out[key] = value
+  }
+  if (raw.reviewThread !== undefined) {
+    if (raw.reviewThread === null) out.reviewThread = null
+    else if (raw.reviewThread === 'auto' || raw.reviewThread === 'always' || raw.reviewThread === 'off') {
+      out.reviewThread = raw.reviewThread
+    }
+  }
+  if (raw.incrementalReview !== undefined) {
+    if (raw.incrementalReview === null) out.incrementalReview = null
+    else if (typeof raw.incrementalReview === 'boolean') out.incrementalReview = raw.incrementalReview
+  }
+  return out
+}
+
+/** One saved model pairing. Invalid entries are dropped rather than repaired. */
+function normalizeProfileEntry(raw, index) {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const name = typeof raw.name === 'string' ? raw.name.trim().slice(0, 60) : ''
+  const orchestrator = raw.orchestrator === null ? null : normalizeSelection(raw.orchestrator)
+  const executor = raw.executor === null ? null : normalizeSelection(raw.executor)
+  if (name.length === 0 || (orchestrator === undefined && executor === undefined)) return undefined
+  const roleEfforts = normalizeRoleEfforts(raw.roleEfforts)
+  const requireReview = normalizeBoolean(raw.requireReview)
+  const autoStallIntervention = normalizeBoolean(raw.autoStallIntervention)
+  return {
+    id: typeof raw.id === 'string' && raw.id.length > 0 ? raw.id : `profile-${index}`,
+    name,
+    ...(orchestrator === undefined ? {} : { orchestrator }),
+    ...(executor === undefined ? {} : { executor }),
+    ...(roleEfforts === undefined ? {} : { roleEfforts }),
+    ...(requireReview === undefined ? {} : { requireReview }),
+    ...(autoStallIntervention === undefined ? {} : { autoStallIntervention }),
+    ...(typeof raw.createdAt === 'number' ? { createdAt: raw.createdAt } : {}),
+  }
+}
+
+export function normalizeProfiles(raw) {
+  if (!Array.isArray(raw)) return []
+  const out = []
+  const seen = new Set()
+  for (const entry of raw) {
+    const normalized = normalizeProfileEntry(entry, out.length)
+    if (normalized === undefined) continue
+    if (seen.has(normalized.id)) continue
+    seen.add(normalized.id)
+    out.push(normalized)
+    if (out.length >= MAX_PROFILES) break
+  }
+  return out
+}
+
 /**
  * Normalize a per-role effort map.
  *
@@ -94,14 +178,18 @@ function normalizeScopeEntry(raw) {
   const selection = raw.selection === null ? null : normalizeSelection(raw.selection)
   const executorSelection = raw.executorSelection === null ? null : normalizeSelection(raw.executorSelection)
   const stallSelection = raw.stallSelection === null ? null : normalizeSelection(raw.stallSelection)
+  const fallbackSelection = raw.fallbackSelection === null ? null : normalizeSelection(raw.fallbackSelection)
   const roleEfforts = normalizeRoleEfforts(raw.roleEfforts)
+  const advanced = normalizeAdvanced(raw.advanced)
   const requireReview = normalizeBoolean(raw.requireReview)
   const autoStallIntervention = normalizeBoolean(raw.autoStallIntervention)
   if (
     selection === undefined
     && executorSelection === undefined
     && stallSelection === undefined
+    && fallbackSelection === undefined
     && roleEfforts === undefined
+    && advanced === undefined
     && requireReview === undefined
     && autoStallIntervention === undefined
   ) {
@@ -111,7 +199,9 @@ function normalizeScopeEntry(raw) {
     ...(selection === undefined ? {} : { selection }),
     ...(executorSelection === undefined ? {} : { executorSelection }),
     ...(stallSelection === undefined ? {} : { stallSelection }),
+    ...(fallbackSelection === undefined ? {} : { fallbackSelection }),
     ...(roleEfforts === undefined ? {} : { roleEfforts }),
+    ...(advanced === undefined ? {} : { advanced }),
     ...(requireReview === undefined ? {} : { requireReview }),
     ...(autoStallIntervention === undefined ? {} : { autoStallIntervention }),
     ...(typeof raw.pinnedAt === 'number' ? { pinnedAt: raw.pinnedAt } : {}),
@@ -127,9 +217,12 @@ export function loadStore() {
     selection: undefined,
     executorSelection: undefined,
     stallSelection: undefined,
+    fallbackSelection: undefined,
     roleEfforts: undefined,
+    advanced: undefined,
     requireReview: undefined,
     autoStallIntervention: undefined,
+    profiles: undefined,
     sessions: {},
   }
   try {
@@ -138,7 +231,10 @@ export function loadStore() {
     const selection = parsed.selection === null ? null : normalizeSelection(parsed.selection)
     const executorSelection = parsed.executorSelection === null ? null : normalizeSelection(parsed.executorSelection)
     const stallSelection = parsed.stallSelection === null ? null : normalizeSelection(parsed.stallSelection)
+    const fallbackSelection = parsed.fallbackSelection === null ? null : normalizeSelection(parsed.fallbackSelection)
     const roleEfforts = normalizeRoleEfforts(parsed.roleEfforts)
+    const advanced = normalizeAdvanced(parsed.advanced)
+    const profiles = normalizeProfiles(parsed.profiles)
     const requireReview = normalizeBoolean(parsed.requireReview)
     const autoStallIntervention = normalizeBoolean(parsed.autoStallIntervention)
     const sessions = {}
@@ -149,7 +245,18 @@ export function loadStore() {
         if (normalized !== undefined) sessions[id] = normalized
       }
     }
-    return { selection, executorSelection, stallSelection, roleEfforts, requireReview, autoStallIntervention, sessions }
+    return {
+      selection,
+      executorSelection,
+      stallSelection,
+      fallbackSelection,
+      roleEfforts,
+      advanced,
+      requireReview,
+      autoStallIntervention,
+      ...(profiles.length === 0 ? {} : { profiles }),
+      sessions,
+    }
   } catch {
     return empty
   }
@@ -199,7 +306,10 @@ export function saveStore(doc) {
     ...(doc.selection === undefined ? {} : { selection: doc.selection }),
     ...(doc.executorSelection === undefined ? {} : { executorSelection: doc.executorSelection }),
     ...(doc.stallSelection === undefined ? {} : { stallSelection: doc.stallSelection }),
+    ...(doc.fallbackSelection === undefined ? {} : { fallbackSelection: doc.fallbackSelection }),
     ...(doc.roleEfforts === undefined ? {} : { roleEfforts: doc.roleEfforts }),
+    ...(doc.advanced === undefined ? {} : { advanced: doc.advanced }),
+    ...(Array.isArray(doc.profiles) && doc.profiles.length > 0 ? { profiles: doc.profiles } : {}),
     ...(doc.requireReview === undefined ? {} : { requireReview: doc.requireReview }),
     ...(doc.autoStallIntervention === undefined ? {} : { autoStallIntervention: doc.autoStallIntervention }),
     ...(entries.length === 0 ? {} : { sessions: Object.fromEntries(entries) }),
@@ -266,6 +376,18 @@ function pinSessionsToCurrentGlobal(store, exceptId, roles, activeSessionIds) {
   }
 }
 
+/** Merge advanced-override layers in precedence order (later wins per key). */
+function mergeAdvanced(...layers) {
+  const out = {}
+  for (const layer of layers) {
+    if (layer === null || typeof layer !== 'object' || Array.isArray(layer)) continue
+    for (const [key, value] of Object.entries(layer)) {
+      if (value !== undefined) out[key] = value
+    }
+  }
+  return Object.keys(out).length === 0 ? undefined : out
+}
+
 /**
  * Resolve effective Orchestrator + Executor settings for a root session id.
  * Precedence: session override > global saved preference > preset config defaults.
@@ -304,6 +426,20 @@ export function resolveEffectiveConfig(store, sessionId, defaults = {}) {
     executorScope = 'config'
   }
 
+  // Optional main/backup model pair: the backup is only used when the main
+  // route reports itself unavailable (never on a user interrupt).
+  const fallbackSelection = sessionEntry !== undefined && sessionEntry.fallbackSelection !== undefined
+    ? sessionEntry.fallbackSelection
+    : (store.fallbackSelection !== undefined ? store.fallbackSelection : normalizeSelection(defaults.fallbackSelection))
+
+  // Runtime overrides (review cadence, budgets, timeout) merge per key:
+  // session > global > preset config defaults.
+  const advanced = mergeAdvanced(
+    normalizeAdvanced(defaults.advanced),
+    store.advanced,
+    sessionEntry?.advanced,
+  )
+
   const requireReview = sessionEntry?.requireReview
     ?? store.requireReview
     ?? normalizeBoolean(defaults.requireReview)
@@ -341,6 +477,9 @@ export function resolveEffectiveConfig(store, sessionId, defaults = {}) {
     globalRoleEfforts: store.roleEfforts,
     stallSelection,
     globalStallSelection: store.stallSelection,
+    fallbackSelection,
+    globalFallbackSelection: store.fallbackSelection,
+    advanced,
     requireReview,
     autoStallIntervention,
   }
@@ -358,8 +497,12 @@ export function writeOrchestratorPreference({
   hasExecutorSelection = false,
   stallSelection,
   hasStallSelection = false,
+  fallbackSelection,
+  hasFallbackSelection = false,
   roleEfforts,
   hasRoleEfforts = false,
+  advanced,
+  hasAdvanced = false,
   requireReview,
   autoStallIntervention,
   pinned = false,
@@ -370,7 +513,9 @@ export function writeOrchestratorPreference({
     if (hasSelection) next.selection = selection
     if (hasExecutorSelection) next.executorSelection = executorSelection
     if (hasStallSelection) next.stallSelection = stallSelection
+    if (hasFallbackSelection) next.fallbackSelection = fallbackSelection
     if (hasRoleEfforts) next.roleEfforts = roleEfforts
+    if (hasAdvanced) next.advanced = advanced
     if (requireReview !== undefined) next.requireReview = requireReview
     if (autoStallIntervention !== undefined) next.autoStallIntervention = autoStallIntervention
     if (pinned) next.pinnedAt = Date.now()
@@ -393,7 +538,9 @@ export function writeOrchestratorPreference({
       if (hasSelection) store.selection = selection
       if (hasExecutorSelection) store.executorSelection = executorSelection
       if (hasStallSelection) store.stallSelection = stallSelection
+      if (hasFallbackSelection) store.fallbackSelection = fallbackSelection
       if (hasRoleEfforts) store.roleEfforts = roleEfforts
+      if (hasAdvanced) store.advanced = advanced
       if (requireReview !== undefined) store.requireReview = requireReview
       if (autoStallIntervention !== undefined) store.autoStallIntervention = autoStallIntervention
     }
@@ -407,7 +554,9 @@ export function writeOrchestratorPreference({
     if (hasSelection) store.selection = selection
     if (hasExecutorSelection) store.executorSelection = executorSelection
     if (hasStallSelection) store.stallSelection = stallSelection
+    if (hasFallbackSelection) store.fallbackSelection = fallbackSelection
     if (hasRoleEfforts) store.roleEfforts = roleEfforts
+    if (hasAdvanced) store.advanced = advanced
     if (requireReview !== undefined) store.requireReview = requireReview
     if (autoStallIntervention !== undefined) store.autoStallIntervention = autoStallIntervention
     if (typeof sessionId === 'string' && sessionId.length > 0 && store.sessions[sessionId] !== undefined) {
@@ -415,13 +564,17 @@ export function writeOrchestratorPreference({
       if (hasSelection) delete entry.selection
       if (hasExecutorSelection) delete entry.executorSelection
       if (hasStallSelection) delete entry.stallSelection
+      if (hasFallbackSelection) delete entry.fallbackSelection
       if (hasRoleEfforts) delete entry.roleEfforts
+      if (hasAdvanced) delete entry.advanced
       if (requireReview !== undefined) delete entry.requireReview
       if (autoStallIntervention !== undefined) delete entry.autoStallIntervention
       const hasRemaining = 'selection' in entry
         || 'executorSelection' in entry
         || 'stallSelection' in entry
+        || 'fallbackSelection' in entry
         || 'roleEfforts' in entry
+        || 'advanced' in entry
         || entry.requireReview !== undefined
         || entry.autoStallIntervention !== undefined
       if (hasRemaining) {
@@ -781,4 +934,27 @@ export function registerOrchestratorControls(rootId, controls) {
 export function getOrchestratorControls(rootId) {
   if (typeof rootId !== 'string' || rootId.length === 0) return undefined
   return controlsMap().get(rootId)
+}
+
+// ---------------------------------------------------------------------------
+// Saved model pairings (profiles)
+// ---------------------------------------------------------------------------
+
+/** Saved pairings, newest first is not meaningful: the stored order is kept. */
+export function readProfiles() {
+  return normalizeProfiles(freshStore().profiles)
+}
+
+/**
+ * Replace the stored pairing list (already normalized and capped).
+ *
+ * Profiles live in the same document as the selections so one save keeps the
+ * whole configuration consistent; every other key is preserved.
+ */
+export function writeProfiles(profiles) {
+  const store = loadStore()
+  const normalized = normalizeProfiles(profiles)
+  store.profiles = normalized.length === 0 ? undefined : normalized
+  store.sessions = saveStore(store)
+  return adoptStore(store).profiles ?? []
 }

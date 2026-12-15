@@ -35,6 +35,14 @@ window.__ModuleLoader__.load({
     const DOCK_BANNER_MS = 15_000
     const TERMINAL_DOCK_STATUSES = new Set(['review_pass', 'review_fail', 'no_concerns', 'unavailable'])
     const ORCH_ROLE_KEYS = ['plan', 'decide', 'stall', 'review']
+    // Client-side mirrors of the host's bounds, so a half-typed number is never
+    // posted (the route would answer 400 and snap the field back mid-keystroke).
+    const ADVANCED_INPUT_BOUNDS = {
+      maxReviewRounds: [1, 10],
+      maxCallsPerTask: [1, 200],
+      diffMaxChars: [2000, 200000],
+      timeoutSeconds: [10, 3600],
+    }
     // Elements the dialog's Tab loop may land on. `tabindex="-1"` stays out so
     // the container itself never traps focus.
     const FOCUSABLE_SELECTOR = 'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
@@ -167,6 +175,30 @@ window.__ModuleLoader__.load({
           openPanel: '打开编排面板',
           openPanelDesc: '查看席位、计划、审查轨迹与用量，并提供停止调用 / 重置审查 / 本次放行',
           stallBadge: '卡点',
+          fallbackBadge: '备用模型',
+          profileNone: '选择已保存搭配…',
+          profileApply: '应用',
+          profileSave: '存为预设',
+          profileDelete: '删除',
+          profileNamePlaceholder: '预设名称',
+          profilesHint: '预设只作用于当前对话，不会影响其他既有对话。',
+          profilesGroup: '已保存搭配',
+          advancedSection: '高级设置',
+          advancedHint: '覆盖当前对话的审查节奏与预算，保存后立即生效。',
+          advancedLabels: {
+            maxReviewRounds: '最多审查轮次',
+            maxCallsPerTask: '最多调用次数',
+            diffMaxChars: 'Diff 字符预算',
+            timeoutSeconds: '单次超时（秒）',
+            reviewThread: '复核会话模式',
+            incrementalReview: '只发增量 diff',
+          },
+          advancedThreadOptions: { auto: 'auto（默认）', always: 'always', off: 'off' },
+          cacheTrendLabel: '缓存',
+          cacheTrendSame: '较上轮持平',
+          copySummary: '复制本轮摘要',
+          copied: '已复制',
+          copyFinding: '复制问题',
           noConcerns: 'Orchestrator 卡点检查：方向正常',
           reviewPassDock: 'Orchestrator 最终审查通过',
           reviewFailDock: 'Orchestrator 审查发现需修复问题',
@@ -312,6 +344,30 @@ window.__ModuleLoader__.load({
           openPanel: 'Open orchestration panel',
           openPanelDesc: 'Seats, plan, review trail and spend, plus stop / reset review / allow once',
           stallBadge: 'Stall',
+          fallbackBadge: 'Fallback',
+          profileNone: 'Pick a saved pairing…',
+          profileApply: 'Apply',
+          profileSave: 'Save pairing',
+          profileDelete: 'Delete',
+          profileNamePlaceholder: 'Pairing name',
+          profilesHint: 'A pairing applies to this chat only.',
+          profilesGroup: 'Saved pairings',
+          advancedSection: 'Advanced settings',
+          advancedHint: 'Overrides review cadence and budgets for this chat; saved changes apply immediately.',
+          advancedLabels: {
+            maxReviewRounds: 'Max review rounds',
+            maxCallsPerTask: 'Max calls per task',
+            diffMaxChars: 'Diff char budget',
+            timeoutSeconds: 'Call timeout (s)',
+            reviewThread: 'Review thread mode',
+            incrementalReview: 'Incremental diff only',
+          },
+          advancedThreadOptions: { auto: 'auto (default)', always: 'always', off: 'off' },
+          cacheTrendLabel: 'cache',
+          cacheTrendSame: 'same as previous',
+          copySummary: 'Copy round summary',
+          copied: 'Copied',
+          copyFinding: 'Copy finding',
           noConcerns: 'Orchestrator stall check: on track',
           reviewPassDock: 'Orchestrator final review passed',
           reviewFailDock: 'Orchestrator review requested fixes',
@@ -443,6 +499,11 @@ window.__ModuleLoader__.load({
       .dsh-orch-sec-actions{display:flex;align-items:center;gap:6px;margin-left:auto}
       .dsh-orch-mini{font:inherit;font-size:11px;padding:2px 7px;border-radius:6px;cursor:pointer;border:1px solid var(--dsw-alias-border-l1,rgba(127,127,127,.24));background:transparent;color:var(--dsw-alias-label-secondary,#555)}
       .dsh-orch-mini:hover{color:var(--dsw-alias-label-primary,#222);border-color:var(--dsw-alias-border-l2,rgba(127,127,127,.4))}
+      .dsh-orch-profiles{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:8px 0;border-bottom:1px solid var(--dsw-alias-border-l1,rgba(127,127,127,.14))}
+      .dsh-orch-copy{font:inherit;font-size:11px;padding:2px 7px;border-radius:6px;cursor:pointer;border:1px solid var(--dsw-alias-border-l1,rgba(127,127,127,.24));background:transparent;color:var(--dsw-alias-label-secondary,#555)}
+      .dsh-orch-copy:hover{color:var(--dsw-alias-label-primary,#222)}
+      .dsh-orch-profile-select{font:inherit;font-size:12px;padding:2px 6px;border-radius:6px;border:1px solid var(--dsw-alias-border-l1,rgba(127,127,127,.2));background:var(--dsw-alias-bg-module-platform,#fff);color:inherit;max-width:180px}
+      .dsh-orch-profile-name{font:inherit;font-size:12px;padding:2px 6px;border-radius:6px;border:1px solid var(--dsw-alias-border-l1,rgba(127,127,127,.2));background:transparent;color:inherit;width:130px}
       .dsh-orch-hint{font-size:11px;color:var(--dsw-alias-label-tertiary,#888);line-height:16px}
       .dsh-orch-warn{font-size:11px;line-height:16px;color:var(--dsw-alias-state-warning-primary,#b45309)}
       .dsh-orch-spend{font-size:11px;color:var(--dsw-alias-label-tertiary,#888);line-height:16px}
@@ -995,6 +1056,44 @@ window.__ModuleLoader__.load({
         return data
       }
 
+      async function postProfiles(payload) {
+        const response = await fetch('/api/orchestrator-mode/profiles', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(payload),
+        })
+        const data = await response.json().catch(() => ({}))
+        if (!response.ok) throw new Error(data.error ?? `HTTP ${response.status}`)
+        return data
+      }
+
+      async function saveProfile(sessionId, name) {
+        const data = await postProfiles({ action: 'save', name, ...(sessionId ? { sessionId } : {}) })
+        emit()
+        // Force the refresh: the poll may already be in flight with the old list.
+        await load(sessionId, true, false).catch(() => {})
+        return data
+      }
+
+      async function applyProfile(sessionId, id) {
+        const data = await postProfiles({ action: 'apply', id, ...(sessionId ? { sessionId } : {}) })
+        if (sessionId && data.executorSelection) {
+          // Keep DSH's native session model in step with the paired Executor.
+          await trySyncSessionModel(ctx, sessionId, data.executorSelection).catch(() => {})
+        }
+        emit()
+        await load(sessionId, true, true).catch(() => {})
+        return data
+      }
+
+      async function deleteProfile(sessionId, id) {
+        const data = await postProfiles({ action: 'delete', id })
+        emit()
+        await load(sessionId, true, false).catch(() => {})
+        return data
+      }
+
       async function update(sessionId, payload) {
         const res = await postSelect({ ...payload, ...(sessionId ? { sessionId } : {}) })
         const key = sessionId ?? '__global__'
@@ -1070,6 +1169,9 @@ window.__ModuleLoader__.load({
         load,
         update,
         runAction,
+        saveProfile,
+        applyProfile,
+        deleteProfile,
         openDialog,
         closeDialog,
         getDialog: () => ({ open: dialogOpen, sessionId: dialogSessionId, initialTab: dialogTab }),
@@ -1144,6 +1246,14 @@ window.__ModuleLoader__.load({
       const [error, setError] = useState(undefined)
       const [alsoDefault, setAlsoDefault] = useState(false)
       const [roleEffortsOpen, setRoleEffortsOpen] = useState(false)
+      const [advancedOpen, setAdvancedOpen] = useState(false)
+      const [selectedProfile, setSelectedProfile] = useState('')
+      const [profileName, setProfileName] = useState('')
+      const [profileError, setProfileError] = useState(undefined)
+      const [advancedDraft, setAdvancedDraft] = useState({})
+      // Mirrors `advancedDraft` synchronously: blur/Enter can fire before React
+      // has re-rendered the field, and the commit must see the typed value.
+      const advancedDraftRef = useRef({})
       const searchRef = useRef(null)
       const orchTabRef = useRef(null)
       const execTabRef = useRef(null)
@@ -1159,6 +1269,12 @@ window.__ModuleLoader__.load({
         setQuery('')
         setAlsoDefault(false)
         setRoleEffortsOpen(false)
+        setAdvancedOpen(false)
+        advancedDraftRef.current = {}
+        setAdvancedDraft({})
+        setSelectedProfile('')
+        setProfileName('')
+        setProfileError(undefined)
         void store.load(sessionId, false, true).catch((cause) => {
           setError(cause instanceof Error ? cause.message : String(cause))
         })
@@ -1310,6 +1426,66 @@ window.__ModuleLoader__.load({
         await applyPatch({ roleEfforts: next })
       }
 
+      const profiles = Array.isArray(state.profiles) ? state.profiles : []
+      const runProfileAction = async (action) => {
+        try {
+          await action()
+          setProfileError(undefined)
+        } catch (cause) {
+          setProfileError(cause instanceof Error ? cause.message : String(cause))
+        }
+      }
+      const saveCurrentProfile = () => runProfileAction(async () => {
+        const name = profileName.trim()
+        if (name.length === 0) {
+          setProfileError(copy.profileNamePlaceholder)
+          return
+        }
+        await store.saveProfile(sessionId, name)
+        setProfileName('')
+      })
+      const applySelectedProfile = () => runProfileAction(async () => {
+        if (selectedProfile.length === 0) return
+        await store.applyProfile(sessionId, selectedProfile)
+      })
+      const deleteSelectedProfile = () => runProfileAction(async () => {
+        if (selectedProfile.length === 0) return
+        await store.deleteProfile(sessionId, selectedProfile)
+        setSelectedProfile('')
+      })
+
+      // Advanced overrides merge over the effective values; an emptied field
+      // clears its override and falls back to the preset/session value.
+      const advancedValues = state.advanced !== null && typeof state.advanced === 'object' ? state.advanced : {}
+      const applyAdvanced = async (key, value) => {
+        const next = { ...advancedValues }
+        if (value === '' || value === undefined || (typeof value === 'number' && !Number.isFinite(value))) delete next[key]
+        else next[key] = value
+        await applyPatch({ advanced: next })
+      }
+
+      // Numeric overrides are edited as a local draft and committed on blur/Enter:
+      // posting every keystroke made multi-digit values impossible to type.
+      const advancedInputValue = (key) => {
+        if (advancedDraft[key] !== undefined) return advancedDraft[key]
+        return typeof advancedValues[key] === 'number' ? advancedValues[key] : ''
+      }
+      const commitAdvancedNumber = async (key) => {
+        const raw = advancedDraftRef.current[key]
+        if (raw === undefined) return
+        const nextDraft = { ...advancedDraftRef.current }
+        delete nextDraft[key]
+        advancedDraftRef.current = nextDraft
+        setAdvancedDraft(nextDraft)
+        const value = Number(raw)
+        const bounds = ADVANCED_INPUT_BOUNDS[key]
+        if (raw === '' || !Number.isFinite(value) || !Number.isInteger(value)
+          || value < bounds[0] || value > bounds[1]) {
+          return
+        }
+        await applyAdvanced(key, value)
+      }
+
       const spendLine = formatSpend(state.usage)
 
       return ReactDOM.createPortal(
@@ -1339,6 +1515,56 @@ window.__ModuleLoader__.load({
               'aria-label': copy.close,
               onClick: () => store.closeDialog(),
             }, '×'),
+          ]),
+          // v0.7.1 #19: saved pairings apply to this chat only.
+          h('div', { className: 'dsh-orch-profiles', key: 'profiles' }, [
+            h('select', {
+              key: 'pick',
+              className: 'dsh-orch-profile-select',
+              value: selectedProfile,
+              disabled: busy,
+              onChange: (e) => setSelectedProfile(e.target.value),
+            }, [
+              h('option', { key: '', value: '' }, copy.profileNone),
+              ...profiles.map(profile => h('option', { key: profile.id, value: profile.id }, profile.name)),
+            ]),
+            h('button', {
+              key: 'apply',
+              type: 'button',
+              className: 'dsh-orch-mini',
+              disabled: busy || selectedProfile.length === 0,
+              onClick: () => void applySelectedProfile(),
+            }, copy.profileApply),
+            h('input', {
+              key: 'name',
+              type: 'text',
+              className: 'dsh-orch-profile-name',
+              placeholder: copy.profileNamePlaceholder,
+              value: profileName,
+              maxLength: 60,
+              disabled: busy,
+              onChange: (e) => setProfileName(e.target.value),
+            }),
+            h('button', {
+              key: 'save',
+              type: 'button',
+              className: 'dsh-orch-mini',
+              disabled: busy,
+              onClick: () => void saveCurrentProfile(),
+            }, copy.profileSave),
+            selectedProfile.length > 0
+              ? h('button', {
+                  key: 'del',
+                  type: 'button',
+                  className: 'dsh-orch-mini',
+                  disabled: busy,
+                  onClick: () => void deleteSelectedProfile(),
+                }, copy.profileDelete)
+              : null,
+            profileError === undefined
+              ? null
+              : h('span', { key: 'err', className: 'dsh-orch-hint' }, profileError),
+            h('span', { key: 'hint', className: 'dsh-orch-hint' }, copy.profilesHint),
           ]),
           h('div', { className: 'dsh-orch-tabs', role: 'tablist', key: 'tabs' }, [
             h('button', {
@@ -1436,6 +1662,68 @@ window.__ModuleLoader__.load({
                     : null,
                 ])
               : null,
+            h('div', { className: 'dsh-orch-roles', key: 'advanced' }, [
+              h('button', {
+                key: 'toggle',
+                type: 'button',
+                className: 'dsh-orch-roles-toggle',
+                'aria-expanded': advancedOpen,
+                onClick: () => setAdvancedOpen(!advancedOpen),
+              }, `${advancedOpen ? '▾' : '▸'} ${copy.advancedSection}`),
+              advancedOpen
+                ? h('div', { className: 'dsh-orch-roles-body', key: 'body' }, [
+                    h('div', { className: 'dsh-orch-hint', key: 'hint' }, copy.advancedHint),
+                    ...Object.keys(ADVANCED_INPUT_BOUNDS).map(key => (
+                      h('label', { className: 'dsh-orch-role-row', key }, [
+                        h('span', { key: 'n' }, copy.advancedLabels[key]),
+                        h('input', {
+                          key: 'i',
+                          type: 'number',
+                          className: 'dsh-orch-profile-name',
+                          disabled: busy,
+                          min: ADVANCED_INPUT_BOUNDS[key][0],
+                          max: ADVANCED_INPUT_BOUNDS[key][1],
+                          step: 1,
+                          value: advancedInputValue(key),
+                          onChange: (e) => {
+                            advancedDraftRef.current = { ...advancedDraftRef.current, [key]: e.target.value }
+                            setAdvancedDraft(advancedDraftRef.current)
+                          },
+                          onBlur: () => void commitAdvancedNumber(key),
+                          onKeyDown: (event) => {
+                            if (event?.key === 'Enter') {
+                              event.preventDefault?.()
+                              void commitAdvancedNumber(key)
+                            }
+                          },
+                        }),
+                      ])
+                    )),
+                    h('label', { className: 'dsh-orch-role-row', key: 'reviewThread' }, [
+                      h('span', { key: 'n' }, copy.advancedLabels.reviewThread),
+                      h('select', {
+                        key: 's',
+                        className: 'dsh-orch-role-select',
+                        disabled: busy,
+                        value: typeof advancedValues.reviewThread === 'string' ? advancedValues.reviewThread : 'auto',
+                        onChange: (e) => void applyAdvanced('reviewThread', e.target.value),
+                      }, Object.entries(copy.advancedThreadOptions).map(([value, label]) => (
+                        h('option', { key: value, value }, label)
+                      ))),
+                    ]),
+                    h('label', { className: 'dsh-orch-checklabel', key: 'incremental' }, [
+                      h('input', {
+                        key: 'cb',
+                        type: 'checkbox',
+                        disabled: busy,
+                        checked: advancedValues.incrementalReview !== false,
+                        onChange: (e) => void applyAdvanced('incrementalReview', e.target.checked),
+                      }),
+                      h('span', { key: 'txt' }, copy.advancedLabels.incrementalReview),
+                    ]),
+                  ])
+                : null,
+            ]),
             roleTab === 'executor' ? h('div', { className: 'dsh-orch-hint', key: 'execnote' }, copy.execFollowNote) : null,
             sameModel ? h('div', { className: 'dsh-orch-warn', key: 'same' }, copy.sameModelHint) : null,
             spendLine ? h('div', { className: 'dsh-orch-spend', key: 'spend' }, `${copy.spendLabel}: ${spendLine}`) : null,
@@ -1980,6 +2268,82 @@ window.__ModuleLoader__.load({
       return copy.reviewModeSingle
     }
 
+    /** "缓存 82%（较上轮 +40）" for the review trail tooltip. */
+    function cacheTrendText(current, previous) {
+      if (typeof current !== 'number' || !Number.isFinite(current)) return undefined
+      const value = Math.min(100, Math.max(0, Math.round(current)))
+      if (typeof previous !== 'number' || !Number.isFinite(previous)) {
+        return `${copy.cacheTrendLabel} ${value}%`
+      }
+      const delta = value - Math.min(100, Math.max(0, Math.round(previous)))
+      const trend = delta === 0 ? copy.cacheTrendSame : `${delta > 0 ? '+' : ''}${delta}`
+      return `${copy.cacheTrendLabel} ${value}% (${trend})`
+    }
+
+    /** Best-effort clipboard write; returns whether the text was handed over. */
+    function copyTextToClipboard(text) {
+      try {
+        const clipboard = typeof navigator === 'undefined' ? undefined : navigator.clipboard
+        if (clipboard !== undefined && typeof clipboard.writeText === 'function') {
+          void clipboard.writeText(text)
+          return true
+        }
+      } catch {}
+      return false
+    }
+
+    /** Markdown export of this round: plan, decisions, verdict, usage. */
+    function buildRoundSummary(snapshot) {
+      const lines = ['## Orchestrator round summary']
+      const plan = snapshot?.plan
+      lines.push('', '### Plan', typeof plan?.text === 'string' && plan.text.length > 0 ? plan.text : '(none)')
+      const decisions = Array.isArray(snapshot?.decisions) ? snapshot.decisions : []
+      lines.push('', '### Decisions')
+      if (decisions.length === 0) lines.push('(none)')
+      for (const decision of decisions) {
+        const label = decision?.kind === 'stall' ? 'Stall check' : 'Decision'
+        const step = typeof decision?.step === 'number' ? ` #${decision.step}` : ''
+        if (typeof decision?.question === 'string' && decision.question.length > 0) {
+          lines.push(`- [${label}${step}] ${decision.question} -> ${decision.text ?? ''}`)
+        } else if (typeof decision?.text === 'string' && decision.text.length > 0) {
+          lines.push(`- [${label}${step}] ${decision.text}`)
+        }
+      }
+      const review = snapshot?.review
+      lines.push('', '### Review')
+      if (review === undefined) {
+        lines.push('(no review yet)')
+      } else {
+        lines.push(`Verdict: ${String(review.verdict ?? 'unknown').toUpperCase()}`)
+        if (typeof review.summary === 'string' && review.summary.length > 0) lines.push(review.summary)
+        if (review.requirements !== undefined) {
+          lines.push(`Requirements: ${review.requirements.satisfied ?? 0}/${review.requirements.total ?? 0}`)
+        }
+        const findings = Array.isArray(review.findings) ? review.findings : []
+        if (findings.length > 0) {
+          lines.push('', 'Findings:')
+          for (const finding of findings) {
+            const location = typeof finding?.file === 'string'
+              ? ` ${finding.file}${typeof finding.line === 'number' ? `:${finding.line}` : ''}`
+              : ''
+            lines.push(`- [${finding?.severity ?? 'major'}]${location} ${finding?.problem ?? ''}${finding?.fix ? ` -> Fix: ${finding.fix}` : ''}`)
+          }
+        }
+      }
+      const usage = snapshot?.usage
+      if (usage !== undefined) {
+        const formatSeat = (seat) => seat === undefined
+          ? undefined
+          : `${seat.calls ?? 0} calls · ${seat.inputTokens ?? 0} in / ${seat.outputTokens ?? 0} out${typeof seat.cacheHitRate === 'number' ? ` · ${seat.cacheHitRate}% cache` : ''}`
+        lines.push('', '### Usage')
+        const planner = formatSeat(usage.planner)
+        const executor = formatSeat(usage.executor)
+        if (planner !== undefined) lines.push(`- Planner: ${planner}`)
+        if (executor !== undefined) lines.push(`- Executor: ${executor}`)
+      }
+      return lines.join('\n')
+    }
+
     function gateTone(gate) {
       if (gate === 'failed') return 'fail'
       if (gate === 'passed') return 'pass'
@@ -2240,6 +2604,17 @@ window.__ModuleLoader__.load({
             : h('span', { className: 'dsh-orch-finding-loc', key: 'loc' }, `${location} `),
           h('span', { key: 'p' }, typeof finding?.problem === 'string' ? finding.problem : ''),
         ]),
+        // v0.7.1 #20: copy one finding straight into the next edit request.
+        h('button', {
+          key: 'copy',
+          type: 'button',
+          className: 'dsh-orch-copy',
+          title: copy.copyFinding,
+          'aria-label': copy.copyFinding,
+          onClick: () => copyTextToClipboard(
+            `- [${severity}]${location === undefined ? '' : ` ${location}`} ${finding?.problem ?? ''}${finding?.fix ? ` -> Fix: ${finding.fix}` : ''}`,
+          ),
+        }, copy.copyFinding),
       ])
     }
 
@@ -2304,6 +2679,14 @@ window.__ModuleLoader__.load({
       const runningSteps = steps.filter(step => step.state === 'ACTIVE').length
       const doneTodos = todos.filter(todo => todo.status === 'completed').length
 
+      const [copied, setCopied] = useState(false)
+      const copyRoundSummary = () => {
+        if (!copyTextToClipboard(buildRoundSummary(snapshot))) return
+        setCopied(true)
+        if (typeof window !== 'undefined' && typeof window.setTimeout === 'function') {
+          window.setTimeout(() => setCopied(false), 1500)
+        }
+      }
       const header = h('div', { className: 'dsh-orch-panel-head', key: 'head' }, [
         h('span', {
           className: 'dsh-orch-live-dot',
@@ -2343,6 +2726,13 @@ window.__ModuleLoader__.load({
               'data-tone': 'muted',
             }, reviewModeLabel(snapshot.reviewMode))
           : null,
+        h('button', {
+          className: 'dsh-orch-copy',
+          key: 'summary',
+          type: 'button',
+          title: copy.copySummary,
+          onClick: copyRoundSummary,
+        }, copied ? copy.copied : copy.copySummary),
         h('span', { className: 'dsh-orch-panel-meta', key: 'meta' },
           runningSteps > 0 ? copy.runningCount(runningSteps) : copy.idle),
       ])
@@ -2371,7 +2761,13 @@ window.__ModuleLoader__.load({
               className: 'dsh-orch-review-round',
               'data-tone': reviewTone(entry.verdict),
               'data-selected': index === trailSelection,
-              ...(typeof entry.summary === 'string' && entry.summary.length > 0 ? { title: entry.summary } : {}),
+              ...(() => {
+                const trend = cacheTrendText(entry.cacheHitRate, reviewHistory[index - 1]?.cacheHitRate)
+                const title = [typeof entry.summary === 'string' ? entry.summary : undefined, trend]
+                  .filter(part => typeof part === 'string' && part.length > 0)
+                  .join('\n')
+                return title.length === 0 ? {} : { title }
+              })(),
               onClick: () => setPinned({ trailKey, index }),
             }, `${typeof entry.round === 'number' ? `R${entry.round}` : `R${index + 1}`} ${reviewTrailGlyph(entry)}`)),
           ])
@@ -2389,6 +2785,13 @@ window.__ModuleLoader__.load({
                 ? h('span', { className: 'dsh-orch-sec-count', key: 'c' },
                     `${copy.reviewFindings} ${reviewFindings.length}`)
                 : null,
+              activeReview?.fallback === undefined
+                ? null
+                : h('span', {
+                    className: 'dsh-orch-sec-count',
+                    key: 'fb',
+                    title: typeof activeReview.fallback.reason === 'string' ? activeReview.fallback.reason : undefined,
+                  }, `${copy.fallbackBadge} · ${activeReview.fallback.model ?? activeReview.fallback.provider ?? ''}`),
               typeof onAction === 'function'
                 ? h('span', { className: 'dsh-orch-sec-actions', key: 'actions' }, [
                     reviewHistory.length > 0
@@ -2855,6 +3258,16 @@ window.__ModuleLoader__.load({
                     ...(cur === null ? { active: true } : {}),
                   },
                 ]
+                // v0.7.1 #19: saved pairings are one search away.
+                for (const profile of Array.isArray(st.profiles) ? st.profiles : []) {
+                  if (profile === null || typeof profile !== 'object') continue
+                  if (typeof profile.id !== 'string' || typeof profile.name !== 'string') continue
+                  rows.push({
+                    id: `profile:${profile.id}`,
+                    label: `${copy.profileApply} · ${profile.name}`,
+                    group: { name: 'profiles', label: copy.profilesGroup },
+                  })
+                }
                 for (const p of st.providers ?? []) {
                   if (p.error !== undefined) continue
                   const gLabel = p.name ?? p.provider
@@ -2873,6 +3286,10 @@ window.__ModuleLoader__.load({
               },
               onSelect: async (option, session) => {
                 const sid = session?.sessionId
+                if (option.id.startsWith('profile:')) {
+                  await store.applyProfile(sid, option.id.slice('profile:'.length))
+                  return
+                }
                 if (option.id === '__open_panel__') {
                   store.openOrchestration(sid)
                   return

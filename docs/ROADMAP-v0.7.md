@@ -5,9 +5,9 @@
 > 涵盖模块：`index.js`、`ui.js`、`client.js`、`state.js`、`evidence.js`、`review-verdict.js`、`model-catalogue.js`、`cordis.patch.yml`  
 > 前序已完成清单：[OPTIMIZATION.md](./OPTIMIZATION.md)（`v0.2.0` → `v0.3.0`，13 项已落地）、[ROADMAP-v0.6.md](./ROADMAP-v0.6.md)（`v0.5.1` → `v0.6.1`，18 项已落地）
 
-本文档为 `v0.6.3` 之后的迭代规划清单，按「边界 Bug 止血 → 性能与交互打磨 → 核心能力增强 → 调度与易用性进阶」划分为四个批次：`v0.6.4`、`v0.6.6` 与 `v0.7.0`（均已发布），以及待排期的 `v0.7.1`，共 20 项可执行条目。
+本文档为 `v0.6.3` 之后的迭代规划清单，按「边界 Bug 止血 → 性能与交互打磨 → 核心能力增强 → 调度与易用性进阶」划分为四个批次：`v0.6.4`、`v0.6.6` 与 `v0.7.0`（均已发布），以及已实现待发布的 `v0.7.1`，共 20 项可执行条目。
 
-> **实现状态**：`v0.6.4`、`v0.6.6` 与 `v0.7.0` 已完成（`17 / 20` 已完成），下一批 `v0.7.1` 待排期。
+> **实现状态**：`v0.6.4`、`v0.6.6`、`v0.7.0` 已完成，`v0.7.1` 已实现（`20 / 20` 已完成，待发布）。
 >
 > **版本序列**：批次版本号保持连续，不再跳号。`v0.6.5` 当初被「适配 DSH 0.3.0-rc.1」的兼容发布占用（不在本清单 20 项内），曾把原计划的批次整体后移一位；`v0.6.6` 落地后，剩余两个批次恢复从 `v0.7.0` 开始连续编号。已发布版本的说明（`docs/release/v0.6.5.md` 等）保留当时表述，不回改。
 >
@@ -17,7 +17,7 @@
 > | `v0.6.5` | 兼容发布（DSH `0.3.0-rc.1`，不属于本清单） | 已发布 | — |
 > | `v0.6.6` | 第二批 · P2 性能、状态一致性与交互/文案打磨 | 已发布 | 10–13 |
 > | `v0.7.0` | 第三批 · P1 核心功能增强 | 已发布 | 14–17 |
-> | `v0.7.1` | 第四批 · P2/P3 调度与易用性进阶 | 待排期 | 18–20 |
+> | `v0.7.1` | 第四批 · P2/P3 调度与易用性进阶 | 已完成（待发布） | 18–20 |
 
 ---
 
@@ -42,9 +42,9 @@
 | `v0.7.0` | P1 | `[x]` | 15 | 按角色拆分推理强度与轻量卡点模型 | `state.js`, `index.js`, `ui.js`, `client.js`, `cordis.patch.yml` | `decide` / `stall` 降延迟省 Token，`plan` / `review` 保持深度 |
 | `v0.7.0` | P1 | `[x]` | 16 | 编排面板轻量控制与卡点介入历史入栏 | `state.js`, `index.js`, `ui.js`, `client.js` | 支持点停调用、重置审查会话、单次放行、查看自动纠偏轨迹 |
 | `v0.7.0` | P1 | `[x]` | 17 | 仓库级审查规则与按需代码上下文参数 | `index.js`, `evidence.js` | 自动注入项目红线，支持 `fullDiff` 与只读 `contextFiles` 切片 |
-| `v0.7.1` | P2 | `[ ]` | 18 | 主/备 Orchestrator 模型自动降级（Fallback） | `state.js`, `index.js`, `ui.js`, `client.js` | 限流或超时时自动切备用模型，而非直接跳过规划/放行审查 |
-| `v0.7.1` | P2 | `[ ]` | 19 | 双模型搭配预设（Profiles） | `state.js`, `ui.js`, `client.js` | 一键切换常用 `Orchestrator + Executor + 推理强度` 组合 |
-| `v0.7.1` | P3 | `[ ]` | 20 | 高级参数 UI 化、缓存趋势与回合复盘导出 | `state.js`, `index.js`, `ui.js`, `client.js` | 免改 YAML 热调参数，支持 PR 摘要导出与 finding 快捷回填 |
+| `v0.7.1` | P2 | `[x]` | 18 | 主/备 Orchestrator 模型自动降级（Fallback） | `state.js`, `index.js`, `ui.js`, `client.js` | 限流或超时时自动切备用模型，而非直接跳过规划/放行审查 |
+| `v0.7.1` | P2 | `[x]` | 19 | 双模型搭配预设（Profiles） | `state.js`, `ui.js`, `client.js` | 一键切换常用 `Orchestrator + Executor + 推理强度` 组合 |
+| `v0.7.1` | P3 | `[x]` | 20 | 高级参数 UI 化、缓存趋势与回合复盘导出 | `state.js`, `index.js`, `ui.js`, `client.js` | 免改 YAML 热调参数，支持 PR 摘要导出与 finding 快捷回填 |
 
 ---
 
@@ -270,7 +270,7 @@
 
 ## 第四批（`v0.7.1`）· P2/P3 调度与易用性进阶
 
-### 18. [ ] 主/备 Orchestrator 模型自动降级（Fallback）
+### 18. [x] 主/备 Orchestrator 模型自动降级（Fallback）
 
 - **位置**：`state.js`、`index.js`（`runOrchestrator` L1060–L1083 / L1170–L1175）、`ui.js`、`client.js`
 - **改造方案**：
@@ -280,7 +280,7 @@
 - **验收标准**：
   - 模拟主模型报错/超时且备用模型正常时，规划与审查无感完成并标注降级来源；用户主动打断时不触发降级。
 
-### 19. [ ] 双模型搭配预设（Profiles）
+### 19. [x] 双模型搭配预设（Profiles）
 
 - **位置**：`state.js`（`profiles` 数组持久化）、`ui.js`（`/select` 或 `/profiles` 路由）、`client.js`（设置弹窗顶部与 `/orchestrator` 快捷项）
 - **改造方案**：
@@ -290,7 +290,7 @@
 - **验收标准**：
   - 一键应用预设后同时更新当前会话的 Orchestrator 与 Executor（并同步 DSH 实时会话模型），不影响其他既有对话。
 
-### 20. [ ] 高级参数 UI 化、缓存趋势与回合复盘导出
+### 20. [x] 高级参数 UI 化、缓存趋势与回合复盘导出
 
 - **位置**：`state.js`、`index.js`、`ui.js`、`client.js`（设置弹窗、`OrchestrationPanelView`、`FindingRow`）
 - **改造方案**：

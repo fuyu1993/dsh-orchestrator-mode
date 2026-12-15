@@ -57,8 +57,11 @@ import {
 // Re-exported for the public surface and the existing tests.
 export { parseReviewVerdict, summarizeRequirementChecks } from './review-verdict.js'
 export { unquoteGitPath, diffChunkPath, prioritizeDiff, formatDiffStat } from './evidence.js'
+export { normalizeAdvanced, normalizeProfiles, ADVANCED_BOUNDS } from './state.js'
 import {
+  ADVANCED_BOUNDS,
   DEFAULT_AUTO_STALL_INTERVENTION,
+  normalizeAdvanced,
   DEFAULT_REQUIRE_REVIEW,
   DEFAULT_TIMEOUT_SECONDS,
   appendSessionOrchestrationEntry,
@@ -562,11 +565,16 @@ function applyOrchestratorPreset(ctx, config = {}) {
   const reviewThread = config.reviewThread === 'always' || config.reviewThread === 'off'
     ? config.reviewThread
     : 'auto'
-  const threadingAllowed = incrementalReview && reviewThread !== 'off'
   // Per-role reasoning depth (and an optional lighter model for automatic stall
   // checks) keeps `decide`/`stall` cheap without flattening `plan`/`review`.
   const roleEfforts = normalizeRoleEfforts(config.roleEfforts)
   const stallSelection = normalizeSelection(config.stallSelection)
+  const fallbackSelection = normalizeSelection(config.fallbackSelection)
+  // `advanced` in the preset is an override layer on top of the top-level keys.
+  const advancedOverrides = normalizeAdvanced(config.advanced)
+  const advancedConfig = advancedOverrides === null || advancedOverrides === undefined
+    ? {}
+    : Object.fromEntries(Object.entries(advancedOverrides).filter(([, value]) => value !== null && value !== undefined))
   // Repository review rules: a path (relative to the repository root) or false.
   const reviewRulesFile = config.reviewRulesFile === false
     ? false
@@ -593,9 +601,21 @@ function applyOrchestratorPreset(ctx, config = {}) {
     autoStallIntervention: normalizeBoolean(config.autoStallIntervention) ?? DEFAULT_AUTO_STALL_INTERVENTION,
     ...(roleEfforts === undefined ? {} : { roleEfforts }),
     ...(stallSelection === undefined ? {} : { stallSelection }),
+    ...(fallbackSelection === undefined ? {} : { fallbackSelection }),
+    // Runtime overrides start from the preset values, so a stored session/global
+    // override replaces one key and keeps the rest of the preset intact.
+    advanced: {
+      maxReviewRounds,
+      maxCallsPerTask,
+      diffMaxChars,
+      reviewThread,
+      incrementalReview,
+      timeoutSeconds,
+      ...advancedConfig,
+    },
     // The browser reads this back to word the "interrupt" hint with the real
     // per-call timeout instead of assuming the 5 minute default.
-    timeoutSeconds,
+    timeoutSeconds: advancedConfig.timeoutSeconds ?? timeoutSeconds,
   }
 
   setRuntimeDefaults(configDefaults)
@@ -763,6 +783,52 @@ function applyOrchestratorPreset(ctx, config = {}) {
       : undefined
     if (typeof effort !== 'string' || effort.length === 0) return base
     return { ...base, reasoningEffort: effort }
+  }
+
+  /** Effective runtime limits: session override > global override > preset config. */
+  function limitsFor(effective) {
+    const advanced = effective?.advanced !== null && typeof effective?.advanced === 'object'
+      ? effective.advanced
+      : {}
+    const pick = (key, fallback) => {
+      const value = advanced[key]
+      return value === undefined || value === null ? fallback : value
+    }
+    return {
+      maxReviewRounds: pick('maxReviewRounds', maxReviewRounds),
+      maxCallsPerTask: pick('maxCallsPerTask', maxCallsPerTask),
+      diffMaxChars: pick('diffMaxChars', diffMaxChars),
+      reviewThread: pick('reviewThread', reviewThread),
+      incrementalReview: pick('incrementalReview', incrementalReview),
+      timeoutSeconds: pick('timeoutSeconds', timeoutSeconds),
+    }
+  }
+
+  /** The configured backup model, when it is usable and differs from the primary. */
+  function fallbackFor(effective, selection) {
+    const fallback = effective?.fallbackSelection
+    if (fallback === null || fallback === undefined || typeof fallback !== 'object') return undefined
+    if (typeof fallback.provider !== 'string' || fallback.provider.length === 0) return undefined
+    if (typeof fallback.model !== 'string' || fallback.model.length === 0) return undefined
+    if (selection !== undefined && selection !== null
+      && fallback.provider === selection.provider && fallback.model === selection.model) {
+      return undefined
+    }
+    return fallback
+  }
+
+  /** Disclosure text for a request the backup model answered. */
+  function fallbackNote(from, to, reason) {
+    const why = typeof reason === 'string' && reason.length > 0 ? ` (${clip(reason, 160)})` : ''
+    return `Primary Orchestrator ${routeLabel(from.provider, from.model)} was unavailable${why}; this reply came from the fallback ${routeLabel(to.provider, to.model)}.`
+  }
+
+  /** Notes attached to a successful tool result: fallback disclosure + truncation. */
+  function noteLines(fallback, res) {
+    const lines = []
+    if (fallback !== undefined) lines.push(fallbackNote(fallback.from, fallback.to, fallback.reason))
+    if (res?.truncated === true) lines.push('Truncated at Orchestrator max output tokens.')
+    return lines
   }
 
   /**
@@ -1365,6 +1431,7 @@ function applyOrchestratorPreset(ctx, config = {}) {
     trackReviewUnavailable = kind === 'review',
     signal,
     step,
+    timeoutSeconds: callTimeoutSeconds = timeoutSeconds,
   }) {
     const llm = ctx.get('llm')
     if (llm === undefined) throw new Error('The llm service is not available in this Host.')
@@ -1396,7 +1463,7 @@ function applyOrchestratorPreset(ctx, config = {}) {
     const timer = setTimeout(() => {
       timedOut = true
       controller.abort()
-    }, timeoutSeconds * 1000)
+    }, callTimeoutSeconds * 1000)
     const abort = () => controller.abort()
     if (signal?.aborted) controller.abort()
     signal?.addEventListener('abort', abort, { once: true })
@@ -1498,7 +1565,7 @@ function applyOrchestratorPreset(ctx, config = {}) {
           if (chunk.replayState !== undefined) replayState = chunk.replayState
           if (chunk.reason.kind === 'max-tokens') truncated = true
           if (chunk.reason.kind === 'error') failure = chunk.reason.failure?.message ?? 'the Orchestrator model returned an error'
-          if (chunk.reason.kind === 'aborted' && timedOut) failure = `Orchestrator call exceeded ${timeoutSeconds}s`
+          if (chunk.reason.kind === 'aborted' && timedOut) failure = `Orchestrator call exceeded ${callTimeoutSeconds}s`
         }
       }
     } catch (error) {
@@ -1556,7 +1623,7 @@ function applyOrchestratorPreset(ctx, config = {}) {
    * extra Executor round. The caller keeps the original failure if this returns
    * undefined.
    */
-  async function repairReviewJson(agent, selection, rawText, signal, budget) {
+  async function repairReviewJson(agent, selection, rawText, signal, budget, callTimeoutSeconds = timeoutSeconds) {
     if (typeof rawText !== 'string' || rawText.trim().length === 0) return undefined
     const rootId = rootIdOf(agent)
     const state = stateOf(rootId)
@@ -1576,6 +1643,7 @@ function applyOrchestratorPreset(ctx, config = {}) {
         kind: 'review',
         trackReviewUnavailable: false,
         signal,
+        timeoutSeconds: callTimeoutSeconds,
       })
       if (res.interrupted || res.unavailable || res.text.trim().length === 0) return undefined
       const parsed = parseReviewVerdict(res.text)
@@ -1657,7 +1725,9 @@ function applyOrchestratorPreset(ctx, config = {}) {
         ...value.spend === undefined ? [] : ['', value.spend],
       ].join('\n')),
     },
-    timeoutMs: (timeoutSeconds + 60) * 1000,
+    // The internal call timeout honours runtime overrides; the Host-level tool
+    // timeout only needs to be an upper bound.
+    timeoutMs: (ADVANCED_BOUNDS.timeoutSeconds.max + 60) * 1000,
     async execute(args, exec) {
       if (exec.agent === undefined) throw new Error('orchestrator_plan needs a calling agent')
       const effective = effectiveFor(exec.agent)
@@ -1667,8 +1737,9 @@ function applyOrchestratorPreset(ctx, config = {}) {
       }
       const rootId = effective.rootId
       const state = stateOf(rootId)
-      if (state.calls >= maxCallsPerTask) {
-        throw new Error(`This task reached the ${maxCallsPerTask}-call Orchestrator limit. Finish with your own judgement and report remaining risks.`)
+      const limits = limitsFor(effective)
+      if (state.calls >= limits.maxCallsPerTask) {
+        throw new Error(`This task reached the ${limits.maxCallsPerTask}-call Orchestrator limit. Finish with your own judgement and report remaining risks.`)
       }
 
       const budget = await resolveContextBudget(selection, exec.signal)
@@ -1691,29 +1762,49 @@ function applyOrchestratorPreset(ctx, config = {}) {
         ...(state.plan ? ['', 'Earlier plan in this task:', clip(state.plan, 2500)] : []),
       ]
 
-      const res = await runOrchestrator({
+      const runPlan = candidate => runOrchestrator({
         agent: exec.agent,
-        selection,
+        selection: candidate,
         systemPrompt: ORCHESTRATOR_PLAN_PROMPT,
         body: clip(sections.join('\n'), budget * 3),
         images: digest.images,
         kind: 'plan',
         signal: exec.signal,
+        timeoutSeconds: limits.timeoutSeconds,
       })
+      let res = await runPlan(selection)
+      let usedSelection = selection
+      let fallback
+      // One backup attempt, only for a route that reported itself unavailable:
+      // a user interrupt must never be retried on another model.
+      if (res.unavailable && !res.interrupted) {
+        const backup = fallbackFor(effective, selection)
+        if (backup !== undefined) {
+          const retried = await runPlan(backup)
+          // An interrupt is an outcome of *this* call: adopt it instead of
+          // reporting the primary's earlier unavailability. An abort that lands
+          // during the backup's own prepareCall also surfaces as unavailable.
+          if (!retried.unavailable || retried.interrupted) {
+            if (!retried.interrupted) fallback = { from: selection, to: backup, reason: res.failure }
+            usedSelection = backup
+            res = retried
+          }
+        }
+      }
 
       if (res.interrupted) {
         return {
           plan: 'Orchestrator planning was interrupted by a new user message. Read the new message first.',
-          provider: selection.provider,
-          model: selection.model,
+          provider: usedSelection.provider,
+          model: usedSelection.model,
           interrupted: true,
         }
       }
       if (res.unavailable) {
         return {
           plan: `Orchestrator unavailable: ${res.failure}. Proceed carefully using your own plan and note this in your final reply.`,
-          provider: selection.provider,
-          model: selection.model,
+          provider: usedSelection.provider,
+          model: usedSelection.model,
           unavailable: true,
         }
       }
@@ -1728,8 +1819,8 @@ function applyOrchestratorPreset(ctx, config = {}) {
               plan: {
                 text: clip(plan, 8000),
                 at: Date.now(),
-                provider: selection.provider,
-                model: selection.model,
+                provider: usedSelection.provider,
+                model: usedSelection.model,
               },
             }),
         reviewGate: state.reviewGate,
@@ -1744,11 +1835,11 @@ function applyOrchestratorPreset(ctx, config = {}) {
       const spend = usageLine(state.usage)
       return {
         plan,
-        provider: selection.provider,
-        model: selection.model,
+        provider: usedSelection.provider,
+        model: usedSelection.model,
         ...(usage === undefined ? {} : { usage }),
         ...(spend === undefined ? {} : { spend }),
-        ...(res.truncated ? { note: 'Truncated at Orchestrator max output tokens.' } : {}),
+        ...(noteLines(fallback, res).length === 0 ? {} : { note: noteLines(fallback, res).join(' ') }),
       }
     },
   })
@@ -1795,7 +1886,9 @@ function applyOrchestratorPreset(ctx, config = {}) {
         ...value.spend === undefined ? [] : ['', value.spend],
       ].join('\n')),
     },
-    timeoutMs: (timeoutSeconds + 60) * 1000,
+    // The internal call timeout honours runtime overrides; the Host-level tool
+    // timeout only needs to be an upper bound.
+    timeoutMs: (ADVANCED_BOUNDS.timeoutSeconds.max + 60) * 1000,
     async execute(args, exec) {
       if (exec.agent === undefined) throw new Error('orchestrator_decide needs a calling agent')
       const effective = effectiveFor(exec.agent)
@@ -1805,8 +1898,9 @@ function applyOrchestratorPreset(ctx, config = {}) {
       }
       const rootId = effective.rootId
       const state = stateOf(rootId)
-      if (state.calls >= maxCallsPerTask) {
-        throw new Error(`This task reached the ${maxCallsPerTask}-call Orchestrator limit.`)
+      const limits = limitsFor(effective)
+      if (state.calls >= limits.maxCallsPerTask) {
+        throw new Error(`This task reached the ${limits.maxCallsPerTask}-call Orchestrator limit.`)
       }
 
       const budget = await resolveContextBudget(selection, exec.signal)
@@ -1828,29 +1922,47 @@ function applyOrchestratorPreset(ctx, config = {}) {
         ...(args.evidence ? [`Evidence:\n${clip(args.evidence, 4000)}`] : []),
       ]
 
-      const res = await runOrchestrator({
+      const runDecide = candidate => runOrchestrator({
         agent: exec.agent,
-        selection,
+        selection: candidate,
         systemPrompt: ORCHESTRATOR_DECIDE_PROMPT,
         body: clip(sections.join('\n'), budget * 3),
         images: digest.images,
         kind: 'decide',
         signal: exec.signal,
+        timeoutSeconds: limits.timeoutSeconds,
       })
+      let res = await runDecide(selection)
+      let usedSelection = selection
+      let fallback
+      if (res.unavailable && !res.interrupted) {
+        const backup = fallbackFor(effective, selection)
+        if (backup !== undefined) {
+          const retried = await runDecide(backup)
+          // An interrupt is an outcome of *this* call: adopt it instead of
+          // reporting the primary's earlier unavailability. An abort that lands
+          // during the backup's own prepareCall also surfaces as unavailable.
+          if (!retried.unavailable || retried.interrupted) {
+            if (!retried.interrupted) fallback = { from: selection, to: backup, reason: res.failure }
+            usedSelection = backup
+            res = retried
+          }
+        }
+      }
 
       if (res.interrupted) {
         return {
           decision: 'Orchestrator decision was interrupted by a new user message.',
-          provider: selection.provider,
-          model: selection.model,
+          provider: usedSelection.provider,
+          model: usedSelection.model,
           interrupted: true,
         }
       }
       if (res.unavailable) {
         return {
           decision: `Orchestrator unavailable: ${res.failure}. Choose the safest option aligned with user requirements.`,
-          provider: selection.provider,
-          model: selection.model,
+          provider: usedSelection.provider,
+          model: usedSelection.model,
           unavailable: true,
         }
       }
@@ -1861,8 +1973,8 @@ function applyOrchestratorPreset(ctx, config = {}) {
       appendSessionOrchestrationEntry(rootId, 'decisions', {
         question: clip(args.question, 500),
         text: clip(decision, 1600),
-        provider: selection.provider,
-        model: selection.model,
+        provider: usedSelection.provider,
+        model: usedSelection.model,
       })
       patchSessionOrchestration(rootId, {
         reviewGate: state.reviewGate,
@@ -1877,11 +1989,11 @@ function applyOrchestratorPreset(ctx, config = {}) {
       const spend = usageLine(state.usage)
       return {
         decision,
-        provider: selection.provider,
-        model: selection.model,
+        provider: usedSelection.provider,
+        model: usedSelection.model,
         ...(usage === undefined ? {} : { usage }),
         ...(spend === undefined ? {} : { spend }),
-        ...(res.truncated ? { note: 'Truncated at Orchestrator max output tokens.' } : {}),
+        ...(noteLines(fallback, res).length === 0 ? {} : { note: noteLines(fallback, res).join(' ') }),
       }
     },
   })
@@ -1959,6 +2071,11 @@ function applyOrchestratorPreset(ctx, config = {}) {
         spend: { type: 'string' },
         unavailable: { type: 'boolean' },
         interrupted: { type: 'boolean' },
+        fallback: objectSchema({
+          provider: { type: 'string' },
+          model: { type: 'string' },
+          reason: { type: 'string' },
+        }),
         note: { type: 'string' },
       }, ['verdict', 'summary', 'provider', 'model']),
       render: (_args, value) => {
@@ -1988,7 +2105,9 @@ function applyOrchestratorPreset(ctx, config = {}) {
         return text(lines.join('\n'))
       },
     },
-    timeoutMs: (timeoutSeconds + 60) * 1000,
+    // The internal call timeout honours runtime overrides; the Host-level tool
+    // timeout only needs to be an upper bound.
+    timeoutMs: (ADVANCED_BOUNDS.timeoutSeconds.max + 60) * 1000,
     async execute(args, exec) {
       if (exec.agent === undefined) throw new Error('orchestrator_review needs a calling agent')
       const effective = effectiveFor(exec.agent)
@@ -1998,8 +2117,14 @@ function applyOrchestratorPreset(ctx, config = {}) {
       }
       const rootId = effective.rootId
       const state = stateOf(rootId)
-      if (state.calls >= maxCallsPerTask) {
-        throw new Error(`This task reached the ${maxCallsPerTask}-call Orchestrator limit. Report any unresolved risks directly to the user.`)
+      // This round's limits honour the session/global runtime overrides, so a
+      // changed review cadence applies immediately without a restart.
+      const limits = limitsFor(effective)
+      const reviewThreadMode = limits.reviewThread
+      const reviewIncremental = limits.incrementalReview
+      const reviewThreading = reviewIncremental && reviewThreadMode !== 'off'
+      if (state.calls >= limits.maxCallsPerTask) {
+        throw new Error(`This task reached the ${limits.maxCallsPerTask}-call Orchestrator limit. Report any unresolved risks directly to the user.`)
       }
 
       syncReviewTurn(state, conversationUserMessageCount(exec.agent), rootId)
@@ -2020,7 +2145,7 @@ function applyOrchestratorPreset(ctx, config = {}) {
       if (
         (state.reviewRouteKey !== undefined && state.reviewRouteKey !== routeKey)
         || (state.reviewReqSig !== undefined && state.reviewReqSig !== reqSig)
-        || (state.reviewThread !== undefined && (!threadingAllowed || state.reviewThread.routeKey !== routeKey || state.reviewThread.reqSig !== reqSig))
+        || (state.reviewThread !== undefined && (!reviewThreading || state.reviewThread.routeKey !== routeKey || state.reviewThread.reqSig !== reqSig))
       ) {
         state.reviewThread = undefined
         state.reviewEvidence = undefined
@@ -2040,7 +2165,7 @@ function applyOrchestratorPreset(ctx, config = {}) {
       const startedSeq = state.mutationSeq ?? 0
       let evidence
       try {
-        evidence = await collectRepositoryEvidence(cwd, exec.signal, diffMaxChars, priority, state.turnBaseHead)
+        evidence = await collectRepositoryEvidence(cwd, exec.signal, limits.diffMaxChars, priority, state.turnBaseHead)
       } catch {}
       // A re-review only needs the files that changed since the last round; the
       // unchanged ones were already judged and are listed by name instead. An
@@ -2048,8 +2173,8 @@ function applyOrchestratorPreset(ctx, config = {}) {
       const wantFullDiff = args.fullDiff === true
       const evidenceText = evidence === undefined
         ? undefined
-        : (incrementalReview && !wantFullDiff
-            ? (diffEvidenceSince(state.reviewEvidence, evidence, Math.max(2000, diffMaxChars - 4000), priority) ?? evidence.text)
+        : (reviewIncremental && !wantFullDiff
+            ? (diffEvidenceSince(state.reviewEvidence, evidence, Math.max(2000, limits.diffMaxChars - 4000), priority) ?? evidence.text)
             : evidence.text)
 
       // A single-turn fallback starts a fresh reviewer conversation which never
@@ -2075,11 +2200,11 @@ function applyOrchestratorPreset(ctx, config = {}) {
       }
       const singleTurnEvidenceText = () => {
         if (evidence === undefined) return undefined
-        if (!incrementalReview || wantFullDiff) return evidence.text
+        if (!reviewIncremental || wantFullDiff) return evidence.text
         return diffEvidenceSince(
           state.reviewEvidence,
           evidence,
-          Math.max(2000, diffMaxChars - 4000),
+          Math.max(2000, limits.diffMaxChars - 4000),
           priority,
           forceIncludePaths,
         ) ?? evidence.text
@@ -2132,8 +2257,8 @@ function applyOrchestratorPreset(ctx, config = {}) {
         .map(entry => `R${entry?.round ?? '?'} ${String(entry?.verdict ?? '').toUpperCase()}: ${clip(String(entry?.summary ?? ''), 120)}`)
         .filter(line => line.trim().length > 0)
 
-      const buildFullReviewMessage = (screenshotImages, screenshotNotes) => {
-        const fullEvidence = singleTurnEvidenceText()
+      const buildFullReviewMessage = (screenshotImages, screenshotNotes, forceFullEvidence = false) => {
+        const fullEvidence = forceFullEvidence ? evidence?.text : singleTurnEvidenceText()
         // Static sections first (requirements, plan, decisions, submission header),
         // dynamic sections last (prior findings, diff evidence) to maximize prefix
         // cache hits whenever a single-turn fallback runs.
@@ -2174,14 +2299,14 @@ function applyOrchestratorPreset(ctx, config = {}) {
       // A very long thread is rebuilt from scratch (new sessionId) instead of
       // being mutated in place: rewriting old turns would break the upstream
       // prefix cache and any replayState-based deduplication.
-      const longThreadReset = threadingAllowed
+      const longThreadReset = reviewThreading
         && state.reviewThread !== undefined
         && state.reviewThread.messages.length >= MAX_THREAD_ROUNDS * 2
       if (longThreadReset) {
         state.reviewThread = undefined
         state.reviewEpoch = (state.reviewEpoch ?? 0) + 1
       }
-      let activeReviewMode = !threadingAllowed
+      let activeReviewMode = !reviewThreading
         ? 'single_config'
         : (state.threadCacheIneffective
             ? 'single_auto_no_cache'
@@ -2189,7 +2314,7 @@ function applyOrchestratorPreset(ctx, config = {}) {
               ? 'single_long_thread'
               : 'threaded')
 
-      const canAttemptFollowUp = threadingAllowed
+      const canAttemptFollowUp = reviewThreading
         && !state.threadCacheIneffective
         && state.reviewThread !== undefined
         && state.reviewThread.messages.length >= 2
@@ -2268,7 +2393,7 @@ function applyOrchestratorPreset(ctx, config = {}) {
         state.turnMarker,
         state.reviewEpoch > 0 ? `e${state.reviewEpoch}` : undefined,
       )
-      const res = await runOrchestrator({
+      let res = await runOrchestrator({
         agent: exec.agent,
         selection,
         systemPrompt: ORCHESTRATOR_REVIEW_PROMPT,
@@ -2276,7 +2401,46 @@ function applyOrchestratorPreset(ctx, config = {}) {
         sessionId: reviewSessionId,
         kind: 'review',
         signal: exec.signal,
+        timeoutSeconds: limits.timeoutSeconds,
       })
+      let activeSelection = selection
+      let fallback
+      // A backup model must never inherit another model's conversation or an
+      // incremental slice: the retry starts a fresh reviewer with the full diff.
+      if (res.unavailable && !res.interrupted) {
+        const backup = fallbackFor(effective, selection)
+        if (backup !== undefined) {
+          state.reviewThread = undefined
+          state.reviewEpoch = (state.reviewEpoch ?? 0) + 1
+          const fallbackAdmitted = await admitScreenshotCandidates(screenshotRead.candidates)
+          const fallbackNotes = [...screenshotRead.notes, ...fallbackAdmitted.notes]
+          const fallbackMessage = buildFullReviewMessage(fallbackAdmitted.images, fallbackNotes, true)
+          const retried = await runOrchestrator({
+            agent: exec.agent,
+            selection: backup,
+            systemPrompt: ORCHESTRATOR_REVIEW_PROMPT,
+            messages: [fallbackMessage],
+            sessionId: orchestratorSessionId(rootId, state.turnMarker, `fb${state.reviewEpoch}`),
+            kind: 'review',
+            signal: exec.signal,
+            timeoutSeconds: limits.timeoutSeconds,
+          })
+          if (!retried.unavailable || retried.interrupted) {
+            if (!retried.interrupted) fallback = { from: selection, to: backup, reason: res.failure }
+            activeSelection = backup
+            res = retried
+            pendingUserMsg = fallbackMessage
+            messagesToSend = [fallbackMessage]
+            sentScreenshotCandidates = fallbackAdmitted.admittedCandidates
+            state.reviewRouteKey = routeKeyOf(activeSelection)
+            // The primary attempt may have marked the review path unavailable;
+            // the backup answered, so the gate is usable again.
+            state.reviewUnavailable = false
+            // The incremental baseline is only advanced after the verdict parses
+            // and the workspace is confirmed unchanged (see below).
+          }
+        }
+      }
 
       const invalidateReviewSession = () => {
         state.reviewThread = undefined
@@ -2288,8 +2452,8 @@ function applyOrchestratorPreset(ctx, config = {}) {
         return {
           verdict: 'interrupted',
           summary: 'Orchestrator review was interrupted because the user sent a new message.',
-          provider: selection.provider,
-          model: selection.model,
+          provider: activeSelection.provider,
+          model: activeSelection.model,
           round,
           findings: [],
           interrupted: true,
@@ -2303,8 +2467,8 @@ function applyOrchestratorPreset(ctx, config = {}) {
           summary: clip(res.failure ?? 'Orchestrator unavailable', 300),
           findings: [],
           round,
-          provider: selection.provider,
-          model: selection.model,
+          provider: activeSelection.provider,
+          model: activeSelection.model,
         })
         patchSessionOrchestration(rootId, {
           reviewGate: state.reviewGate,
@@ -2314,8 +2478,8 @@ function applyOrchestratorPreset(ctx, config = {}) {
         return {
           verdict: 'unavailable',
           summary: `Orchestrator unavailable: ${res.failure}. Proceed with your own verified checks and disclose that Orchestrator review was unavailable.`,
-          provider: selection.provider,
-          model: selection.model,
+          provider: activeSelection.provider,
+          model: activeSelection.model,
           round,
           findings: [],
           unavailable: true,
@@ -2325,8 +2489,8 @@ function applyOrchestratorPreset(ctx, config = {}) {
       let parsed = parseReviewVerdict(res.text)
       let recoveredFrom = undefined
       let reviewUsage = res.usage
-      if (!parsed.ok && state.calls < maxCallsPerTask) {
-        const repaired = await repairReviewJson(exec.agent, selection, res.text, exec.signal, budget)
+      if (!parsed.ok && state.calls < limits.maxCallsPerTask) {
+        const repaired = await repairReviewJson(exec.agent, activeSelection, res.text, exec.signal, budget, limits.timeoutSeconds)
         if (repaired !== undefined) {
           recoveredFrom = parsed.error
           parsed = repaired.parsed
@@ -2351,8 +2515,17 @@ function applyOrchestratorPreset(ctx, config = {}) {
             ...(typeof f.fix === 'string' ? { fix: clip(f.fix, 200) } : {}),
           })),
           round,
-          provider: selection.provider,
-          model: selection.model,
+          provider: activeSelection.provider,
+          model: activeSelection.model,
+          ...(fallback === undefined
+            ? {}
+            : {
+                fallback: {
+                  provider: fallback.to.provider,
+                  model: fallback.to.model,
+                  reason: clip(String(fallback.reason ?? ''), 160),
+                },
+              }),
         })
         patchSessionOrchestration(rootId, {
           reviewGate: state.reviewGate,
@@ -2360,14 +2533,27 @@ function applyOrchestratorPreset(ctx, config = {}) {
           usage: { ...state.usage },
         })
         res.publishLive?.({ status: 'review_fail', verdict: 'fail', summary: parsed.error })
+        const failNotes = [
+          ...(fallback === undefined ? [] : [fallbackNote(fallback.from, fallback.to, fallback.reason)]),
+          ...(parsed.raw ? [`Raw response excerpt:\n${parsed.raw}`] : []),
+        ]
         return {
           verdict: 'fail',
           summary: parsed.error,
-          provider: selection.provider,
-          model: selection.model,
+          provider: activeSelection.provider,
+          model: activeSelection.model,
           round,
           findings: state.lastFindings,
-          note: parsed.raw ? `Raw response excerpt:\n${parsed.raw}` : undefined,
+          ...(fallback === undefined
+            ? {}
+            : {
+                fallback: {
+                  provider: fallback.to.provider,
+                  model: fallback.to.model,
+                  reason: clip(String(fallback.reason ?? ''), 160),
+                },
+              }),
+          ...(failNotes.length === 0 ? {} : { note: failNotes.join(' ') }),
         }
       }
 
@@ -2378,7 +2564,7 @@ function applyOrchestratorPreset(ctx, config = {}) {
 
       // This round saw and parsed the current evidence; the next round diffs against
       // it and continues the immutable [u1, a1, ...] prefix when caching is effective.
-      if (!staleDuringReview && evidence !== undefined && incrementalReview) {
+      if (!staleDuringReview && evidence !== undefined && reviewIncremental) {
         state.reviewEvidence = { chunks: evidence.chunks, untracked: evidence.untracked }
       }
 
@@ -2388,7 +2574,7 @@ function applyOrchestratorPreset(ctx, config = {}) {
         : estimateMessagesTokens(ORCHESTRATOR_REVIEW_PROMPT, messagesToSend)
       const prevPromptTokens = state.reviewThread?.lastPromptTokens ?? 0
       const explicitZeroCache = typeof res.usage?.cacheReadTokens === 'number' && res.usage.cacheReadTokens === 0
-      const noCacheOnFollowUp = reviewThread === 'auto'
+      const noCacheOnFollowUp = reviewThreadMode === 'auto'
         && messagesToSend.length >= 3
         && explicitZeroCache
         && prevPromptTokens >= 1500
@@ -2404,14 +2590,14 @@ function applyOrchestratorPreset(ctx, config = {}) {
         // clean session instead of poisoning the thread.
         state.reviewThread = undefined
         state.reviewEpoch = (state.reviewEpoch ?? 0) + 1
-      } else if (threadingAllowed && !state.threadCacheIneffective) {
+      } else if (reviewThreading && !state.threadCacheIneffective) {
         const sentUserMsg = res.sentMessages?.at(-1) ?? pendingUserMsg
         const assistantMsg = {
           role: 'assistant',
           content: [{ type: 'text', text: res.text }],
           ...(res.replayState === undefined
             ? {}
-            : { source: { provider: selection.provider, replayState: res.replayState } }),
+            : { source: { provider: activeSelection.provider, replayState: res.replayState } }),
         }
         const baseMessages = state.reviewThread !== undefined ? state.reviewThread.messages : []
         const sentScreenshots = new Map(state.reviewThread?.sentScreenshots ?? [])
@@ -2421,7 +2607,7 @@ function applyOrchestratorPreset(ctx, config = {}) {
           }
         }
         state.reviewThread = {
-          routeKey,
+          routeKey: routeKeyOf(activeSelection),
           reqSig,
           planSnapshot: state.plan,
           decisionsCount: state.decisions.length,
@@ -2460,8 +2646,17 @@ function applyOrchestratorPreset(ctx, config = {}) {
         ...(requirements === undefined ? {} : { requirements }),
         ...(reviewCacheHitRate === undefined ? {} : { cacheHitRate: reviewCacheHitRate }),
         round,
-        provider: selection.provider,
-        model: selection.model,
+        provider: activeSelection.provider,
+        model: activeSelection.model,
+        ...(fallback === undefined
+          ? {}
+          : {
+              fallback: {
+                provider: fallback.to.provider,
+                model: fallback.to.model,
+                reason: clip(String(fallback.reason ?? ''), 160),
+              },
+            }),
       })
       patchSessionOrchestration(rootId, {
         reviewGate: state.reviewGate,
@@ -2485,15 +2680,27 @@ function applyOrchestratorPreset(ctx, config = {}) {
       if (recoveredFrom !== undefined) {
         notes.push('Recovered from a malformed review response; the verdict JSON was repaired once.')
       }
+      if (fallback !== undefined) {
+        notes.push(fallbackNote(fallback.from, fallback.to, fallback.reason))
+      }
       if (recoveredFrom === undefined && res.truncated) {
         notes.push('Truncated at Orchestrator max output tokens.')
       }
       return {
         verdict: parsed.verdict,
         summary: parsed.summary,
-        provider: selection.provider,
-        model: selection.model,
+        provider: activeSelection.provider,
+        model: activeSelection.model,
         round,
+        ...(fallback === undefined
+          ? {}
+          : {
+              fallback: {
+                provider: fallback.to.provider,
+                model: fallback.to.model,
+                reason: clip(String(fallback.reason ?? ''), 160),
+              },
+            }),
         requirementChecks: parsed.requirementChecks,
         ...(requirements === undefined ? {} : { requirements }),
         findings: parsed.findings,
@@ -2972,8 +3179,9 @@ function applyOrchestratorPreset(ctx, config = {}) {
       const selection = selectionForKind(effective, 'stall')
       if (selection === undefined) return decision
 
+      const limits = limitsFor(effective)
       const state = stateOf(effective.rootId)
-      if (state.declined || state.calls >= maxCallsPerTask) return decision
+      if (state.declined || state.calls >= limits.maxCallsPerTask) return decision
       // Tool failures cover "anything failed twice". A separate shell streak
       // catches the edit→test→fail loop, whose successful edits would otherwise
       // keep resetting `errorStreak`.
@@ -3000,16 +3208,34 @@ function applyOrchestratorPreset(ctx, config = {}) {
         'Reply NO_CONCERNS if the Executor is already recovering cleanly; otherwise give concrete root-cause guidance.',
       ]
 
-      const res = await runOrchestrator({
+      const runStall = candidate => runOrchestrator({
         agent,
-        selection,
+        selection: candidate,
         systemPrompt: ORCHESTRATOR_STALL_PROMPT,
         body: clip(sections.join('\n'), budget * 3),
         images: digest.images,
         kind: 'stall',
         signal: payload.signal,
         step: payload.step,
+        timeoutSeconds: limits.timeoutSeconds,
       })
+      let res = await runStall(selection)
+      let activeSelection = selection
+      let fallback
+      if (res.unavailable && !res.interrupted) {
+        const backup = fallbackFor(effective, selection)
+        if (backup !== undefined) {
+          const retried = await runStall(backup)
+          // An interrupt is an outcome of *this* call: adopt it instead of
+          // reporting the primary's earlier unavailability. An abort that lands
+          // during the backup's own prepareCall also surfaces as unavailable.
+          if (!retried.unavailable || retried.interrupted) {
+            if (!retried.interrupted) fallback = { from: selection, to: backup, reason: res.failure }
+            activeSelection = backup
+            res = retried
+          }
+        }
+      }
 
       if (res.interrupted || res.unavailable || isNoConcerns(res.text) || res.text.length === 0) {
         if (!res.interrupted && !res.unavailable && isNoConcerns(res.text)) {
@@ -3030,12 +3256,13 @@ function applyOrchestratorPreset(ctx, config = {}) {
         kind: 'stall',
         step: payload.step,
         text: clip(guidance, 600),
-        provider: selection.provider,
-        model: selection.model,
+        provider: activeSelection.provider,
+        model: activeSelection.model,
       })
+      const disclosure = fallback === undefined ? '' : `\n\n${fallbackNote(fallback.from, fallback.to, fallback.reason)}`
       const notice = createNoticeMessage(
-        `[Orchestrator stall intervention — step ${payload.step} (${routeLabel(selection.provider, selection.model)})]\n\n${guidance}`,
-        `Orchestrator 卡点介入 (第${payload.step}步) · ${selection.model}`,
+        `[Orchestrator stall intervention — step ${payload.step} (${routeLabel(activeSelection.provider, activeSelection.model)})]\n\n${guidance}${disclosure}`,
+        `Orchestrator 卡点介入 (第${payload.step}步) · ${activeSelection.model}`,
       )
       return {
         ...decision,
@@ -3052,8 +3279,9 @@ function applyOrchestratorPreset(ctx, config = {}) {
     if (!effective.requireReview) return
     const selection = effective.activeSelection
     if (selection === undefined) return
+    const limits = limitsFor(effective)
     const state = stateOf(effective.rootId)
-    if (state.declined || state.reviewUnavailable || state.calls >= maxCallsPerTask) return
+    if (state.declined || state.reviewUnavailable || state.calls >= limits.maxCallsPerTask) return
 
     // A new turn resets the review budget. Prefer the user-message count (Tool
     // calls have no turn number); fall back to the turn id when unavailable.
@@ -3062,7 +3290,7 @@ function applyOrchestratorPreset(ctx, config = {}) {
     syncReviewTurn(state, marker, effective.rootId)
 
     if (state.reviewGate === 'failed') {
-      if (state.reviewRoundsInTurn >= maxReviewRounds) {
+      if (state.reviewRoundsInTurn >= limits.maxReviewRounds) {
         // Keep the release visible in the panel as its own state: hiding it as
         // 'clean' made the panel fall back to "needs review" for a gate that
         // was actually released after the retry cap.
@@ -3070,12 +3298,12 @@ function applyOrchestratorPreset(ctx, config = {}) {
         state.dirty = false
         patchSessionOrchestration(effective.rootId, { reviewGate: state.reviewGate })
         agent.steer(createNoticeMessage(
-          `Orchestrator review failed ${maxReviewRounds} times in a row. Stop automatic retries and honestly report the remaining unresolved findings and trade-offs to the user.`,
-          `Orchestrator 连续 ${maxReviewRounds} 轮未通过，请向用户如实汇报分歧`,
+          `Orchestrator review failed ${limits.maxReviewRounds} times in a row. Stop automatic retries and honestly report the remaining unresolved findings and trade-offs to the user.`,
+          `Orchestrator 连续 ${limits.maxReviewRounds} 轮未通过，请向用户如实汇报分歧`,
         ))
         return
       }
-      if (state.nudges >= maxNudges + maxReviewRounds) return
+      if (state.nudges >= maxNudges + limits.maxReviewRounds) return
       state.nudges += 1
       const unresolved = state.lastFindings
         .filter(f => f.severity === 'blocker' || f.severity === 'major')

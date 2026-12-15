@@ -173,3 +173,5 @@
               # roleEfforts: { plan: high, decide: low, stall: low, review: high }
               # stallSelection: { provider: <provider>, model: <lighter model> }
               # reviewRulesFile: .dsh/orchestrator-review.md   # false 关闭
+              # fallbackSelection: { provider: <provider>, model: <backup model> }
+              # advanced: { maxReviewRounds: 3, diffMaxChars: 28000, reviewThread: auto }

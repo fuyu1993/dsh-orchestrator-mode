@@ -11,7 +11,9 @@
  */
 
 import {
+  ADVANCED_BOUNDS,
   DEFAULT_TIMEOUT_SECONDS,
+  MAX_PROFILES,
   ORCH_ROLE_IDS,
   cacheHitRate,
   freshStore,
@@ -21,9 +23,13 @@ import {
   getSessionOrchestration,
   getTaskUsage,
   getTurnPlannerUsage,
+  normalizeAdvanced,
   normalizeBoolean,
   normalizeRoleEfforts,
+  normalizeSelection,
+  readProfiles,
   resolveEffectiveConfig,
+  writeProfiles,
   subscribeLiveStatus,
   totalInputTokens,
   writeOrchestratorPreference,
@@ -947,6 +953,15 @@ function reviewForSession(record, tailEvents, getFacts) {
       ...(typeof recorded.round === 'number' ? { round: recorded.round } : {}),
       ...(typeof recorded.cacheHitRate === 'number' ? { cacheHitRate: recorded.cacheHitRate } : {}),
       ...(typeof recorded.at === 'number' ? { at: recorded.at } : {}),
+      ...(recorded.fallback === undefined || recorded.fallback === null
+        ? {}
+        : {
+            fallback: {
+              ...(typeof recorded.fallback.provider === 'string' ? { provider: recorded.fallback.provider } : {}),
+              ...(typeof recorded.fallback.model === 'string' ? { model: recorded.fallback.model } : {}),
+              ...(typeof recorded.fallback.reason === 'string' ? { reason: clipText(recorded.fallback.reason, 160) } : {}),
+            },
+          }),
     }
   }
   const fromTail = latestReviewFromEvents(tailEvents)
@@ -970,6 +985,15 @@ function reviewHistoryForSession(record, tailEvents, getFacts) {
         ...(typeof entry.round === 'number' ? { round: entry.round } : {}),
         ...(typeof entry.cacheHitRate === 'number' ? { cacheHitRate: entry.cacheHitRate } : {}),
         ...(typeof entry.at === 'number' ? { at: entry.at } : {}),
+        ...(entry.fallback === undefined || entry.fallback === null
+          ? {}
+          : {
+              fallback: {
+                ...(typeof entry.fallback.provider === 'string' ? { provider: entry.fallback.provider } : {}),
+                ...(typeof entry.fallback.model === 'string' ? { model: entry.fallback.model } : {}),
+                ...(typeof entry.fallback.reason === 'string' ? { reason: clipText(entry.fallback.reason, 160) } : {}),
+              },
+            }),
       }
     }).filter(Boolean)
   }
@@ -1204,7 +1228,14 @@ export function apply(ctx) {
         ...(effective.stallSelection === null || typeof effective.stallSelection !== 'object'
           ? {}
           : { stallSelection: effective.stallSelection }),
-        timeoutSeconds: getRuntimeDefaults()?.timeoutSeconds ?? DEFAULT_TIMEOUT_SECONDS,
+        ...(effective.fallbackSelection === null || typeof effective.fallbackSelection !== 'object'
+          ? {}
+          : { fallbackSelection: effective.fallbackSelection }),
+        ...(effective.advanced === undefined ? {} : { advanced: effective.advanced }),
+        timeoutSeconds: effective.advanced?.timeoutSeconds
+          ?? getRuntimeDefaults()?.timeoutSeconds
+          ?? DEFAULT_TIMEOUT_SECONDS,
+        profiles: readProfiles().map(profile => ({ id: profile.id, name: profile.name })),
         ...(live === undefined ? {} : { live }),
         ...(usage === undefined ? {} : { usage }),
         ...(withProviders ? { providers: await readCatalogue(refresh) } : {}),
@@ -1391,6 +1422,61 @@ export function apply(ctx) {
       if (body.autoStallIntervention !== undefined && autoStallIntervention === undefined) {
         return json(res, 400, { error: 'invalid autoStallIntervention; expected boolean' })
       }
+      // Optional backup model for the fallback path.
+      let hasFallbackSelection = false
+      let fallbackSelection
+      if (body.fallbackSelection !== undefined) {
+        if (body.fallbackSelection !== null) {
+          if (typeof body.fallbackSelection !== 'object' || Array.isArray(body.fallbackSelection)
+            || typeof body.fallbackSelection.provider !== 'string' || body.fallbackSelection.provider.length === 0
+            || typeof body.fallbackSelection.model !== 'string' || body.fallbackSelection.model.length === 0) {
+            return json(res, 400, { error: 'fallbackSelection must be { provider, model } or null' })
+          }
+        }
+        hasFallbackSelection = true
+        fallbackSelection = normalizeSelection(body.fallbackSelection)
+      }
+
+      // Runtime overrides: every provided number is checked against its bounds.
+      let hasAdvanced = false
+      let advanced
+      if (body.advanced !== undefined) {
+        if (body.advanced !== null) {
+          if (typeof body.advanced !== 'object' || Array.isArray(body.advanced)) {
+            return json(res, 400, { error: 'advanced must be an object or null' })
+          }
+          for (const [key, value] of Object.entries(body.advanced)) {
+            const bounds = ADVANCED_BOUNDS[key]
+            if (bounds === undefined && key !== 'reviewThread' && key !== 'incrementalReview') {
+              return json(res, 400, { error: `unknown advanced key ${key}` })
+            }
+            if (value === null) continue
+            if (bounds !== undefined) {
+              if (!Number.isFinite(value) || Math.round(value) !== value
+                || value < bounds.min || value > bounds.max) {
+                return json(res, 400, {
+                  error: `advanced.${key} must be an integer between ${bounds.min} and ${bounds.max}`,
+                })
+              }
+              continue
+            }
+            if (key === 'reviewThread') {
+              if (value !== 'auto' && value !== 'always' && value !== 'off') {
+                return json(res, 400, { error: 'advanced.reviewThread must be auto, always or off' })
+              }
+              continue
+            }
+            if (key === 'incrementalReview') {
+              if (typeof value !== 'boolean') {
+                return json(res, 400, { error: 'advanced.incrementalReview must be a boolean' })
+              }
+            }
+          }
+        }
+        hasAdvanced = true
+        advanced = normalizeAdvanced(body.advanced)
+      }
+
       // Per-role reasoning efforts: an object of known roles, or null to clear.
       let hasRoleEfforts = false
       let roleEfforts
@@ -1465,7 +1551,8 @@ export function apply(ctx) {
           hasSelection = true
           selection = candidate
         }
-      } else if (requireReview === undefined && autoStallIntervention === undefined && !hasRoleEfforts) {
+      } else if (requireReview === undefined && autoStallIntervention === undefined
+        && !hasRoleEfforts && !hasFallbackSelection && !hasAdvanced) {
         return json(res, 400, { error: 'nothing to update' })
       }
 
@@ -1482,6 +1569,8 @@ export function apply(ctx) {
           executorSelection,
           hasExecutorSelection,
           ...(hasRoleEfforts ? { hasRoleEfforts: true, roleEfforts } : {}),
+          ...(hasFallbackSelection ? { hasFallbackSelection: true, fallbackSelection } : {}),
+          ...(hasAdvanced ? { hasAdvanced: true, advanced } : {}),
           requireReview,
           autoStallIntervention,
         })
@@ -1579,4 +1668,120 @@ export function apply(ctx) {
       }
     },
   }), 'orchestrator-mode: action route')
+
+  // Saved model pairings. Reading is loopback-only like the other routes; every
+  // write goes through the same origin/JSON gate as /select.
+  ctx.effect(() => webServer.register({
+    kind: 'exact',
+    path: '/api/orchestrator-mode/profiles',
+    handler: async (req, res) => {
+      if (!isLoopback(req)) return json(res, 403, { error: 'forbidden: loopback only' })
+      if (req.method === 'GET') return json(res, 200, { profiles: readProfiles() })
+      if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
+      if (!sameOrigin(req)) return json(res, 403, { error: 'forbidden: same-origin JSON writes only' })
+      if (!String(req.headers['content-type'] ?? '').toLowerCase().startsWith('application/json')) {
+        return json(res, 415, { error: 'content-type must be application/json' })
+      }
+
+      let body
+      try {
+        body = await readJson(req)
+      } catch (error) {
+        return json(res, 400, { error: error instanceof Error ? error.message : String(error) })
+      }
+      if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+        return json(res, 400, { error: 'body must be an object' })
+      }
+      const action = body.action
+      if (action !== 'save' && action !== 'apply' && action !== 'delete') {
+        return json(res, 400, { error: 'action must be save, apply or delete' })
+      }
+      const sessionId = typeof body.sessionId === 'string' && body.sessionId.length > 0
+        ? body.sessionId
+        : undefined
+      const session = sessionId === undefined ? undefined : ctx.get('sessions')?.get(sessionId)
+      const rootId = rootSessionIdOf(ctx, session) ?? sessionId
+      const profiles = readProfiles()
+
+      if (action === 'save') {
+        if (profiles.length >= MAX_PROFILES) {
+          return json(res, 400, { error: `at most ${MAX_PROFILES} saved pairings are supported; delete one first` })
+        }
+        const name = typeof body.name === 'string' ? body.name.trim() : ''
+        if (name.length === 0 || name.length > 60) {
+          return json(res, 400, { error: 'name must be a non-empty string of at most 60 characters' })
+        }
+        const effective = resolveEffectiveConfig(freshStore(), rootId, getRuntimeDefaults())
+        const orchestrator = effective.selection === null ? null : effective.selection
+        const executor = effective.executorSelection === null ? null : effective.executorSelection
+        if (orchestrator === undefined && executor === undefined) {
+          return json(res, 400, { error: 'nothing to save: pick an Orchestrator or Executor model first' })
+        }
+        const profile = {
+          id: `p${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`,
+          name,
+          ...(orchestrator === undefined ? {} : { orchestrator }),
+          ...(executor === undefined ? {} : { executor }),
+          ...(effective.roleEfforts === null || effective.roleEfforts === undefined
+            ? {}
+            : { roleEfforts: effective.roleEfforts }),
+          requireReview: effective.requireReview,
+          autoStallIntervention: effective.autoStallIntervention,
+          createdAt: Date.now(),
+        }
+        const saved = writeProfiles([...profiles, profile])
+        return json(res, 200, { ok: true, action, profiles: saved })
+      }
+
+      const id = typeof body.id === 'string' ? body.id : ''
+      const target = profiles.find(profile => profile.id === id)
+      if (target === undefined) return json(res, 404, { error: `unknown profile ${id}` })
+
+      if (action === 'delete') {
+        const remaining = writeProfiles(profiles.filter(profile => profile.id !== id))
+        return json(res, 200, { ok: true, action, profiles: remaining })
+      }
+
+      // apply: session-scoped only, so other conversations keep their models.
+      if (rootId === undefined) return json(res, 400, { error: 'sessionId is required to apply a profile' })
+      let store
+      try {
+        store = writeOrchestratorPreference({
+          scope: 'session',
+          sessionId: rootId,
+          ...(target.orchestrator === undefined
+            ? {}
+            : { hasSelection: true, selection: target.orchestrator }),
+          ...(target.executor === undefined
+            ? {}
+            : { hasExecutorSelection: true, executorSelection: target.executor }),
+          // Send the key even when the pairing has none: switching pairings must
+          // clear stage efforts the conversation carried from a previous one.
+          hasRoleEfforts: true,
+          roleEfforts: target.roleEfforts ?? null,
+          ...(target.requireReview === undefined ? {} : { requireReview: target.requireReview }),
+          ...(target.autoStallIntervention === undefined
+            ? {}
+            : { autoStallIntervention: target.autoStallIntervention }),
+        })
+      } catch (error) {
+        return json(res, 500, { error: `could not apply profile: ${error instanceof Error ? error.message : String(error)}` })
+      }
+      const effective = resolveEffectiveConfig(store, rootId, getRuntimeDefaults())
+      return json(res, 200, {
+        ok: true,
+        action,
+        profiles,
+        ...(effective.selection === undefined ? {} : { selection: effective.selection }),
+        selectionScope: effective.selectionScope,
+        ...(effective.executorSelection === undefined ? {} : { executorSelection: effective.executorSelection }),
+        executorScope: effective.executorScope,
+        ...(effective.roleEfforts === null || effective.roleEfforts === undefined
+          ? {}
+          : { roleEfforts: effective.roleEfforts }),
+        requireReview: effective.requireReview,
+        autoStallIntervention: effective.autoStallIntervention,
+      })
+    },
+  }), 'orchestrator-mode: profiles route')
 }
