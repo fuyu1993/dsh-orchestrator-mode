@@ -113,6 +113,78 @@ window.__ModuleLoader__.load({
       return String(text ?? '').replace(EXPORT_INTERNAL_RE, '[redacted]')
     }
 
+    /** Markdown export of this round: plan, decisions, verdict, usage. */
+    function buildRoundSummary(snapshot) {
+      const lines = ['## Orchestrator round summary']
+      const plan = snapshot?.plan
+      lines.push('', '### Plan', typeof plan?.text === 'string' && plan.text.length > 0 ? plan.text : '(none)')
+      const decisions = Array.isArray(snapshot?.decisions) ? snapshot.decisions : []
+      lines.push('', '### Decisions')
+      if (decisions.length === 0) lines.push('(none)')
+      for (const decision of decisions) {
+        const label = decision?.kind === 'stall' ? 'Stall check' : 'Decision'
+        const step = typeof decision?.step === 'number' ? ` #${decision.step}` : ''
+        if (typeof decision?.question === 'string' && decision.question.length > 0) {
+          lines.push(`- [${label}${step}] ${decision.question} -> ${decision.text ?? ''}`)
+        } else if (typeof decision?.text === 'string' && decision.text.length > 0) {
+          lines.push(`- [${label}${step}] ${decision.text}`)
+        }
+      }
+      const review = snapshot?.review
+      lines.push('', '### Review')
+      if (review === undefined) {
+        lines.push('(no review yet)')
+      } else {
+        lines.push(`Verdict: ${String(review.verdict ?? 'unknown').toUpperCase()}`)
+        if (typeof review.reviewTier === 'string' && review.reviewTier.length > 0) {
+          lines.push(`Review tier: ${review.reviewTier}`)
+        }
+        if (typeof review.summary === 'string' && review.summary.length > 0) lines.push(review.summary)
+        const planChecks = Array.isArray(review.planChecks) ? review.planChecks : []
+        if (planChecks.length > 0) {
+          lines.push('', 'Plan checks:')
+          for (const check of planChecks) {
+            lines.push(`- ${check?.step ?? '?'}: ${check?.status ?? '?'}${typeof check?.note === 'string' && check.note.length > 0 ? ` — ${check.note}` : ''}`)
+          }
+        }
+        if (review.requirements !== undefined) {
+          lines.push(`Requirements: ${review.requirements.satisfied ?? 0}/${review.requirements.total ?? 0}`)
+        }
+        const findings = Array.isArray(review.findings) ? review.findings : []
+        if (findings.length > 0) {
+          lines.push('', 'Findings:')
+          for (const finding of findings) {
+            const location = typeof finding?.file === 'string'
+              ? ` ${finding.file}${typeof finding.line === 'number' ? `:${finding.line}` : ''}`
+              : ''
+            lines.push(`- [${finding?.severity ?? 'major'}]${location} ${finding?.problem ?? ''}${finding?.fix ? ` -> Fix: ${finding.fix}` : ''}`)
+          }
+        }
+        const resolvedFindings = Array.isArray(review.resolvedFindings) ? review.resolvedFindings : []
+        if (resolvedFindings.length > 0) {
+          lines.push('', 'Resolved findings:')
+          for (const finding of resolvedFindings) {
+            const location = typeof finding?.file === 'string'
+              ? ` ${finding.file}${typeof finding.line === 'number' ? `:${finding.line}` : ''}`
+              : ''
+            lines.push(`- [${finding?.status ?? 'resolved'}]${location} ${finding?.problem ?? ''}`)
+          }
+        }
+      }
+      const usage = snapshot?.usage
+      if (usage !== undefined) {
+        const formatSeat = (seat) => seat === undefined
+          ? undefined
+          : `${seat.calls ?? 0} calls · ${seat.inputTokens ?? 0} in / ${seat.outputTokens ?? 0} out${typeof seat.cacheHitRate === 'number' ? ` · ${seat.cacheHitRate}% cache` : ''}`
+        lines.push('', '### Usage')
+        const planner = formatSeat(usage.planner)
+        const executor = formatSeat(usage.executor)
+        if (planner !== undefined) lines.push(`- Planner: ${planner}`)
+        if (executor !== undefined) lines.push(`- Executor: ${executor}`)
+      }
+      return scrubExportContent(lines.join('\n'))
+    }
+
     /** PR-description template: overview, requirement table, verdict, minor items. */
     function buildPrDescription(snapshot) {
       const lines = ['## 变更概述']
@@ -195,6 +267,29 @@ window.__ModuleLoader__.load({
       if (typeof review.round === 'number') lines.push(`Orchestrator-Round: ${review.round}`)
       if (typeof review.reviewTier === 'string' && review.reviewTier.length > 0) lines.push(`Orchestrator-Tier: ${review.reviewTier}`)
       return scrubExportContent(lines.join('\n'))
+    }
+
+    function AttributionSection({ attributions }) {
+      const entries = Array.isArray(attributions)
+        ? attributions.filter(entry => entry !== null && typeof entry === 'object')
+        : []
+      if (entries.length === 0) return null
+      return h('section', { className: 'dsh-orch-sec', key: 'attributions' }, [
+        h('div', { className: 'dsh-orch-sec-head', key: 'head' }, [
+          h('b', { key: 'b' }, copy.attributionSection),
+          h('span', { className: 'dsh-orch-sec-count', key: 'c' }, String(entries.length)),
+        ]),
+        ...entries.slice(-12).map((entry, index) => h('div', {
+          className: 'dsh-orch-attribution-row',
+          key: `a${index}`,
+          'data-subagent': entry.subagentId,
+        }, [
+          h('div', { className: 'dsh-orch-decision-q', key: 'title' },
+            `${copy.attributionSubagent} #${entry.subagentId ?? '?'}${typeof entry.task === 'string' && entry.task.length > 0 ? ` · ${entry.task}` : ''}`),
+          h('div', { className: 'dsh-orch-hint', key: 'paths' },
+            (Array.isArray(entry.paths) ? entry.paths : []).join(', ')),
+        ])),
+      ])
     }
 
     function gateTone(gate) {

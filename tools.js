@@ -148,6 +148,8 @@ export function registerPlanningTools(runtime) {
         // returns [] and the raw plan text is still what the user/panel sees.
         const planSteps = parsePlanSteps(plan)
         state.planSteps = planSteps
+        state.planCalledInTurn = true
+        state.planAtSeq = state.mutationSeq ?? 0
         state.errorStreak = 0
         patchSessionOrchestration(rootId, {
           ...(typeof res.text !== 'string' || res.text.trim().length === 0

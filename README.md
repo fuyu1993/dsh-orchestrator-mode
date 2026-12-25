@@ -38,6 +38,11 @@
 - **单任务预算闸**：`maxTokensPerTask` / `maxCostPerTask` 默认不设，达到 80% 在 Dock 与工具结果中预警；达到 100% 按 `budgetAction` 处理：`downgrade`（默认，后续调用切到 `stallSelection` / `fallbackSelection`）、`ask`（暂停并请用户确认）或 `stop`（停止调用并把闸门按 `exhausted` 放行）。预算按回合计数，新回合自动复位。
 - **本地统计（可选）**：`metrics: true`（默认关闭，只写本地不上传）时，每个回合结束向 `$DSH_HOME/orchestrator-mode/metrics.jsonl` 追加一行脱敏摘要（模型、审查轮次、结论、Token、成本、申诉统计），文件超过 5 MB 滚动保留最近记录；面板「统计」视图按预设 / 搭配聚合最近 30 天，支持清空。
 - **复盘导出增强**：除「本轮摘要」外新增「PR 描述」（变更概述、需求核对、审查结论、剩余 minor）与「提交尾注」（`Reviewed-by: Orchestrator <provider/model>`）模板；可将 PR 描述保存到仓库 `.dsh/reviews/<YYYYMMDD-HHmm>-<sessionId 前 8 位>.md`，写入接口沿用 loopback + 同源 JSON 校验且路径固定在仓库内。
+- **子代理改动归因**：在 `subagent` / `workflow` 调用前后采集文件内容签名，按文件记录 `subagentId` 与任务摘要；送审证据追加 `[change attribution]`（文件 → 执行器或子代理），面板展示子代理归因，优先级同样覆盖子代理改动；只读子代理不会弄脏闸门。
+- **可选双审查者**：`secondaryReviewer: { provider, model, reasoningEffort?, when: 'high-risk' | 'always' }`；高危（默认）或总是触发时两位审查者并行、各自使用独立 `sessionId`，不共享 `replayState`。blocker/major 取并集并标注 `source`，结论取更严格一方，同文件相反结论列为「审查分歧」；副审费用计入预算，预算不足时跳过并注明。
+- **自适应规划（`planPolicy`）**：`'auto'`（默认）按用户消息长度、需求点数量、跨模块引用与上一轮 Q&A 信号，在系统提示中动态加入「建议先规划」或「可直接执行，无需 plan」；`'always'` 强制规划，`'manual'` 完全不干预。规划后未发生编辑的回合计入本地指标 `planWithoutEdit`。
+- **按路径生效的审查规则**：兼容单文件 `.dsh/orchestrator-review.md`，并新增 `.dsh/review-rules/*.md`：frontmatter 的 `paths:` glob 与 `priority:` 决定规则是否注入；只注入与本轮改动文件有交集的规则（无 `paths` 为全局），按优先级稳定排序并共享 4000 字预算，工具结果显示生效规则文件名。
+- **审查完成本地钩子（`onReviewComplete`）**：仅可在 `cordis.patch.yml` 或本地偏好文件中配置 `{ command: string[], timeoutSeconds? }`，不经 UI 写入；成功解析审查后以 `execFile`（无 Shell）在仓库根执行，stdin 为脱敏结论 JSON。超时（默认 10s）或失败只追加一行工具结果警告，不影响闸门。
 - **截图真的能「看」**：`orchestrator_review` 的 `screenshots` 会把工作区内的 PNG / JPEG / WebP / GIF 经 DSH 附件服务转为**真实图片附件**交给 Orchestrator；模型不支持图像或宿主缺少附件服务时自动退化为路径说明，绝不阻断审查。
 - **连续报错自动介入**：同一任务连续 2 次工具失败时，`agent/pre-step` 会触发 Orchestrator 轻量诊断（无异常输出 `NO_CONCERNS` 静默放行，有偏航则给出具体排查指令）。
 - **只读命令不误判脏状态**：Shell 工具通过 Git 仓库指纹（`status` + `HEAD` + 脏文件内容，不再跑全量 `git diff`）比对前后变更，`ls` / `git status` / 跑单测不会误触发交付审查；已存在的未跟踪文件被改写也能识别。
@@ -92,6 +97,9 @@
 | `pricing` | 未设置 | 模型单价表（每百万 Token），如 `{"openai/gpt-4o":{"input":2.5,"output":10,"cacheRead":1.25,"currency":"USD"}}`；宿主模型元数据带价格时优先，缺失时只显示 Token |
 | `metrics` | `false` | 是否开启本地历史指标（只写 `$DSH_HOME/orchestrator-mode/metrics.jsonl`，不上传；5 MB 滚动，面板可清空） |
 | `budgetAction` | `downgrade` | 预算达到 100% 时的动作：`downgrade`（切到 stallSelection / fallbackSelection）、`ask`（暂停请用户确认）或 `stop`（停止调用，闸门按 exhausted 放行）；也可在 `advanced.budgetAction` 覆盖 |
+| `planPolicy` | `auto` | 自适应规划策略：`auto` 按启发式动态提示（可设 `always` 强制规划 / `manual` 完全不干预） |
+| `secondaryReviewer` | 未设置 | 可选双审查者 `{ provider, model, reasoningEffort?, when: 'high-risk' \| 'always' }`；高危（默认）或总是触发，独立会话并行，预算不足自动跳过 |
+| `onReviewComplete` | 未设置 | 审查完成本地钩子 `{ command: string[], timeoutSeconds? }`（默认 10s，≤120s）；仅可从 `cordis.patch.yml` 或本地偏好文件配置，不开放 UI 写入；失败/超时只给警告 |
 
 设置弹窗顶部还提供 **双模型搭配预设**：把当前 Orchestrator + 执行器 + 阶段强度存为命名预设，一键应用到当前对话（只影响这一段对话），或删除预设；`/orchestrator` 命令同样能搜索并应用已保存的搭配。对话框底部折叠的 **高级设置** 可直接调整审查节奏与预算（逐项边界校验，越界由宿主以 `400` 拒绝），保存后下一轮即生效，无需改 YAML 重启。
 

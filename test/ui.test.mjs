@@ -1492,4 +1492,42 @@ assert.ok(sseChunks.some(c => c.includes('review_pass')))
   assert.equal(orchestrationBudget.json.budget.ratio, stateBudget.json.budget.ratio)
 }
 
+// 21. v0.9.1 #15: subagent attribution entries from the runtime record reach
+// the orchestration payload for the panel.
+{
+  sessions.set('session-attr-ui', {
+    header: { id: 'session-attr-ui', agentPreset: 'orchestrator' },
+    snapshotEvents: () => [],
+  })
+  patchSessionOrchestration('session-attr-ui', {
+    attributions: [
+      { subagentId: 'sub-a', task: 'Change a', paths: ['a.js'], at: 1 },
+      { subagentId: 'sub-b', task: 'Change b', paths: ['b.js'], at: 2 },
+    ],
+  })
+  const attr = await call('/api/orchestrator-mode/orchestration', request({
+    url: '/api/orchestrator-mode/orchestration?sessionId=session-attr-ui',
+  }))
+  assert.equal(attr.status, 200)
+  assert.equal(attr.json.attributions.length, 2)
+  assert.deepEqual(attr.json.attributions.map(entry => [entry.subagentId, entry.paths]), [['sub-a', ['a.js']], ['sub-b', ['b.js']]])
+}
+
+// 22. v0.9.1 #19: onReviewComplete is not writable through the web settings
+// route, directly or inside advanced.
+{
+  const before = JSON.stringify(freshStore())
+  for (const payload of [
+    { sessionId: 'session-active', onReviewComplete: { command: ['echo', 'x'] } },
+    { sessionId: 'session-active', advanced: { onReviewComplete: { command: ['echo', 'x'] } } },
+  ]) {
+    const response = await call('/api/orchestrator-mode/select', request({
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }))
+    assert.equal(response.status, 400, `onReviewComplete must not be writable via /select: ${JSON.stringify(payload)}`)
+  }
+  assert.equal(JSON.stringify(freshStore()), before, 'rejected hook writes leave the preference store unchanged')
+}
+
 console.log('orchestrator-mode UI tests passed')

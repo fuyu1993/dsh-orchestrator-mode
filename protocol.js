@@ -120,6 +120,9 @@ export const DEFAULT_PLUGIN_CONFIG = Object.freeze({
   pricing: undefined,
   metrics: false,
   budgetAction: 'downgrade',
+  planPolicy: 'auto',
+  secondaryReviewer: undefined,
+  onReviewComplete: undefined,
 })
 
 export const SCREENSHOT_MEDIA_TYPES = new Map([
@@ -370,6 +373,9 @@ export function syncReviewTurn(state, marker, rootId) {
   state.reviewEvidence = undefined
   state.reviewThread = undefined
   state.reviewEpoch = 0
+  state.attributions = []
+  state.planCalledInTurn = false
+  state.planAtSeq = 0
   state.disputedIds = new Set()
   state.reviewQualityTurn = undefined
   state.threadCacheIneffective = false

@@ -2,6 +2,14 @@
  * Orchestrator mode — change-tracker.js lifecycle wiring extracted from index.js.
  */
 
+import {
+  captureFileSignatures,
+  describeSubagentCall,
+  diffFileSignatures,
+  isAttributionTool,
+  mergeAttribution,
+} from './attribution.js'
+
 export function registerChangeTracker(runtime) {
   const { FILE_MUTATING_TOOLS, NON_WORK_TOOLS, READ_TOOLS, SHELL_TOOLS, captureTurnBaseHead, conversationUserMessageCount, ctx, getSessionOrchestration, noteRecentCheck, noteTouchedFiles, patchSessionOrchestration, resolveGitRoot, rootIdOf, shellCommandOf, stateOf, syncReviewTurn, toolResultTextOf, workspaceFingerprint, writtenPathsOf } = runtime
   return   ctx.effect(() => ctx.on('tools/execute', async (execution, next) => {
@@ -21,6 +29,7 @@ export function registerChangeTracker(runtime) {
   
       const isWrite = FILE_MUTATING_TOOLS.has(execution.name)
       const isShell = SHELL_TOOLS.has(execution.name)
+      const isAttribution = isAttributionTool(execution.name)
       const cwd = agent.session?.header?.cwd
       // `subagent`, `workflow` and third-party MCP tools are not known writers,
       // but they may still modify the workspace. Sample the fingerprint around
@@ -38,6 +47,10 @@ export function registerChangeTracker(runtime) {
       // mutation counter, which in turn marked earlier passing checks `stale`.
       const sampleBefore = (isShell || isUnknown) && cwd !== undefined
       const before = sampleBefore ? await workspaceFingerprint(cwd, execution.signal).catch(() => undefined) : undefined
+      const attributionRoot = isAttribution && cwd !== undefined
+        ? (await resolveGitRoot(cwd, execution.signal).catch(() => undefined) ?? cwd)
+        : undefined
+      const beforeSignatures = attributionRoot !== undefined ? captureFileSignatures(attributionRoot) : undefined
   
       const startedAt = Date.now()
       const result = await next()
@@ -66,6 +79,23 @@ export function registerChangeTracker(runtime) {
   
       if (!isWrite && READ_TOOLS.has(execution.name)) {
         return result
+      }
+
+      let attributionChanged = false
+      if (isAttribution && attributionRoot !== undefined && beforeSignatures !== undefined) {
+        const afterSignatures = captureFileSignatures(attributionRoot)
+        const paths = diffFileSignatures(beforeSignatures, afterSignatures)
+        if (paths.length > 0) {
+          attributionChanged = true
+          const described = describeSubagentCall(execution)
+          state.attributions = mergeAttribution(state.attributions ?? [], { ...described, paths })
+          noteTouchedFiles(state, attributionRoot, attributionRoot, paths)
+          const record = getSessionOrchestration(rootId)
+          const prior = Array.isArray(record?.attributions) ? record.attributions : []
+          patchSessionOrchestration(rootId, {
+            attributions: [...prior, { ...described, paths, at: Date.now() }].slice(-12),
+          })
+        }
       }
   
       const markWorkspaceDirty = () => {
@@ -98,7 +128,7 @@ export function registerChangeTracker(runtime) {
           return result
         }
         const after = await workspaceFingerprint(cwd, execution.signal).catch(() => undefined)
-        if (after !== undefined && after === before) return result
+        if (after !== undefined && after === before && !attributionChanged) return result
         markWorkspaceDirty()
         return result
       }

@@ -614,6 +614,10 @@ export function compactFinding(finding) {
       ? { resolvedRound: Math.floor(finding.resolvedRound) }
       : {}),
     ...(finding.synthetic === true ? { synthetic: true } : {}),
+    ...(typeof finding.source === 'string' && finding.source.length > 0 ? { source: clipText(finding.source, 40) } : {}),
+    ...(Array.isArray(finding.sources) && finding.sources.length > 0
+      ? { sources: finding.sources.filter(item => typeof item === 'string' && item.length > 0).slice(0, 4).map(item => clipText(item, 40)) }
+      : {}),
   }
   if (finding.dispute !== null && typeof finding.dispute === 'object') {
     const status = finding.dispute.status === 'withdrawn' ? 'withdrawn' : 'upheld'

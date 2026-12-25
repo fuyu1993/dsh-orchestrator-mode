@@ -1189,6 +1189,7 @@ const findRoleTab = tree => collectNodes(tree, node => node.props?.role === 'tab
     },
     budget: { status: 'warning', percent: '90%', ratio: 0.9, reason: 'tokens', action: 'downgrade' },
     plan: { text: 'Plan mentions replayState and live values' },
+    attributions: [{ subagentId: 'sub-a', task: 'Change a', paths: ['a.js'] }],
     metrics: {
       enabled: true,
       groups: [{
@@ -1200,7 +1201,9 @@ const findRoleTab = tree => collectNodes(tree, node => node.props?.role === 'tab
       verdict: 'pass_with_notes', summary: 'Looks good', provider: 'mock', model: 'top-tier',
       round: 2, reviewTier: 'standard',
       requirements: { satisfied: 1, total: 2, issues: [{ status: 'missing', requirement: 'Add a test' }] },
-      findings: [{ severity: 'minor', file: 'app.js', line: 2, problem: 'Nit to fix' }],
+      findings: [{ severity: 'minor', file: 'app.js', line: 2, problem: 'Nit to fix', source: 'secondary' }],
+      secondaryReview: { provider: 'mock', model: 'reviewer-2', verdict: 'fail', findingCount: 1 },
+      conflicts: [{ file: 'app.js', primary: 'none', secondary: 'minor' }],
       replayState: 'must-not-leak',
     },
     reviewGate: 'passed',
@@ -1208,7 +1211,7 @@ const findRoleTab = tree => collectNodes(tree, node => node.props?.role === 'tab
   }
   const panelTree = renderDeep(orchestrationBody.component.preview(snapshot, { onAction: () => {} }))
   const panelText = JSON.stringify(panelTree)
-  for (const expected of ['$0.0233', '$0.00300', '$0.0533', '50.7%', '预算预警', '统计', 'p-ui', '66.7%', '清空统计']) {
+  for (const expected of ['$0.0233', '$0.00300', '$0.0533', '50.7%', '预算预警', '统计', 'p-ui', '66.7%', '清空统计', '子代理归因', '#sub-a', 'a.js', '副审: mock/reviewer-2', '审查分歧', '主审 none / 副审 minor', 'finding 来源: 副审']) {
     assert.ok(panelText.includes(expected), `the cost/budget/stats panel shows ${expected}`)
   }
   assert.ok(panelText.includes('$0.0263'), 'the actual turn cost is shown')

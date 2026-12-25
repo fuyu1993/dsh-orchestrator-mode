@@ -23,6 +23,9 @@ import { randomUUID } from 'node:crypto'
 import { normalizeReviewPolicy } from './review-policy.js'
 import { normalizePricing } from './pricing.js'
 import { normalizeBudgetAction } from './budget.js'
+import { normalizePlanPolicy, DEFAULT_PLAN_POLICY } from './plan-policy.js'
+import { normalizeSecondaryReviewer } from './secondary-review.js'
+import { normalizeReviewHook } from './review-hook.js'
 
 export const DEFAULT_REQUIRE_REVIEW = true
 export const DEFAULT_AUTO_STALL_INTERVENTION = true
@@ -252,6 +255,9 @@ export function loadStore() {
     profiles: undefined,
     pricing: undefined,
     metrics: undefined,
+    planPolicy: undefined,
+    secondaryReviewer: undefined,
+    onReviewComplete: undefined,
     sessions: {},
   }
   try {
@@ -268,6 +274,12 @@ export function loadStore() {
     const autoStallIntervention = normalizeBoolean(parsed.autoStallIntervention)
     const pricing = normalizePricing(parsed.pricing)
     const metrics = normalizeBoolean(parsed.metrics)
+    const planPolicy = normalizePlanPolicy(parsed.planPolicy)
+    const secondaryReviewer = normalizeSecondaryReviewer(parsed.secondaryReviewer)
+    const rawHook = parsed.onReviewComplete
+    const onReviewComplete = rawHook === undefined || rawHook === null
+      ? undefined
+      : (normalizeReviewHook(rawHook) ?? rawHook)
     const sessions = {}
     if (typeof parsed.sessions === 'object' && parsed.sessions !== null && !Array.isArray(parsed.sessions)) {
       for (const [id, entry] of Object.entries(parsed.sessions)) {
@@ -287,6 +299,9 @@ export function loadStore() {
       autoStallIntervention,
       pricing,
       metrics,
+      planPolicy,
+      secondaryReviewer,
+      onReviewComplete,
       ...(profiles.length === 0 ? {} : { profiles }),
       sessions,
     }
@@ -347,6 +362,9 @@ export function saveStore(doc) {
     ...(doc.autoStallIntervention === undefined ? {} : { autoStallIntervention: doc.autoStallIntervention }),
     ...(doc.pricing === undefined ? {} : { pricing: doc.pricing }),
     ...(doc.metrics === undefined ? {} : { metrics: doc.metrics }),
+    ...(doc.planPolicy === undefined ? {} : { planPolicy: doc.planPolicy }),
+    ...(doc.secondaryReviewer === undefined ? {} : { secondaryReviewer: doc.secondaryReviewer }),
+    ...(doc.onReviewComplete === undefined ? {} : { onReviewComplete: doc.onReviewComplete }),
     ...(entries.length === 0 ? {} : { sessions: Object.fromEntries(entries) }),
     updatedAt: Date.now(),
   }
@@ -503,6 +521,12 @@ export function resolveEffectiveConfig(store, sessionId, defaults = {}) {
 
   const pricing = normalizePricing(store.pricing !== undefined ? store.pricing : defaults.pricing)
   const metrics = store.metrics ?? normalizeBoolean(defaults.metrics) ?? false
+  const planPolicy = normalizePlanPolicy(store.planPolicy !== undefined ? store.planPolicy : defaults.planPolicy) ?? DEFAULT_PLAN_POLICY
+  const secondaryReviewer = normalizeSecondaryReviewer(store.secondaryReviewer !== undefined ? store.secondaryReviewer : defaults.secondaryReviewer)
+  const rawHook = store.onReviewComplete !== undefined ? store.onReviewComplete : defaults.onReviewComplete
+  const onReviewComplete = rawHook === undefined || rawHook === null
+    ? undefined
+    : (normalizeReviewHook(rawHook) ?? rawHook)
 
   return {
     selection,
@@ -522,6 +546,9 @@ export function resolveEffectiveConfig(store, sessionId, defaults = {}) {
     autoStallIntervention,
     ...(pricing === undefined ? {} : { pricing }),
     metrics,
+    planPolicy,
+    ...(secondaryReviewer === undefined ? {} : { secondaryReviewer }),
+    ...(onReviewComplete === undefined ? {} : { onReviewComplete }),
   }
 }
 

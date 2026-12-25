@@ -114,6 +114,78 @@ window.__ModuleLoader__.load({
       return String(text ?? '').replace(EXPORT_INTERNAL_RE, '[redacted]')
     }
 
+    /** Markdown export of this round: plan, decisions, verdict, usage. */
+    function buildRoundSummary(snapshot) {
+      const lines = ['## Orchestrator round summary']
+      const plan = snapshot?.plan
+      lines.push('', '### Plan', typeof plan?.text === 'string' && plan.text.length > 0 ? plan.text : '(none)')
+      const decisions = Array.isArray(snapshot?.decisions) ? snapshot.decisions : []
+      lines.push('', '### Decisions')
+      if (decisions.length === 0) lines.push('(none)')
+      for (const decision of decisions) {
+        const label = decision?.kind === 'stall' ? 'Stall check' : 'Decision'
+        const step = typeof decision?.step === 'number' ? ` #${decision.step}` : ''
+        if (typeof decision?.question === 'string' && decision.question.length > 0) {
+          lines.push(`- [${label}${step}] ${decision.question} -> ${decision.text ?? ''}`)
+        } else if (typeof decision?.text === 'string' && decision.text.length > 0) {
+          lines.push(`- [${label}${step}] ${decision.text}`)
+        }
+      }
+      const review = snapshot?.review
+      lines.push('', '### Review')
+      if (review === undefined) {
+        lines.push('(no review yet)')
+      } else {
+        lines.push(`Verdict: ${String(review.verdict ?? 'unknown').toUpperCase()}`)
+        if (typeof review.reviewTier === 'string' && review.reviewTier.length > 0) {
+          lines.push(`Review tier: ${review.reviewTier}`)
+        }
+        if (typeof review.summary === 'string' && review.summary.length > 0) lines.push(review.summary)
+        const planChecks = Array.isArray(review.planChecks) ? review.planChecks : []
+        if (planChecks.length > 0) {
+          lines.push('', 'Plan checks:')
+          for (const check of planChecks) {
+            lines.push(`- ${check?.step ?? '?'}: ${check?.status ?? '?'}${typeof check?.note === 'string' && check.note.length > 0 ? ` — ${check.note}` : ''}`)
+          }
+        }
+        if (review.requirements !== undefined) {
+          lines.push(`Requirements: ${review.requirements.satisfied ?? 0}/${review.requirements.total ?? 0}`)
+        }
+        const findings = Array.isArray(review.findings) ? review.findings : []
+        if (findings.length > 0) {
+          lines.push('', 'Findings:')
+          for (const finding of findings) {
+            const location = typeof finding?.file === 'string'
+              ? ` ${finding.file}${typeof finding.line === 'number' ? `:${finding.line}` : ''}`
+              : ''
+            lines.push(`- [${finding?.severity ?? 'major'}]${location} ${finding?.problem ?? ''}${finding?.fix ? ` -> Fix: ${finding.fix}` : ''}`)
+          }
+        }
+        const resolvedFindings = Array.isArray(review.resolvedFindings) ? review.resolvedFindings : []
+        if (resolvedFindings.length > 0) {
+          lines.push('', 'Resolved findings:')
+          for (const finding of resolvedFindings) {
+            const location = typeof finding?.file === 'string'
+              ? ` ${finding.file}${typeof finding.line === 'number' ? `:${finding.line}` : ''}`
+              : ''
+            lines.push(`- [${finding?.status ?? 'resolved'}]${location} ${finding?.problem ?? ''}`)
+          }
+        }
+      }
+      const usage = snapshot?.usage
+      if (usage !== undefined) {
+        const formatSeat = (seat) => seat === undefined
+          ? undefined
+          : `${seat.calls ?? 0} calls · ${seat.inputTokens ?? 0} in / ${seat.outputTokens ?? 0} out${typeof seat.cacheHitRate === 'number' ? ` · ${seat.cacheHitRate}% cache` : ''}`
+        lines.push('', '### Usage')
+        const planner = formatSeat(usage.planner)
+        const executor = formatSeat(usage.executor)
+        if (planner !== undefined) lines.push(`- Planner: ${planner}`)
+        if (executor !== undefined) lines.push(`- Executor: ${executor}`)
+      }
+      return scrubExportContent(lines.join('\n'))
+    }
+
     /** PR-description template: overview, requirement table, verdict, minor items. */
     function buildPrDescription(snapshot) {
       const lines = ['## 变更概述']
@@ -196,6 +268,29 @@ window.__ModuleLoader__.load({
       if (typeof review.round === 'number') lines.push(`Orchestrator-Round: ${review.round}`)
       if (typeof review.reviewTier === 'string' && review.reviewTier.length > 0) lines.push(`Orchestrator-Tier: ${review.reviewTier}`)
       return scrubExportContent(lines.join('\n'))
+    }
+
+    function AttributionSection({ attributions }) {
+      const entries = Array.isArray(attributions)
+        ? attributions.filter(entry => entry !== null && typeof entry === 'object')
+        : []
+      if (entries.length === 0) return null
+      return h('section', { className: 'dsh-orch-sec', key: 'attributions' }, [
+        h('div', { className: 'dsh-orch-sec-head', key: 'head' }, [
+          h('b', { key: 'b' }, copy.attributionSection),
+          h('span', { className: 'dsh-orch-sec-count', key: 'c' }, String(entries.length)),
+        ]),
+        ...entries.slice(-12).map((entry, index) => h('div', {
+          className: 'dsh-orch-attribution-row',
+          key: `a${index}`,
+          'data-subagent': entry.subagentId,
+        }, [
+          h('div', { className: 'dsh-orch-decision-q', key: 'title' },
+            `${copy.attributionSubagent} #${entry.subagentId ?? '?'}${typeof entry.task === 'string' && entry.task.length > 0 ? ` · ${entry.task}` : ''}`),
+          h('div', { className: 'dsh-orch-hint', key: 'paths' },
+            (Array.isArray(entry.paths) ? entry.paths : []).join(', ')),
+        ])),
+      ])
     }
 
     function gateTone(gate) {
@@ -337,6 +432,8 @@ window.__ModuleLoader__.load({
           statsClearConfirm: '已清空本地统计',
           statsPreset: '预设 / 搭配',
           statsUnknown: '自定义搭配',
+          attributionSection: '子代理归因',
+          attributionSubagent: '子代理',
           copied: '已复制',
           copyFinding: '复制问题',
           noConcerns: 'Orchestrator 卡点检查：方向正常',
@@ -400,6 +497,14 @@ window.__ModuleLoader__.load({
           findingStatusResolved: '已解决',
           findingStatusWithdrawn: '已撤回',
           findingDisputeUpheld: '申诉已维持',
+          findingSourcePrimary: '主审',
+          findingSourceSecondary: '副审',
+          findingSourceBoth: '主审+副审',
+          findingSourceTitle: 'finding 来源',
+          reviewConflicts: '审查分歧',
+          primaryReviewer: '主审',
+          secondaryReviewer: '副审',
+          secondaryReviewSkipped: '已跳过',
           findingUnanchored: '证据未锚定',
           findingDowngraded: '已降级',
           planCheckDone: '✓',
@@ -554,6 +659,8 @@ window.__ModuleLoader__.load({
           statsClearConfirm: 'Local metrics cleared',
           statsPreset: 'Preset / pairing',
           statsUnknown: 'Custom pairing',
+          attributionSection: 'Subagent attribution',
+          attributionSubagent: 'Subagent',
           copied: 'Copied',
           copyFinding: 'Copy finding',
           noConcerns: 'Orchestrator stall check: on track',
@@ -617,6 +724,14 @@ window.__ModuleLoader__.load({
           findingStatusResolved: 'Resolved',
           findingStatusWithdrawn: 'Withdrawn',
           findingDisputeUpheld: 'Dispute upheld',
+          findingSourcePrimary: 'primary',
+          findingSourceSecondary: 'secondary',
+          findingSourceBoth: 'both',
+          findingSourceTitle: 'Finding source',
+          reviewConflicts: 'Review conflicts',
+          primaryReviewer: 'Primary',
+          secondaryReviewer: 'Secondary',
+          secondaryReviewSkipped: 'skipped',
           findingUnanchored: 'Not anchored',
           findingDowngraded: 'Downgraded',
           planCheckDone: '✓',
@@ -2523,78 +2638,6 @@ window.__ModuleLoader__.load({
       return false
     }
 
-    /** Markdown export of this round: plan, decisions, verdict, usage. */
-    function buildRoundSummary(snapshot) {
-      const lines = ['## Orchestrator round summary']
-      const plan = snapshot?.plan
-      lines.push('', '### Plan', typeof plan?.text === 'string' && plan.text.length > 0 ? plan.text : '(none)')
-      const decisions = Array.isArray(snapshot?.decisions) ? snapshot.decisions : []
-      lines.push('', '### Decisions')
-      if (decisions.length === 0) lines.push('(none)')
-      for (const decision of decisions) {
-        const label = decision?.kind === 'stall' ? 'Stall check' : 'Decision'
-        const step = typeof decision?.step === 'number' ? ` #${decision.step}` : ''
-        if (typeof decision?.question === 'string' && decision.question.length > 0) {
-          lines.push(`- [${label}${step}] ${decision.question} -> ${decision.text ?? ''}`)
-        } else if (typeof decision?.text === 'string' && decision.text.length > 0) {
-          lines.push(`- [${label}${step}] ${decision.text}`)
-        }
-      }
-      const review = snapshot?.review
-      lines.push('', '### Review')
-      if (review === undefined) {
-        lines.push('(no review yet)')
-      } else {
-        lines.push(`Verdict: ${String(review.verdict ?? 'unknown').toUpperCase()}`)
-        if (typeof review.reviewTier === 'string' && review.reviewTier.length > 0) {
-          lines.push(`Review tier: ${review.reviewTier}`)
-        }
-        if (typeof review.summary === 'string' && review.summary.length > 0) lines.push(review.summary)
-        const planChecks = Array.isArray(review.planChecks) ? review.planChecks : []
-        if (planChecks.length > 0) {
-          lines.push('', 'Plan checks:')
-          for (const check of planChecks) {
-            lines.push(`- ${check?.step ?? '?'}: ${check?.status ?? '?'}${typeof check?.note === 'string' && check.note.length > 0 ? ` — ${check.note}` : ''}`)
-          }
-        }
-        if (review.requirements !== undefined) {
-          lines.push(`Requirements: ${review.requirements.satisfied ?? 0}/${review.requirements.total ?? 0}`)
-        }
-        const findings = Array.isArray(review.findings) ? review.findings : []
-        if (findings.length > 0) {
-          lines.push('', 'Findings:')
-          for (const finding of findings) {
-            const location = typeof finding?.file === 'string'
-              ? ` ${finding.file}${typeof finding.line === 'number' ? `:${finding.line}` : ''}`
-              : ''
-            lines.push(`- [${finding?.severity ?? 'major'}]${location} ${finding?.problem ?? ''}${finding?.fix ? ` -> Fix: ${finding.fix}` : ''}`)
-          }
-        }
-        const resolvedFindings = Array.isArray(review.resolvedFindings) ? review.resolvedFindings : []
-        if (resolvedFindings.length > 0) {
-          lines.push('', 'Resolved findings:')
-          for (const finding of resolvedFindings) {
-            const location = typeof finding?.file === 'string'
-              ? ` ${finding.file}${typeof finding.line === 'number' ? `:${finding.line}` : ''}`
-              : ''
-            lines.push(`- [${finding?.status ?? 'resolved'}]${location} ${finding?.problem ?? ''}`)
-          }
-        }
-      }
-      const usage = snapshot?.usage
-      if (usage !== undefined) {
-        const formatSeat = (seat) => seat === undefined
-          ? undefined
-          : `${seat.calls ?? 0} calls · ${seat.inputTokens ?? 0} in / ${seat.outputTokens ?? 0} out${typeof seat.cacheHitRate === 'number' ? ` · ${seat.cacheHitRate}% cache` : ''}`
-        lines.push('', '### Usage')
-        const planner = formatSeat(usage.planner)
-        const executor = formatSeat(usage.executor)
-        if (planner !== undefined) lines.push(`- Planner: ${planner}`)
-        if (executor !== undefined) lines.push(`- Executor: ${executor}`)
-      }
-      return scrubExportContent(lines.join('\n'))
-    }
-
     function SeatRow({ seat, onOpen }) {
       const role = seat.role === 'planner' ? 'planner' : 'executor'
       const modelLabel = seat.disabled === true
@@ -2917,6 +2960,10 @@ window.__ModuleLoader__.load({
       else if (finding?.status === 'withdrawn') statusLabel = copy.findingStatusWithdrawn
       const disputeUpheld = finding?.dispute?.status === 'upheld'
       const hints = []
+      if (typeof finding?.source === 'string' && finding.source.length > 0) {
+        const label = finding.source === 'secondary' ? copy.findingSourceSecondary : finding.source === 'both' ? copy.findingSourceBoth : copy.findingSourcePrimary
+        hints.push(`${copy.findingSourceTitle}: ${label}`)
+      }
       if (disputeUpheld) {
         const note = typeof finding.dispute.note === 'string' && finding.dispute.note.length > 0 ? `: ${finding.dispute.note}` : ''
         hints.push(`${copy.findingDisputeUpheld}${note}`)
@@ -3033,6 +3080,8 @@ window.__ModuleLoader__.load({
         || reviewGate === 'passed'
         || reviewGate === 'exhausted'
       const reviewFindings = Array.isArray(activeReview?.findings) ? activeReview.findings : []
+      const reviewConflicts = Array.isArray(activeReview?.conflicts) ? activeReview.conflicts : []
+      const secondaryReview = activeReview?.secondaryReview
       const resolvedReviewFindings = Array.isArray(activeReview?.resolvedFindings) ? activeReview.resolvedFindings : []
       const planChecks = Array.isArray(activeReview?.planChecks) ? activeReview.planChecks : []
       const reviewRequirements = activeReview?.requirements
@@ -3241,6 +3290,18 @@ window.__ModuleLoader__.load({
               ? h('p', { className: 'dsh-orch-review-summary', key: 'summary' }, activeReview.summary)
               : null,
             exportMessage ? h('div', { className: 'dsh-orch-hint', key: 'exportmsg' }, exportMessage) : null,
+            secondaryReview !== undefined && secondaryReview !== null
+              ? h('div', { className: 'dsh-orch-hint', key: 'secondary', 'data-secondary': secondaryReview.verdict ?? (secondaryReview.skipped ? 'skipped' : '') },
+                  `${copy.secondaryReviewer}: ${secondaryReview.provider ?? '?'}/${secondaryReview.model ?? '?'}${secondaryReview.skipped ? ` · ${copy.secondaryReviewSkipped}${secondaryReview.reason ? ` (${secondaryReview.reason})` : ''}` : ` · ${String(secondaryReview.verdict ?? '?').toUpperCase()} · ${secondaryReview.findingCount ?? 0} ${copy.reviewFindings}`}`)
+              : null,
+            ...(reviewConflicts.length === 0 ? [] : [
+              h('div', { className: 'dsh-orch-req-head', key: 'conflicts-head' }, `${copy.reviewConflicts} ${reviewConflicts.length}`),
+              ...reviewConflicts.slice(0, 3).map((conflict, index) => h('div', { className: 'dsh-orch-req', key: `conflict${index}` }, [
+                h('span', { className: 'dsh-orch-req-sev', key: 'sev' }, conflict.file ?? '?'),
+                h('span', { className: 'dsh-orch-req-text', key: 'text' },
+                  `${copy.primaryReviewer} ${conflict.primary ?? '?'} / ${copy.secondaryReviewer} ${conflict.secondary ?? '?'}`),
+              ])),
+            ]),
             reviewRequirements === undefined
               ? null
               : h('div', { className: 'dsh-orch-req-head', key: 'req' },
@@ -3442,7 +3503,8 @@ window.__ModuleLoader__.load({
         : null
 
       return h('div', { className: 'dsh-orch-panel' },
-        header, seatsSection, planSection, reviewSection, decisionsSection, checklistSection, stepsSection, statsSection, footer)
+        header, seatsSection, planSection, reviewSection, decisionsSection, checklistSection, stepsSection,
+        h(AttributionSection, { key: 'attributions', attributions: snapshot?.attributions }), statsSection, footer)
     }
 
     function OrchestrationPage({ store, ctx, sessionId, visible, tab }) {

@@ -134,6 +134,7 @@ export async function recordTurnMetrics({ ctx, agent, effective, state, marker }
       : { executor: { provider: executorSelection.provider, model: executorSelection.model } }),
     reviewRounds,
     verdict,
+    planWithoutEdit: state.planCalledInTurn === true && (state.mutationSeq ?? 0) === (state.planAtSeq ?? 0) ? 1 : 0,
     ...(Object.keys(tokens).length === 0 ? {} : { tokens }),
     ...(cost === undefined ? {} : { cost }),
     ...(reviewRounds > 0 ? (() => {

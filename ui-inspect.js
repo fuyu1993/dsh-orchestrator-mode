@@ -981,6 +981,8 @@ export function reviewForSession(record, tailEvents, getFacts) {
         : {}),
       ...(typeof recorded.provider === 'string' && recorded.provider.length > 0 ? { provider: recorded.provider } : {}),
       ...(typeof recorded.model === 'string' && recorded.model.length > 0 ? { model: recorded.model } : {}),
+      ...(recorded.secondaryReview !== null && typeof recorded.secondaryReview === 'object' ? { secondaryReview: recorded.secondaryReview } : {}),
+      ...(Array.isArray(recorded.conflicts) && recorded.conflicts.length > 0 ? { conflicts: recorded.conflicts } : {}),
       ...(typeof recorded.cacheHitRate === 'number' ? { cacheHitRate: recorded.cacheHitRate } : {}),
       ...(typeof recorded.at === 'number' ? { at: recorded.at } : {}),
       ...(recorded.fallback === undefined || recorded.fallback === null
@@ -1022,6 +1024,8 @@ export function reviewHistoryForSession(record, tailEvents, getFacts) {
           : {}),
         ...(typeof entry.provider === 'string' && entry.provider.length > 0 ? { provider: entry.provider } : {}),
         ...(typeof entry.model === 'string' && entry.model.length > 0 ? { model: entry.model } : {}),
+        ...(entry.secondaryReview !== null && typeof entry.secondaryReview === 'object' ? { secondaryReview: entry.secondaryReview } : {}),
+        ...(Array.isArray(entry.conflicts) && entry.conflicts.length > 0 ? { conflicts: entry.conflicts } : {}),
         ...(typeof entry.cacheHitRate === 'number' ? { cacheHitRate: entry.cacheHitRate } : {}),
         ...(typeof entry.at === 'number' ? { at: entry.at } : {}),
         ...(entry.fallback === undefined || entry.fallback === null
@@ -1121,6 +1125,10 @@ export function normalizeRecordedFindings(raw) {
         : {}),
       ...(typeof item.resolvedRound === 'number' && Number.isFinite(item.resolvedRound)
         ? { resolvedRound: Math.floor(item.resolvedRound) }
+        : {}),
+      ...(typeof item.source === 'string' && item.source.length > 0 ? { source: oneLine(item.source, 40) } : {}),
+      ...(Array.isArray(item.sources) && item.sources.length > 0
+        ? { sources: item.sources.filter(entry => typeof entry === 'string' && entry.length > 0).slice(0, 4).map(entry => oneLine(entry, 40)) }
         : {}),
     }
     if (item.dispute !== null && typeof item.dispute === 'object') {

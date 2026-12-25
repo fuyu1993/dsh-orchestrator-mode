@@ -273,6 +273,8 @@ export function apply(ctx) {
           ? {}
           : { fallbackSelection: effective.fallbackSelection }),
         ...(effective.advanced === undefined ? {} : { advanced: effective.advanced }),
+        planPolicy: effective.planPolicy,
+        ...(effective.secondaryReviewer === undefined ? {} : { secondaryReviewer: effective.secondaryReviewer }),
         timeoutSeconds: effective.advanced?.timeoutSeconds
           ?? getRuntimeDefaults()?.timeoutSeconds
           ?? DEFAULT_TIMEOUT_SECONDS,
@@ -395,6 +397,9 @@ export function apply(ctx) {
         ...(reviewGate === undefined ? {} : { reviewGate }),
         ...(typeof record?.reviewMode === 'string' ? { reviewMode: record.reviewMode } : {}),
         ...(decisions.length === 0 ? {} : { decisions }),
+        ...(Array.isArray(record?.attributions) && record.attributions.length > 0
+          ? { attributions: record.attributions }
+          : {}),
         usage,
         ...(taskUsage === undefined ? {} : { taskUsage }),
         ...(Object.keys(costs).length === 0
@@ -472,6 +477,9 @@ export function apply(ctx) {
       }
       if (typeof body !== 'object' || body === null) {
         return json(res, 400, { error: 'JSON object body required' })
+      }
+      if (body.onReviewComplete !== undefined) {
+        return json(res, 400, { error: 'onReviewComplete can only be configured in cordis.patch.yml or the local preference file' })
       }
 
       const sessionIdParam = typeof body.sessionId === 'string' && body.sessionId.length > 0

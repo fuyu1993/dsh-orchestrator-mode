@@ -14,6 +14,12 @@ import { normalizeReviewPolicy } from './review-policy.js'
 import { normalizePricing } from './pricing.js'
 import { normalizeBudgetAction } from './budget.js'
 import { prepareBudgetCall, budgetAskMessage, budgetStopFields, finishBudgetCall } from './budget-runtime.js'
+import { limitsFor as resolveLimits } from './runtime-limits.js'
+import { resultNoteLines } from './result-notes.js'
+import { normalizePlanPolicy, DEFAULT_PLAN_POLICY } from './plan-policy.js'
+import { normalizeSecondaryReviewer } from './secondary-review.js'
+import { normalizeReviewHook } from './review-hook.js'
+import { planPolicyHintForSession } from './plan-policy-runtime.js'
 import {
   FINGERPRINT_INLINE_MAX_BYTES,
   FINGERPRINT_MAX_PATHS,
@@ -193,6 +199,12 @@ function applyOrchestratorPreset(ctx, config = {}) {
   const pricing = normalizePricing(config.pricing)
   const metricsEnabled = normalizeBoolean(config.metrics) === true
   const budgetAction = normalizeBudgetAction(config.budgetAction) ?? 'downgrade'
+  const planPolicy = normalizePlanPolicy(config.planPolicy) ?? DEFAULT_PLAN_POLICY
+  const secondaryReviewer = normalizeSecondaryReviewer(config.secondaryReviewer)
+  const rawHook = config.onReviewComplete
+  const onReviewComplete = rawHook === undefined || rawHook === null
+    ? undefined
+    : (normalizeReviewHook(rawHook) ?? rawHook)
   // `reviewPolicy` is also accepted as a top-level preset key; an `advanced`
   // override wins key-for-key just like the other runtime overrides.
   const topLevelReviewPolicy = config.reviewPolicy === false
@@ -248,6 +260,9 @@ function applyOrchestratorPreset(ctx, config = {}) {
     },
     ...(pricing === undefined ? {} : { pricing }),
     metrics: metricsEnabled,
+    planPolicy,
+    ...(secondaryReviewer === undefined ? {} : { secondaryReviewer }),
+    ...(onReviewComplete === undefined ? {} : { onReviewComplete }),
     // The browser reads this back to word the "interrupt" hint with the real
     // per-call timeout instead of assuming the 5 minute default.
     timeoutSeconds: advancedConfig.timeoutSeconds ?? timeoutSeconds,
@@ -423,27 +438,9 @@ function applyOrchestratorPreset(ctx, config = {}) {
     return { ...base, reasoningEffort: effort }
   }
 
-  /** Effective runtime limits: session override > global override > preset config. */
-  function limitsFor(effective) {
-    const advanced = effective?.advanced !== null && typeof effective?.advanced === 'object'
-      ? effective.advanced
-      : {}
-    const pick = (key, fallback) => {
-      const value = advanced[key]
-      return value === undefined || value === null ? fallback : value
-    }
-    return {
-      maxReviewRounds: pick('maxReviewRounds', maxReviewRounds),
-      maxCallsPerTask: pick('maxCallsPerTask', maxCallsPerTask),
-      diffMaxChars: pick('diffMaxChars', diffMaxChars),
-      reviewThread: pick('reviewThread', reviewThread),
-      incrementalReview: pick('incrementalReview', incrementalReview),
-      timeoutSeconds: pick('timeoutSeconds', timeoutSeconds),
-      maxTokensPerTask: pick('maxTokensPerTask', undefined),
-      maxCostPerTask: pick('maxCostPerTask', undefined),
-      budgetAction: pick('budgetAction', 'downgrade'),
-    }
-  }
+  const limitsFor = (effective) => resolveLimits(effective, {
+    maxReviewRounds, maxCallsPerTask, diffMaxChars, reviewThread, incrementalReview, timeoutSeconds,
+  })
 
   /** The configured backup model, when it is usable and differs from the primary. */
   function fallbackFor(effective, selection) {
@@ -464,17 +461,7 @@ function applyOrchestratorPreset(ctx, config = {}) {
     return `Primary Orchestrator ${routeLabel(from.provider, from.model)} was unavailable${why}; this reply came from the fallback ${routeLabel(to.provider, to.model)}.`
   }
 
-  /** Notes attached to a successful tool result: fallback disclosure + truncation. */
-  function noteLines(fallback, res) {
-    const lines = []
-    if (fallback !== undefined) lines.push(fallbackNote(fallback.from, fallback.to, fallback.reason))
-    if (typeof res?.redactionCount === 'number' && res.redactionCount > 0) {
-      lines.push(`已脱敏 ${res.redactionCount} 处（secret-like values were replaced with «redacted:<kind>» before sending）`)
-    }
-    if (res?.truncated === true) lines.push('Truncated at Orchestrator max output tokens.')
-    if (typeof res?.budgetNotice === 'string' && res.budgetNotice.length > 0) lines.push(res.budgetNotice)
-    return lines
-  }
+  const noteLines = (fallback, res) => resultNoteLines(fallback, res, fallbackNote)
 
   /**
    * Freeze a conversation at the values it is actually using the first time it
@@ -1162,6 +1149,7 @@ function applyOrchestratorPreset(ctx, config = {}) {
     step,
     timeoutSeconds: callTimeoutSeconds = timeoutSeconds,
     budgetPrep: providedBudgetPrep,
+    skipBudgetGate = false,
   }) {
     const llm = ctx.get('llm')
     if (llm === undefined) throw new Error('The llm service is not available in this Host.')
@@ -1172,7 +1160,9 @@ function applyOrchestratorPreset(ctx, config = {}) {
     syncReviewTurn(state, conversationUserMessageCount(agent), rootId)
     const effective = effectiveFor(agent)
     const limits = limitsFor(effective)
-    const budgetPrep = providedBudgetPrep ?? await prepareBudgetCall({ effective, limits, state, rootId, selection, llm })
+    const budgetPrep = providedBudgetPrep ?? (skipBudgetGate
+      ? { budget: { status: 'ok', action: 'downgrade' }, selection, from: undefined, budgetInput: () => ({}) }
+      : await prepareBudgetCall({ effective, limits, state, rootId, selection, llm }))
     const budget = budgetPrep.budget
     const budgetFrom = budgetPrep.from
     if (budgetFrom !== undefined && selection === budgetFrom) selection = budgetPrep.selection
@@ -1466,7 +1456,10 @@ function applyOrchestratorPreset(ctx, config = {}) {
     return systemPrompt.section({
       name: 'orchestrator-mode-protocol',
       order: 120,
-      text: MODE_PROTOCOL,
+      text: (context) => {
+        const hint = planPolicyHintForSession(context?.session)
+        return hint.length > 0 ? `${MODE_PROTOCOL}\n\n${hint}` : MODE_PROTOCOL
+      },
     })
   }, 'orchestrator-mode.protocol')
 

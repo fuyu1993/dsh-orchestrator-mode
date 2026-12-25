@@ -1,7 +1,3 @@
-/*
- * Orchestrator mode — review-thread.js lifecycle wiring extracted from index.js.
- */
-
 import { readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import {
@@ -18,9 +14,16 @@ import { readSessionEvents, todosForSession } from './ui-inspect.js'
 import { evaluateReviewPolicy } from './review-policy.js'
 import { isSensitivePath } from './evidence.js'
 import { prepareBudgetCall } from './budget-runtime.js'
+import { formatAttributionSection } from './attribution.js'
+import { readReviewRuleSet, REVIEW_RULES_MAX_CHARS, DEFAULT_REVIEW_RULES_DIR } from './review-rules.js'
+import { buildReviewHookPayload, runReviewHook } from './review-hook.js'
+import { planSecondaryReview, settleSecondaryReview, startSecondaryReview } from './secondary-runtime.js'
+import { makeReviewFindingSchema, makeConflictFindingSchema } from './review-schemas.js'
 
 export function registerReviewTool(runtime) {
-  const { ADVANCED_BOUNDS, MAX_FORWARDED_IMAGES, MAX_THREAD_ROUNDS, ORCHESTRATOR_REVIEW_PROMPT, admitScreenshotCandidates, appendSessionOrchestrationEntry, cacheHitRate, clip, collectRepositoryEvidence, conversationUserMessageCount, ctx, diffEvidenceSince, effectiveFor, estimateMessagesTokens, extractConversationDigest, fallbackFor, fallbackNote, formatCallUsage, getSessionOrchestration, limitsFor, mergeCallUsage, objectSchema, orchestratorSessionId, parseReviewVerdict, patchSessionOrchestration, priorityPathsFor, readContextExcerpts, readReviewRules, readScreenshotCandidates, redactSecretsEnabled, repairReviewJson, repoRelativePath, requirementsSignature, resolveContextBudget, resolveGitRoot, reviewRulesFile, routeKeyOf, runOrchestrator, selectionForKind, sensitivePaths, shellCheckLines, stateOf, summarizeRequirementChecks, syncReviewTurn, text, totalInputTokens, usageLine } = runtime
+  const { ADVANCED_BOUNDS, MAX_FORWARDED_IMAGES, MAX_THREAD_ROUNDS, ORCHESTRATOR_REVIEW_PROMPT, admitScreenshotCandidates, appendSessionOrchestrationEntry, cacheHitRate, clip, collectRepositoryEvidence, conversationUserMessageCount, ctx, diffEvidenceSince, effectiveFor, estimateMessagesTokens, extractConversationDigest, fallbackFor, fallbackNote, formatCallUsage, getSessionOrchestration, limitsFor, mergeCallUsage, objectSchema, orchestratorSessionId, parseReviewVerdict, patchSessionOrchestration, priorityPathsFor, readContextExcerpts, readScreenshotCandidates, redactSecretsEnabled, repairReviewJson, repoRelativePath, requirementsSignature, resolveContextBudget, resolveGitRoot, reviewRulesFile, routeKeyOf, runOrchestrator, selectionForKind, sensitivePaths, shellCheckLines, stateOf, summarizeRequirementChecks, syncReviewTurn, text, totalInputTokens, usageLine } = runtime
+  const reviewFindingSchema = makeReviewFindingSchema(objectSchema)
+  const conflictFindingSchema = makeConflictFindingSchema(objectSchema)
   return   ctx.tools.register({
       name: 'orchestrator_review',
       description: 'Submit the completed work to the Orchestrator model for final quality gate review against the user requirements. Automatically attaches ground-truth git diff / workspace snapshot plus your verification commands and outputs. Returns structured verdict (pass | pass_with_notes | fail) and severity-ranked findings with stable ids. Findings still unresolved from the previous round can be disputed once each via `disputes` (max 5; reason <= 600 characters).',
@@ -101,57 +104,8 @@ export function registerReviewTool(runtime) {
               }),
             },
           }),
-          findings: {
-            type: 'array',
-            items: objectSchema({
-              severity: { type: 'string' },
-              file: { type: 'string' },
-              line: { type: 'number' },
-              problem: { type: 'string' },
-              fix: { type: 'string' },
-              id: { type: 'string' },
-              status: { type: 'string' },
-              roundsOpen: { type: 'number' },
-              anchored: { type: 'boolean' },
-              anchorReason: { type: 'string' },
-              unanchoredRounds: { type: 'number' },
-              downgradedFrom: { type: 'string' },
-              downgradeNote: { type: 'string' },
-              carriedForward: { type: 'boolean' },
-              synthetic: { type: 'boolean' },
-              dispute: objectSchema({
-                status: { type: 'string' },
-                reason: { type: 'string' },
-                note: { type: 'string' },
-              }),
-            }),
-          },
-          resolvedFindings: {
-            type: 'array',
-            items: objectSchema({
-              severity: { type: 'string' },
-              file: { type: 'string' },
-              line: { type: 'number' },
-              problem: { type: 'string' },
-              fix: { type: 'string' },
-              id: { type: 'string' },
-              status: { type: 'string' },
-              roundsOpen: { type: 'number' },
-              resolvedRound: { type: 'number' },
-              anchored: { type: 'boolean' },
-              anchorReason: { type: 'string' },
-              unanchoredRounds: { type: 'number' },
-              downgradedFrom: { type: 'string' },
-              downgradeNote: { type: 'string' },
-              carriedForward: { type: 'boolean' },
-              synthetic: { type: 'boolean' },
-              dispute: objectSchema({
-                status: { type: 'string' },
-                reason: { type: 'string' },
-                note: { type: 'string' },
-              }),
-            }),
-          },
+          findings: { type: 'array', items: reviewFindingSchema },
+          resolvedFindings: { type: 'array', items: reviewFindingSchema },
           planChecks: {
             type: 'array',
             items: objectSchema({
@@ -168,6 +122,24 @@ export function registerReviewTool(runtime) {
               evidence: { type: 'string' },
               decision: { type: 'string' },
               note: { type: 'string' },
+            }),
+          },
+          secondaryReview: objectSchema({
+            provider: { type: 'string' },
+            model: { type: 'string' },
+            verdict: { type: 'string' },
+            skipped: { type: 'boolean' },
+            reason: { type: 'string' },
+            findingCount: { type: 'number' },
+          }),
+          conflicts: {
+            type: 'array',
+            items: objectSchema({
+              file: { type: 'string' },
+              primary: { type: 'string' },
+              secondary: { type: 'string' },
+              primaryFindings: { type: 'array', items: conflictFindingSchema },
+              secondaryFindings: { type: 'array', items: conflictFindingSchema },
             }),
           },
           usage: { type: 'string' },
@@ -187,6 +159,8 @@ export function registerReviewTool(runtime) {
             '',
             value.summary,
           ]
+          if (value.secondaryReview) lines.push('', `Secondary reviewer: ${value.secondaryReview.provider}/${value.secondaryReview.model}${value.secondaryReview.skipped ? ' · skipped' : value.secondaryReview.verdict ? ` · ${value.secondaryReview.verdict}` : ''}`)
+          if (Array.isArray(value.conflicts) && value.conflicts.length > 0) lines.push('', `Review conflicts (审查分歧): ${value.conflicts.map(c => `${c.file} (${c.primary}/${c.secondary})`).join('; ')}`)
           if (Array.isArray(value.findings) && value.findings.length > 0) {
             lines.push('', 'Findings:')
             for (const f of value.findings) {
@@ -196,6 +170,7 @@ export function registerReviewTool(runtime) {
               if (f.status === 'persisting') badges.push(`unresolved ×${f.roundsOpen ?? 2}`)
               else if (f.status === 'new') badges.push('new')
               if (f.dispute?.status === 'upheld') badges.push('dispute upheld')
+              if (typeof f.source === 'string' && f.source.length > 0) badges.push(`source: ${f.source}`)
               const badge = badges.length === 0 ? '' : ` (${badges.join(', ')})`
               lines.push(`- [${f.severity}]${badge} ${loc}${f.problem}${f.fix ? ` -> Fix: ${f.fix}` : ''}`)
               if (typeof f.anchorReason === 'string' && f.anchorReason.length > 0) {
@@ -384,10 +359,6 @@ export function registerReviewTool(runtime) {
               ? (diffEvidenceSince(state.reviewEvidence, evidence, Math.max(2000, reviewDiffBudget - 4000), priority) ?? evidence.text)
               : evidence.text)
   
-        // A single-turn fallback starts a fresh reviewer conversation which never
-        // saw the earlier rounds. Files referenced by unresolved findings (and the
-        // Executor's focus areas) must therefore be sent in full even when their
-        // bytes did not change since the previous round.
         const forceIncludePaths = new Set()
         const addForcePath = (raw) => {
           // Findings quote repository-relative diff paths, while focus entries are
@@ -420,10 +391,24 @@ export function registerReviewTool(runtime) {
         // Project red lines and any explicitly requested code excerpts are
         // read-only context: rules are static (they live in the cached prefix),
         // excerpts are per-round.
+        const attributionSection = formatAttributionSection(state.attributions, evidence?.changedPaths ?? [])
         const contextRoot = repoRoot ?? cwd
-        const reviewRules = reviewRulesFile === false
-          ? undefined
-          : readReviewRules(contextRoot, reviewRulesFile)
+        const reviewRuleSet = reviewRulesFile === false
+          ? { text: '', files: [], omitted: [], warnings: [], effective: [] }
+          : readReviewRuleSet(contextRoot, {
+              legacyPath: reviewRulesFile,
+              rulesDir: DEFAULT_REVIEW_RULES_DIR,
+              changedPaths: Array.isArray(evidence?.changedPaths) ? evidence.changedPaths : [],
+              maxChars: REVIEW_RULES_MAX_CHARS,
+            })
+        const reviewRules = reviewRuleSet.text.length === 0 ? undefined : reviewRuleSet.text
+        const reviewRuleFiles = reviewRuleSet.files
+        if (state.reviewThread !== undefined && state.reviewThread.reviewRulesSnapshot !== reviewRules) {
+          state.reviewThread = undefined
+          state.reviewEvidence = undefined
+          state.threadCacheIneffective = false
+          state.reviewEpoch = (state.reviewEpoch ?? 0) + 1
+        }
         const contextExcerpts = readContextExcerpts(
           contextRoot,
           Array.isArray(args.contextFiles) ? args.contextFiles.filter(item => typeof item === 'string') : [],
@@ -624,9 +609,6 @@ export function registerReviewTool(runtime) {
   
         const buildFullReviewMessage = (screenshotImages, screenshotNotes, forceFullEvidence = false) => {
           const fullEvidence = forceFullEvidence ? evidence?.text : singleTurnEvidenceText()
-          // Static sections first (requirements, plan, decisions, submission header),
-          // dynamic sections last (prior findings, diff evidence) to maximize prefix
-          // cache hits whenever a single-turn fallback runs.
           const sections = [
             '[user requirements]',
             digest.userRequirements,
@@ -647,6 +629,7 @@ export function registerReviewTool(runtime) {
             ...executorDisputesSection,
             ...planChecklistSection,
             ...(fullEvidence ? ['', fullEvidence] : []),
+            ...(attributionSection ? ['', attributionSection] : []),
             ...(contextExcerpts === undefined
               ? []
               : ['', '[requested code context — read only, for cross-file verification]', contextExcerpts.text]),
@@ -710,6 +693,7 @@ export function registerReviewTool(runtime) {
             ...buildSubmissionLines(freshAdmitted.images, followUpNotes, unchangedCandidates),
             ...planChecklistSection,
             ...(evidenceText ? ['', evidenceText] : []),
+            ...(attributionSection ? ['', attributionSection] : []),
             ...(contextExcerpts === undefined
               ? []
               : ['', '[requested code context — read only, for cross-file verification]', contextExcerpts.text]),
@@ -718,9 +702,6 @@ export function registerReviewTool(runtime) {
           ]
           const followUpMsg = buildUserMessage(followUpSections.join('\n'), freshAdmitted.images)
           const candidateMessages = [...thread.messages, followUpMsg]
-          // Calibrate the thread against the last round's measured prompt size plus
-          // this round's increment. A fresh estimate over the whole thread scales
-          // images and code at one ratio, which drifts far from the real usage.
           const measuredBase = typeof thread.lastPromptTokens === 'number' && thread.lastPromptTokens > 0
           const candidateTokens = measuredBase
             ? thread.lastPromptTokens + estimateMessagesTokens('', [thread.messages.at(-1), followUpMsg])
@@ -757,6 +738,20 @@ export function registerReviewTool(runtime) {
           state.turnMarker,
           state.reviewEpoch > 0 ? `e${state.reviewEpoch}` : undefined,
         )
+        const secondaryPlan = planSecondaryReview(effective.secondaryReviewer, reviewPolicyResult.tier, budgetPrep.budget.status)
+        const secondaryPending = startSecondaryReview({
+          plan: secondaryPlan,
+          runOrchestrator,
+          agent: exec.agent,
+          buildMessage: () => buildFullReviewMessage([], [], true),
+          sessionId: orchestratorSessionId(rootId, state.turnMarker, `secondary-r${round}-e${state.reviewEpoch}`),
+          systemPrompt: ORCHESTRATOR_REVIEW_PROMPT,
+          signal: exec.signal,
+          timeoutSeconds: limits.timeoutSeconds,
+        })
+        let secondaryReview = secondaryPlan?.review
+        let secondaryConflicts = []
+        let secondaryNote = secondaryPlan?.note
         let res = await runOrchestrator({
           agent: exec.agent,
           selection,
@@ -810,6 +805,10 @@ export function registerReviewTool(runtime) {
           }
         }
   
+        let secondarySettled
+        if (secondaryPending !== undefined) {
+          try { secondarySettled = await secondaryPending } catch {}
+        }
         const invalidateReviewSession = () => {
           state.reviewThread = undefined
           state.reviewEpoch = (state.reviewEpoch ?? 0) + 1
@@ -905,6 +904,9 @@ export function registerReviewTool(runtime) {
             reviewUsage = mergeCallUsage(res.usage, repaired.usage)
           }
         }
+        if (secondarySettled?.ok === true && secondarySettled.result?.usage !== undefined) {
+          reviewUsage = mergeCallUsage(reviewUsage, secondarySettled.result.usage)
+        }
         if (!parsed.ok) {
           invalidateReviewSession()
           state.reviewGate = 'failed'
@@ -969,7 +971,14 @@ export function registerReviewTool(runtime) {
           }
         }
 
-        // ---- v0.8.1 merge this round into the running finding history -------
+        if (secondaryPlan !== undefined) {
+          const outcome = await settleSecondaryReview({ plan: secondaryPlan, pending: secondarySettled, primary: parsed })
+          secondaryReview = outcome.review
+          secondaryConflicts = outcome.conflicts
+          secondaryNote = outcome.note
+        }
+
+        // Merge this round into the running finding history.
         // Statuses, evidence anchoring, automatic downgrades and executor
         // disputes all feed the ACTIVE findings here, and the gate verdict is
         // recomputed from that merged list (not just the reviewer's raw list).
@@ -995,13 +1004,8 @@ export function registerReviewTool(runtime) {
         parsed.findings = merged.findings
         for (const dispute of disputedNow) state.disputedIds.add(dispute.findingId)
 
-        // The workspace moved while this review was in flight. A pass computed on
-        // the old evidence must not unlock the gate: keep the incremental baseline
-        // at the previous round so the next review sends the new changes too.
         const staleDuringReview = (state.mutationSeq ?? 0) !== startedSeq
   
-        // This round saw and parsed the current evidence; the next round diffs against
-        // it and continues the immutable [u1, a1, ...] prefix when caching is effective.
         if (!staleDuringReview && evidence !== undefined && reviewIncremental) {
           state.reviewEvidence = { chunks: evidence.chunks, untracked: evidence.untracked, withheld: evidence.withheld ?? [] }
         }
@@ -1049,6 +1053,7 @@ export function registerReviewTool(runtime) {
             reqSig,
             planSnapshot: state.plan,
             decisionsCount: state.decisions.length,
+            reviewRulesSnapshot: reviewRules,
             messages: [...baseMessages, sentUserMsg, assistantMsg],
             sentScreenshots,
             lastPromptTokens: roundPromptTokens,
@@ -1080,6 +1085,8 @@ export function registerReviewTool(runtime) {
             : { resolvedFindings: merged.resolvedFindings.slice(-6).map(compactFinding).filter(Boolean) }),
           ...(planChecks.length === 0 ? {} : { planChecks }),
           ...(merged.disputes.length === 0 ? {} : { disputes: merged.disputes }),
+          ...(secondaryReview === undefined ? {} : { secondaryReview }),
+          ...(secondaryConflicts.length === 0 ? {} : { conflicts: secondaryConflicts }),
           ...(requirements === undefined ? {} : { requirements }),
           ...(reviewCacheHitRate === undefined ? {} : { cacheHitRate: reviewCacheHitRate }),
           round,
@@ -1112,6 +1119,9 @@ export function registerReviewTool(runtime) {
         const usage = formatCallUsage(reviewUsage)
         const spend = usageLine(state.usage)
         const notes = []
+        if (reviewRuleFiles.length > 0) notes.push(`本轮生效审查规则：${clip(reviewRuleFiles.join(', '), 500)}`)
+        if (secondaryNote) notes.push(secondaryNote)
+        if (secondaryConflicts.length > 0) notes.push(`审查分歧：${secondaryConflicts.map(c => `${c.file} (主审 ${c.primary} / 副审 ${c.secondary})`).join('; ')}`)
         if (staleDuringReview) {
           notes.push('The workspace changed while this review was running; the new changes still need a follow-up review before delivery.')
         }
@@ -1130,6 +1140,27 @@ export function registerReviewTool(runtime) {
           notes.push(`Downgraded unanchored major finding(s) to minor after two consecutive unanchored rounds: ${merged.downgraded
             .map(finding => `${finding.file ?? '(no file)'}: ${finding.anchorReason ?? 'not anchored'}`)
             .join('; ')}`)
+        }
+        if (effective.onReviewComplete !== undefined) {
+          const hookPayload = buildReviewHookPayload({
+            verdict: parsed.verdict,
+            summary: parsed.summary,
+            findings: parsed.findings,
+            provider: activeSelection.provider,
+            model: activeSelection.model,
+            round,
+            reviewTier: reviewPolicyResult.label,
+            usage: usage ?? reviewUsage,
+            ...(spend === undefined ? {} : { spend }),
+          })
+          const hookResult = await runReviewHook({
+            hook: effective.onReviewComplete,
+            cwd: contextRoot,
+            payload: hookPayload,
+          })
+          if (hookResult.ok === false && typeof hookResult.warning === 'string' && hookResult.warning.length > 0) {
+            notes.push(hookResult.warning)
+          }
         }
         return {
           verdict: parsed.verdict,
@@ -1153,6 +1184,8 @@ export function registerReviewTool(runtime) {
           ...(merged.resolvedFindings.length === 0 ? {} : { resolvedFindings: merged.resolvedFindings }),
           ...(planChecks.length === 0 ? {} : { planChecks }),
           ...(merged.disputes.length === 0 ? {} : { disputes: merged.disputes }),
+          ...(secondaryReview === undefined ? {} : { secondaryReview }),
+          ...(secondaryConflicts.length === 0 ? {} : { conflicts: secondaryConflicts }),
           ...(usage === undefined ? {} : { usage }),
           ...(spend === undefined ? {} : { spend }),
           ...(notes.length === 0 ? {} : { note: notes.join(' ') }),

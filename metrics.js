@@ -179,6 +179,8 @@ export function sanitizeMetricRecord(record) {
   if (executor !== undefined) sanitized.executor = executor
   const reviewRounds = nonNegativeInteger(record.reviewRounds)
   if (reviewRounds !== undefined) sanitized.reviewRounds = reviewRounds
+  const planWithoutEdit = nonNegativeInteger(record.planWithoutEdit)
+  if (planWithoutEdit !== undefined) sanitized.planWithoutEdit = planWithoutEdit
   const verdict = clippedString(record.verdict, MAX_VERDICT_LENGTH)
   if (verdict !== undefined) sanitized.verdict = verdict
   const tokens = sanitizeTokens(record.tokens)
@@ -406,6 +408,7 @@ export function aggregateMetrics(rows, { now = Date.now(), days = 30 } = {}) {
         tasks: 0,
         firstPass: 0,
         reviewRoundsSum: 0,
+        planWithoutEditSum: 0,
         totalInputTokens: 0,
         totalCachedTokens: 0,
         totalOutputTokens: 0,
@@ -422,6 +425,7 @@ export function aggregateMetrics(rows, { now = Date.now(), days = 30 } = {}) {
     group.tasks += 1
     const rounds = row.reviewRounds ?? 0
     group.reviewRoundsSum += rounds
+    group.planWithoutEditSum += row.planWithoutEdit ?? 0
     const verdict = typeof row.verdict === 'string' ? row.verdict.toLowerCase() : undefined
     if (rounds <= 1 && (verdict === 'pass' || verdict === 'pass_with_notes')) group.firstPass += 1
 
@@ -455,6 +459,8 @@ export function aggregateMetrics(rows, { now = Date.now(), days = 30 } = {}) {
       tasks,
       firstPassRate: percent(group.firstPass, tasks),
       avgReviewRounds: roundTo(group.reviewRoundsSum / tasks, 100),
+      planWithoutEdit: group.planWithoutEditSum,
+      planWithoutEditRate: percent(group.planWithoutEditSum, tasks),
       cacheHitRate: percent(group.totalCachedTokens, group.totalInputTokens),
       avgCost: group.costCount > 0 ? roundTo(group.costAmountSum / group.costCount, 1e8) : null,
       currency,

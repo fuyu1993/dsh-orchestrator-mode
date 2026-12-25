@@ -31,6 +31,7 @@ export function createFakeHost({ cwd, sessionId = 'scenario-session', config = {
   const handlers = new Map()
   const responses = []
   const calls = []
+  const systemSections = []
 
   const agent = {
     id: sessionId,
@@ -109,7 +110,7 @@ export function createFakeHost({ cwd, sessionId = 'scenario-session', config = {
     tools: { register(definition) { tools.set(definition.name, definition); return () => tools.delete(definition.name) } },
     get(name) {
       if (name === 'llm') return llm
-      if (name === 'systemPrompt') return { section: () => () => {} }
+      if (name === 'systemPrompt') return { section: (definition) => { systemSections.push(definition); return () => {} } }
       return undefined
     },
     effect(fn) {
@@ -133,6 +134,7 @@ export function createFakeHost({ cwd, sessionId = 'scenario-session', config = {
     tools,
     handlers,
     calls,
+    systemSections,
     responses,
     messages: [{ role: 'user', content: [{ type: 'text', text: 'Finish the scenario task.' }] }],
     enqueue,
