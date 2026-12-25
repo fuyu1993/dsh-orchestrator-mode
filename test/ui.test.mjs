@@ -1199,6 +1199,42 @@ assert.ok(sseChunks.some(c => c.includes('review_pass')))
   }
 }
 
+// 13b. v0.8.1 #8: reviewPolicy accepts the documented shape through /select.
+{
+  const policy = { trivial: 'skip', docsPaths: ['notes/**'], trivialLines: 4, riskPaths: ['secrets/**'] }
+  const ok = await call('/api/orchestrator-mode/select', request({
+    method: 'POST',
+    body: JSON.stringify({ sessionId: 'session-active', advanced: { reviewPolicy: policy } }),
+  }))
+  assert.equal(ok.status, 200)
+  const state = await call('/api/orchestrator-mode/state', request({
+    url: '/api/orchestrator-mode/state?sessionId=session-active&providers=0',
+  }))
+  assert.deepEqual(state.json.advanced.reviewPolicy, policy)
+  const disabled = await call('/api/orchestrator-mode/select', request({
+    method: 'POST',
+    body: JSON.stringify({ sessionId: 'session-active', advanced: { reviewPolicy: false } }),
+  }))
+  assert.equal(disabled.status, 200)
+  const disabledState = await call('/api/orchestrator-mode/state', request({
+    url: '/api/orchestrator-mode/state?sessionId=session-active&providers=0',
+  }))
+  assert.equal(disabledState.json.advanced.reviewPolicy, false)
+  for (const reviewPolicy of [
+    { trivial: 'sometimes' },
+    { trivialLines: -1 },
+    { docsPaths: 'docs/**' },
+    { riskPaths: [''] },
+    { unknownKey: true },
+  ]) {
+    const response = await call('/api/orchestrator-mode/select', request({
+      method: 'POST',
+      body: JSON.stringify({ sessionId: 'session-active', advanced: { reviewPolicy } }),
+    }))
+    assert.equal(response.status, 400, `invalid reviewPolicy must be rejected: ${JSON.stringify(reviewPolicy)}`)
+  }
+}
+
 // 14. v0.7.1 #18: the panel record discloses which model actually answered
 {
   sessions.set('session-fallback-ui', {

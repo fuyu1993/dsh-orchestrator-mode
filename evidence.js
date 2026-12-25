@@ -11,7 +11,7 @@
  */
 
 import { execFileSync } from 'node:child_process'
-import { readFileSync, realpathSync, statSync } from 'node:fs'
+import { closeSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 
 // `realpathSync` keeps the caller's letter case on case-insensitive filesystems;
@@ -443,6 +443,524 @@ export function formatDiffStat(diffText) {
   return { text: listing, added, removed, files }
 }
 
+// ---------------------------------------------------------------------------
+// Non-Git workspace snapshots and zero-dependency unified diffs (v0.8.1 #9)
+// ---------------------------------------------------------------------------
+
+// The baseline is kept in memory for one turn only. A workspace that exceeds
+// any of these caps cannot be snapshotted reliably, so the review falls back to
+// the old file listing (and says so) instead of showing a partial diff.
+export const WORKSPACE_SNAPSHOT_MAX_FILES = 400
+export const WORKSPACE_SNAPSHOT_FILE_MAX_BYTES = 64 * 1024
+export const WORKSPACE_SNAPSHOT_MAX_BYTES = 4 * 1024 * 1024
+const WORKSPACE_SNAPSHOT_SNIFF_BYTES = 4096
+// Beyond this edit distance Myers' trace grows quickly; a whole-file replace
+// diff is still valid and bounded, so fall back to it.
+export const UNIFIED_DIFF_MAX_EDIT_DISTANCE = 800
+
+function toDiffTokens(text) {
+  const normalized = typeof text === 'string' ? text : String(text ?? '')
+  // Line endings are normalized so a CRLF-only rewrite is not reported as a
+  // content change; the diff still names the file when its text really differs.
+  const unix = normalized.replace(/\r\n?/g, '\n')
+  if (unix.length === 0) return []
+  const endsWithNewline = unix.endsWith('\n')
+  const lines = unix.split('\n')
+  if (endsWithNewline) lines.pop()
+  return lines.map((line, index) => (
+    index === lines.length - 1 && !endsWithNewline ? line : `${line}\n`
+  ))
+}
+
+function myersTokenDiff(oldTokens, newTokens, maxEditDistance) {
+  const n = oldTokens.length
+  const m = newTokens.length
+  if (n === 0) return newTokens.map(token => ({ type: 'insert', token }))
+  if (m === 0) return oldTokens.map(token => ({ type: 'delete', token }))
+  const requested = Number.isFinite(maxEditDistance)
+    ? Math.max(0, Math.floor(maxEditDistance))
+    : UNIFIED_DIFF_MAX_EDIT_DISTANCE
+  const limit = Math.min(n + m, requested)
+  const offset = limit + 1
+  const width = 2 * limit + 3
+  const v = new Int32Array(width)
+  const trace = []
+  let foundAt = -1
+  for (let d = 0; d <= limit; d += 1) {
+    trace.push(v.slice())
+    for (let k = -d; k <= d; k += 2) {
+      let x
+      if (k === -d || (k !== d && v[offset + k - 1] < v[offset + k + 1])) {
+        x = v[offset + k + 1]
+      } else {
+        x = v[offset + k - 1] + 1
+      }
+      let y = x - k
+      while (x < n && y < m && oldTokens[x] === newTokens[y]) {
+        x += 1
+        y += 1
+      }
+      v[offset + k] = x
+      if (x >= n && y >= m) {
+        foundAt = d
+        break
+      }
+    }
+    if (foundAt >= 0) break
+  }
+  if (foundAt < 0) {
+    // Edit distance above the cap: replacing the middle in one hunk keeps the
+    // evidence truthful and bounds both memory and time.
+    return [
+      ...oldTokens.map(token => ({ type: 'delete', token })),
+      ...newTokens.map(token => ({ type: 'insert', token })),
+    ]
+  }
+  const ops = []
+  let x = n
+  let y = m
+  for (let d = trace.length - 1; d >= 0; d -= 1) {
+    const previous = trace[d]
+    const k = x - y
+    let previousK
+    if (k === -d || (k !== d && previous[offset + k - 1] < previous[offset + k + 1])) {
+      previousK = k + 1
+    } else {
+      previousK = k - 1
+    }
+    const previousX = previous[offset + previousK]
+    const previousY = previousX - previousK
+    while (x > previousX && y > previousY) {
+      ops.push({ type: 'equal', token: oldTokens[x - 1] })
+      x -= 1
+      y -= 1
+    }
+    if (d > 0) {
+      if (x === previousX) {
+        ops.push({ type: 'insert', token: newTokens[y - 1] })
+        y -= 1
+      } else {
+        ops.push({ type: 'delete', token: oldTokens[x - 1] })
+        x -= 1
+      }
+    }
+  }
+  ops.reverse()
+  return ops
+}
+
+function diffTokenOps(oldTokens, newTokens, maxEditDistance) {
+  let prefix = 0
+  const oldLength = oldTokens.length
+  const newLength = newTokens.length
+  while (prefix < oldLength && prefix < newLength && oldTokens[prefix] === newTokens[prefix]) prefix += 1
+  let suffix = 0
+  while (
+    suffix < oldLength - prefix
+    && suffix < newLength - prefix
+    && oldTokens[oldLength - 1 - suffix] === newTokens[newLength - 1 - suffix]
+  ) {
+    suffix += 1
+  }
+  const middle = myersTokenDiff(
+    oldTokens.slice(prefix, oldLength - suffix),
+    newTokens.slice(prefix, newLength - suffix),
+    maxEditDistance,
+  )
+  return [
+    ...oldTokens.slice(0, prefix).map(token => ({ type: 'equal', token })),
+    ...middle,
+    ...oldTokens.slice(oldLength - suffix).map(token => ({ type: 'equal', token })),
+  ]
+}
+
+/**
+ * Line-level diff of two texts using Myers' shortest-edit-script algorithm.
+ *
+ * Returns operations in file order: `{ type: 'equal' | 'delete' | 'insert',
+ * line, noNewline }`. `line` excludes the line terminator; `noNewline` marks a
+ * final line that had no trailing newline. CRLF and bare CR are normalized to
+ * LF for comparison. `options.maxEditDistance` bounds the expensive search.
+ */
+export function computeLineDiff(oldText, newText, options = {}) {
+  const raw = diffTokenOps(toDiffTokens(oldText), toDiffTokens(newText), options.maxEditDistance)
+  return raw.map(({ type, token }) => {
+    const noNewline = !token.endsWith('\n')
+    return { type, line: noNewline ? token : token.slice(0, -1), noNewline }
+  })
+}
+
+function formatHunkRange(start, count) {
+  return count === 1 ? `${start}` : `${start},${count}`
+}
+
+function buildUnifiedHunks(ops, context) {
+  const prefixOld = new Array(ops.length + 1).fill(0)
+  const prefixNew = new Array(ops.length + 1).fill(0)
+  for (let index = 0; index < ops.length; index += 1) {
+    prefixOld[index + 1] = prefixOld[index] + (ops[index].type !== 'insert' ? 1 : 0)
+    prefixNew[index + 1] = prefixNew[index] + (ops[index].type !== 'delete' ? 1 : 0)
+  }
+  const changes = []
+  for (let index = 0; index < ops.length; index += 1) {
+    if (ops[index].type !== 'equal') changes.push(index)
+  }
+  if (changes.length === 0) return []
+  const groups = []
+  let firstChange = changes[0]
+  let lastChange = changes[0]
+  for (let index = 1; index < changes.length; index += 1) {
+    const current = changes[index]
+    // Unified diff merges two changes when the unchanged gap is at most twice
+    // the context size; otherwise each gets its own `@@` hunk.
+    if (current - lastChange - 1 <= context * 2) {
+      lastChange = current
+    } else {
+      groups.push([firstChange, lastChange])
+      firstChange = current
+      lastChange = current
+    }
+  }
+  groups.push([firstChange, lastChange])
+  const hunks = []
+  for (const [first, last] of groups) {
+    const from = Math.max(0, first - context)
+    const to = Math.min(ops.length, last + context + 1)
+    const oldCount = prefixOld[to] - prefixOld[from]
+    const newCount = prefixNew[to] - prefixNew[from]
+    // Git prints the line before the hunk when a side has zero lines, which is
+    // how `@@ -0,0 +1,3 @@` for a new file is produced.
+    const oldStart = oldCount === 0 ? prefixOld[from] : prefixOld[from] + 1
+    const newStart = newCount === 0 ? prefixNew[from] : prefixNew[from] + 1
+    const lines = [`@@ -${formatHunkRange(oldStart, oldCount)} +${formatHunkRange(newStart, newCount)} @@`]
+    for (let index = from; index < to; index += 1) {
+      const op = ops[index]
+      const marker = op.type === 'equal' ? ' ' : op.type === 'delete' ? '-' : '+'
+      lines.push(`${marker}${op.line}`)
+      if (op.noNewline) lines.push('\\ No newline at end of file')
+    }
+    hunks.push(lines.join('\n'))
+  }
+  return hunks
+}
+
+/**
+ * Render one git-compatible unified diff chunk for a repository-relative path.
+ *
+ * `oldText`/`newText` being `undefined` (or `null`) means the file did not
+ * exist on that side, so new files get `--- /dev/null` and deleted files get
+ * `+++ /dev/null`. Returns `''` when a pair of existing texts has no line-level
+ * change. `options`: `{ path, context = 3, maxEditDistance }`.
+ */
+export function unifiedDiff(oldText, newText, options = {}) {
+  const path = String(options.path ?? '').replace(/\\/g, '/').replace(/^\.\//, '')
+  if (path.length === 0) throw new TypeError('unifiedDiff requires a non-empty options.path')
+  const isNew = oldText === undefined || oldText === null
+  const isDeleted = newText === undefined || newText === null
+  if (isNew && isDeleted) return ''
+  if (!isNew && !isDeleted && String(oldText) === String(newText)) return ''
+  const context = Number.isInteger(options.context) && options.context >= 0 ? options.context : 3
+  const ops = computeLineDiff(
+    isNew ? '' : oldText,
+    isDeleted ? '' : newText,
+    { maxEditDistance: options.maxEditDistance },
+  )
+  if (!isNew && !isDeleted && !ops.some(op => op.type !== 'equal')) return ''
+  const header = [`diff --git a/${path} b/${path}`]
+  if (isNew) header.push('new file mode 100644')
+  if (isDeleted) header.push('deleted file mode 100644')
+  header.push(`--- ${isNew ? '/dev/null' : `a/${path}`}`)
+  header.push(`+++ ${isDeleted ? '/dev/null' : `b/${path}`}`)
+  const hunks = buildUnifiedHunks(ops, context)
+  return hunks.length === 0 ? `${header.join('\n')}\n` : `${header.join('\n')}\n${hunks.join('\n')}\n`
+}
+
+/**
+ * Bounded, in-memory snapshot of a workspace's text files.
+ *
+ * Only non-sensitive text files are read into `files` (path → text). Sensitive
+ * and binary files are never read; `otherFiles` keeps only `{ size, mtimeMs,
+ * kind }` metadata so the evidence can still report their paths as changed
+ * without exposing their contents. A text file over the per-file cap, more than
+ * `maxFiles` text files, or more than `maxTotalBytes` of text makes the whole
+ * snapshot unusable (`ok: false` + `reason`/`detail`), which is the caller's cue
+ * to fall back to the file listing. Never throws.
+ */
+export function snapshotWorkspace(cwd, options = {}) {
+  const maxFiles = Number.isInteger(options.maxFiles) && options.maxFiles >= 0
+    ? options.maxFiles
+    : WORKSPACE_SNAPSHOT_MAX_FILES
+  const maxFileBytes = Number.isInteger(options.maxFileBytes) && options.maxFileBytes >= 0
+    ? options.maxFileBytes
+    : WORKSPACE_SNAPSHOT_FILE_MAX_BYTES
+  const maxTotalBytes = Number.isInteger(options.maxTotalBytes) && options.maxTotalBytes >= 0
+    ? options.maxTotalBytes
+    : WORKSPACE_SNAPSHOT_MAX_BYTES
+  const sensitivePaths = Array.isArray(options.sensitivePaths) ? options.sensitivePaths : []
+  const files = new Map()
+  const otherFiles = new Map()
+  let textFiles = 0
+  let totalBytes = 0
+  let failure
+  let exhausted = false
+
+  const fail = (reason, detail) => {
+    if (failure === undefined) failure = { reason, detail }
+    exhausted = true
+  }
+
+  const sniffBinary = (full, size) => {
+    let fd
+    try {
+      fd = openSync(full, 'r')
+      const buffer = Buffer.alloc(Math.min(WORKSPACE_SNAPSHOT_SNIFF_BYTES, Math.max(0, size)))
+      if (buffer.length === 0) return false
+      const bytes = readSync(fd, buffer, 0, buffer.length, 0)
+      return buffer.subarray(0, bytes).includes(0)
+    } catch {
+      return undefined
+    } finally {
+      if (fd !== undefined) {
+        try { closeSync(fd) } catch {}
+      }
+    }
+  }
+
+  const walk = (dir) => {
+    if (exhausted) return
+    let items
+    try {
+      items = readdirSync(dir, { withFileTypes: true })
+    } catch {
+      const rel = relative(cwd, dir).replace(/\\/g, '/')
+      fail('unreadable', `cannot read directory ${rel.length === 0 ? '.' : rel}`)
+      return
+    }
+    items.sort((a, b) => a.name.localeCompare(b.name))
+    for (const item of items) {
+      if (exhausted) return
+      const full = join(dir, item.name)
+      const rel = relative(cwd, full).replace(/\\/g, '/')
+      if (rel.length === 0 || rel.startsWith('..') || isAbsolute(rel)) continue
+      if (UNTRACKED_NOISE_RE.test(rel)) continue
+      if (item.isDirectory()) {
+        walk(full)
+        continue
+      }
+      if (!item.isFile()) continue // symlinks, sockets and other special entries
+      let stats
+      try {
+        stats = statSync(full)
+      } catch {
+        continue // the file vanished between readdir and stat
+      }
+      if (!stats.isFile()) continue
+      const sensitive = isSensitivePath(rel, sensitivePaths)
+      const metadata = {
+        size: stats.size,
+        mtimeMs: stats.mtimeMs,
+        kind: sensitive ? 'sensitive' : 'binary',
+      }
+      if (sensitive || BINARY_FILE_RE.test(rel)) {
+        otherFiles.set(rel, metadata)
+        continue
+      }
+      if (stats.size > maxFileBytes) {
+        // An extensionless large file may still be binary; sniff before deciding
+        // that the textual snapshot exceeded its cap.
+        const binary = sniffBinary(full, stats.size)
+        if (binary === true) {
+          otherFiles.set(rel, metadata)
+          continue
+        }
+        if (binary === undefined) {
+          fail('unreadable', `${rel} could not be read`)
+          return
+        }
+        fail('file-too-large', `${rel} (${stats.size} bytes > ${maxFileBytes})`)
+        return
+      }
+      let buffer
+      try {
+        buffer = readFileSync(full)
+      } catch {
+        fail('unreadable', `${rel} could not be read`)
+        return
+      }
+      if (buffer.subarray(0, WORKSPACE_SNAPSHOT_SNIFF_BYTES).includes(0)) {
+        otherFiles.set(rel, metadata)
+        continue
+      }
+      const bytes = buffer.length
+      textFiles += 1
+      totalBytes += bytes
+      if (textFiles > maxFiles) {
+        fail('too-many-files', `more than ${maxFiles} text files`)
+        return
+      }
+      if (bytes > maxFileBytes) {
+        fail('file-too-large', `${rel} (${bytes} bytes > ${maxFileBytes})`)
+        return
+      }
+      if (totalBytes > maxTotalBytes) {
+        fail('total-size', `more than ${maxTotalBytes} bytes of text`)
+        return
+      }
+      files.set(rel, buffer.toString('utf8'))
+    }
+  }
+
+  try {
+    walk(resolve(cwd))
+  } catch (error) {
+    fail('unreadable', error instanceof Error ? error.message : String(error))
+  }
+  return {
+    ok: failure === undefined,
+    reason: failure?.reason,
+    detail: failure?.detail,
+    files,
+    otherFiles,
+    textFiles,
+    totalBytes,
+    limits: { maxFiles, maxFileBytes, maxTotalBytes },
+  }
+}
+
+/**
+ * Diff two snapshots produced by `snapshotWorkspace`.
+ *
+ * Text files whose contents differ (including added and deleted files) become
+ * git-compatible unified diff chunks in `chunks`. Binary/sensitive files and
+ * files that switched between text and binary are reported by path only in
+ * `changedPaths`/`withheld` (their metadata equality decides "changed", since
+ * their contents are intentionally never kept). `text` is all chunks joined in
+ * sorted path order; it is `''` when no textual change exists.
+ */
+export function diffWorkspaceSnapshots(previous, current) {
+  const previousFiles = previous?.files ?? new Map()
+  const currentFiles = current?.files ?? new Map()
+  const previousOther = previous?.otherFiles ?? new Map()
+  const currentOther = current?.otherFiles ?? new Map()
+  const textPaths = new Set([...previousFiles.keys(), ...currentFiles.keys()])
+  const otherPaths = new Set([...previousOther.keys(), ...currentOther.keys()])
+  const allPaths = [...new Set([...textPaths, ...otherPaths])].sort()
+  const chunks = new Map()
+  const changedPaths = []
+  const withheld = []
+  for (const path of allPaths) {
+    if (textPaths.has(path) && !otherPaths.has(path)) {
+      const before = previousFiles.get(path)
+      const after = currentFiles.get(path)
+      if (before === after) continue
+      const chunk = unifiedDiff(before, after, { path })
+      if (chunk.length === 0) continue
+      chunks.set(path, chunk)
+      changedPaths.push(path)
+      continue
+    }
+    // Binary/sensitive files, or a file that switched between text and binary.
+    // Only metadata is available, so equal size + mtime means unchanged.
+    const before = previousOther.get(path)
+    const after = currentOther.get(path)
+    const unchanged = before !== undefined && after !== undefined
+      && before.size === after.size
+      && before.mtimeMs === after.mtimeMs
+    if (unchanged) continue
+    changedPaths.push(path)
+    withheld.push(path)
+  }
+  const text = allPaths.filter(path => chunks.has(path)).map(path => chunks.get(path)).join('')
+  return { text, chunks, changedPaths, withheld }
+}
+
+/**
+ * Build the review evidence object for a non-Git workspace from its baseline
+ * and current snapshots. Returns `undefined` when nothing changed since the
+ * baseline. Applies the same priority/budget rules as the Git path and splits
+ * accepted chunks into the legacy `chunks` (existing files) and `untracked`
+ * (new files) maps so `diffEvidenceSince` can do incremental re-reviews.
+ *
+ * `options`: `{ charBudget, priority, redactSecrets, sensitivePaths }`.
+ */
+export function buildNonGitEvidence(baseline, current, options = {}) {
+  const comparison = diffWorkspaceSnapshots(baseline, current)
+  if (comparison.changedPaths.length === 0) return undefined
+  const budget = Math.max(2000, (Number.isFinite(options.charBudget) ? options.charBudget : 0) - 4000)
+  const stat = formatDiffStat(comparison.text)
+  const prioritized = prioritizeDiff(comparison.text, budget, options.priority, {
+    redactSecrets: options.redactSecrets !== false,
+    sensitivePaths: options.sensitivePaths,
+  })
+  const chunks = new Map()
+  const untracked = new Map()
+  for (const chunk of comparison.text.split(/^(?=diff --git )/m)) {
+    if (chunk.length === 0) continue
+    const path = diffChunkPath(chunk)
+    if (path.length === 0 || prioritized.omittedPaths.has(path) || prioritized.withheldPaths.has(path)) continue
+    if (baseline?.files?.has(path)) chunks.set(path, chunk)
+    else untracked.set(path, chunk)
+  }
+  const withheld = [...new Set([...prioritized.withheld, ...comparison.withheld])]
+  const sections = [
+    '[repository evidence collected by runtime (non-git directory)]',
+    'Evidence baseline: in-memory workspace snapshot captured at the start of this turn — changes made during this turn are shown as unified diffs.',
+    'Changed files:',
+    comparison.changedPaths.slice(0, 200).map(path => `  ${path}`).join('\n') || '  (none)',
+  ]
+  if (stat !== undefined) {
+    sections.push('', `Diff stat: +${stat.added} -${stat.removed} across ${stat.files} file(s)`, clip(stat.text, 3000))
+  }
+  if (prioritized.diff.trim().length > 0) {
+    sections.push('', '```diff', prioritized.diff.trim(), '```')
+  } else if (comparison.withheld.length > 0) {
+    sections.push('', '(no textual diff: only binary or sensitive paths changed)')
+  }
+  if (comparison.withheld.length > 0) {
+    sections.push(
+      '',
+      `Sensitive or binary paths withheld from content (not included in diff evidence; review their changes manually): ${clip(comparison.withheld.map(path => `${path} (content withheld)`).join(', '), 1500)}`,
+    )
+  }
+  return {
+    text: sections.join('\n'),
+    chunks,
+    untracked,
+    withheld,
+    changedPaths: comparison.changedPaths,
+    diffStat: stat,
+  }
+}
+
+/**
+ * Fallback evidence for a non-Git workspace whose content snapshot is missing
+ * or over budget: the historical `path:bytes:mtimeMs` file list plus a hint to
+ * run `git init`. `options`: `{ detail, touchedPaths }`. `touchedPaths` (from
+ * the turn's tool ledger) becomes `changedPaths` when available; otherwise every
+ * listed path is reported. `diffStat` is always undefined here.
+ */
+export function buildNonGitFallbackEvidence(listed, options = {}) {
+  const files = Array.isArray(listed) ? listed.filter(line => typeof line === 'string') : []
+  const touched = Array.isArray(options.touchedPaths)
+    ? options.touchedPaths.filter(path => typeof path === 'string' && path.length > 0)
+    : []
+  const detail = typeof options.detail === 'string' && options.detail.length > 0 ? ` (${options.detail})` : ''
+  return {
+    text: [
+      '[workspace snapshot collected by runtime (non-git directory)]',
+      `Full content evidence is unavailable${detail}; showing the file list only. 建议 \`git init\` 以获得完整审查 / run \`git init\` for complete review evidence.`,
+      'Files (path:bytes:mtimeMs):',
+      ...files.map(line => `  ${line}`),
+    ].join('\n'),
+    chunks: new Map(),
+    untracked: new Map(),
+    changedPaths: touched.length > 0
+      ? [...new Set(touched)]
+      : files.map(line => line.replace(/:\d+:\d+$/, '')),
+    diffStat: undefined,
+  }
+}
+
 /**
  * Repo-relative paths `git status` reports as changed, tracked or untracked.
  * A rename line lists both names as `old -> new`; the new one is what changed.
@@ -518,6 +1036,12 @@ export function readUntrackedEvidence(cwd, status, charBudget, priority, options
   }
 
   const blocks = new Map()
+  // Total line counts of every untracked text file actually read. The review
+  // policy uses these alongside the tracked diff stat so a tiny tracked edit
+  // plus a large new file is not classified as trivial. Files not present here
+  // (too large, binary, sensitive, over a limit or unreadable) have an unknown
+  // size and make the policy round conservatively standard.
+  const lineCounts = new Map()
   // Skipped because the file itself is too big, not because the budget ran out:
   // reporting both as "omitted" hid a large new file behind a quota message.
   const tooLarge = []
@@ -536,10 +1060,12 @@ export function readUntrackedEvidence(cwd, status, charBudget, priority, options
       continue
     }
     if (buffer.subarray(0, UNTRACKED_SNIFF_BYTES).includes(0)) continue
+    const rawText = buffer.toString('utf8')
+    lineCounts.set(path, rawText.split('\n').length)
     const header = `--- /dev/null\n+++ b/${path}`
     const remaining = charBudget - used
     if (remaining < header.length + 120) break
-    const body = clip(buffer.toString('utf8'), Math.min(UNTRACKED_FILE_MAX_BYTES, remaining - header.length - 1))
+    const body = clip(rawText, Math.min(UNTRACKED_FILE_MAX_BYTES, remaining - header.length - 1))
     const block = `${header}\n${body}`
     blocks.set(path, block)
     used += block.length + 1
@@ -559,6 +1085,7 @@ export function readUntrackedEvidence(cwd, status, charBudget, priority, options
   return {
     text: `${[...blocks.values()].join('\n')}${notes.length === 0 ? '' : `${blocks.size === 0 ? '' : '\n'}${notes.join('\n')}`}`,
     blocks,
+    lineCounts,
     tooLarge,
     withheld: sensitive,
   }

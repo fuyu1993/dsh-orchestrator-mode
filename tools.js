@@ -2,6 +2,8 @@
  * Orchestrator mode — tool registrations extracted from index.js.
  */
 
+import { parsePlanSteps } from './review-quality.js'
+
 export function registerPlanningTools(runtime) {
   const { ADVANCED_BOUNDS, ORCHESTRATOR_DECIDE_PROMPT, ORCHESTRATOR_PLAN_PROMPT, appendSessionOrchestrationEntry, clip, ctx, effectiveFor, extractConversationDigest, fallbackFor, formatCallUsage, limitsFor, noteLines, objectSchema, outputMaxChars, patchSessionOrchestration, resolveContextBudget, runOrchestrator, selectionForKind, stateOf, text, usageLine } = runtime
 
@@ -38,6 +40,13 @@ export function registerPlanningTools(runtime) {
           unavailable: { type: 'boolean' },
           interrupted: { type: 'boolean' },
           note: { type: 'string' },
+          planSteps: {
+            type: 'array',
+            items: objectSchema({
+              id: { type: 'string' },
+              text: { type: 'string' },
+            }),
+          },
         }, ['plan', 'provider', 'model']),
         render: (_args, value) => text([
           `Orchestrator Plan · ${value.provider} / ${value.model}`,
@@ -74,6 +83,7 @@ export function registerPlanningTools(runtime) {
           '',
           '[planning request from Executor]',
           ...(cwd === undefined ? [] : [`Working directory: ${cwd}`]),
+          'Output requirement: number the Execution Plan steps as `S1. …`, `S2. …` — one step per line — so the runtime can compare them with the checklist during review.',
           ...(args.summary ? [`Executor discovery summary:\n${clip(args.summary, 6000)}`] : []),
           ...(Array.isArray(args.relevantFiles) && args.relevantFiles.length > 0
             ? [`Relevant files:\n${args.relevantFiles.slice(0, 40).map(f => `- ${f}`).join('\n')}`]
@@ -134,6 +144,10 @@ export function registerPlanningTools(runtime) {
   
         const plan = clip(res.text || '(empty plan returned)', outputMaxChars)
         state.plan = clip(plan, 4000)
+        // Optional v0.8.1 structure. Unstructured plans stay valid: the parse
+        // returns [] and the raw plan text is still what the user/panel sees.
+        const planSteps = parsePlanSteps(plan)
+        state.planSteps = planSteps
         state.errorStreak = 0
         patchSessionOrchestration(rootId, {
           ...(typeof res.text !== 'string' || res.text.trim().length === 0
@@ -144,6 +158,7 @@ export function registerPlanningTools(runtime) {
                   at: Date.now(),
                   provider: usedSelection.provider,
                   model: usedSelection.model,
+                  steps: planSteps,
                 },
               }),
           reviewGate: state.reviewGate,
@@ -158,6 +173,7 @@ export function registerPlanningTools(runtime) {
         const spend = usageLine(state.usage)
         return {
           plan,
+          planSteps,
           provider: usedSelection.provider,
           model: usedSelection.model,
           ...(usage === undefined ? {} : { usage }),
@@ -666,4 +682,3 @@ export function registerCatalogueTools(runtime) {
       },
     })
 }
-

@@ -20,6 +20,7 @@ import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'no
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
+import { normalizeReviewPolicy } from './review-policy.js'
 
 export const DEFAULT_REQUIRE_REVIEW = true
 export const DEFAULT_AUTO_STALL_INTERVENTION = true
@@ -114,6 +115,14 @@ export function normalizeAdvanced(raw) {
   if (raw.incrementalReview !== undefined) {
     if (raw.incrementalReview === null) out.incrementalReview = null
     else if (typeof raw.incrementalReview === 'boolean') out.incrementalReview = raw.incrementalReview
+  }
+  if (raw.reviewPolicy !== undefined) {
+    if (raw.reviewPolicy === null) out.reviewPolicy = null
+    else if (raw.reviewPolicy === false) out.reviewPolicy = false
+    else {
+      const policy = normalizeReviewPolicy(raw.reviewPolicy)
+      if (policy !== undefined) out.reviewPolicy = policy
+    }
   }
   return out
 }

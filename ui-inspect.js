@@ -6,6 +6,7 @@
  */
 
 import { cacheHitRate, totalInputTokens } from './state.js'
+import { normalizePlanChecks, parsePlanSteps } from './review-quality.js'
 
 const MAX_BODY = 16 * 1024
 
@@ -232,6 +233,7 @@ export const ORCH_PLAN_MAX_CHARS = 8000
 export const ORCH_DECISION_MAX_CHARS = 600
 export const ORCH_DECISION_LIMIT = 4
 export const ORCH_FINDING_LIMIT = 6
+export const ORCH_PLAN_CHECK_LIMIT = 20
 export const ORCH_REVIEW_HISTORY_LIMIT = 5
 export const ORCH_BRIEF_MAX_CHARS = 120
 export const ORCH_TODO_MAX_ITEMS = 60
@@ -368,8 +370,10 @@ export function latestPlanFromEvents(events) {
   const text = extractPlanText(found.text)
   if (text.length === 0) return undefined
   const header = /^Orchestrator Plan · ([^/]+?) \/ (.+)$/.exec(found.text)
+  const steps = parsePlanSteps(text)
   return {
     text,
+    ...(steps.length === 0 ? {} : { steps }),
     ...(typeof found.event.time === 'number' ? { at: found.event.time } : {}),
     ...(header === null
       ? {}
@@ -383,7 +387,7 @@ export function reviewSummaryFromText(text) {
   for (const line of lines.slice(1)) {
     const trimmed = line.trim()
     if (trimmed.length === 0) continue
-    if (/^(findings:|usage:|requirement checks:|orchestrator so far:|note:)/i.test(trimmed)) break
+    if (/^(findings:|resolved findings:|plan checks:|executor disputes:|usage:|requirement checks:|orchestrator so far:|note:)/i.test(trimmed)) break
     summary.push(trimmed)
     if (summary.length >= 4) break
   }
@@ -403,6 +407,9 @@ export function findingsFromReviewText(text) {
     const match = /^\s*-\s*\[(blocker|major|minor|nit)\]\s*(.+)$/i.exec(line)
     if (match === null) {
       if (line.trim().length === 0) continue
+      // Per-finding detail lines (anchor reason, downgrade note, upheld
+      // dispute) are indented and must not end the whole findings section.
+      if (/^\s*↳/.test(line)) continue
       break
     }
     const detail = match[2].trim()
@@ -415,6 +422,49 @@ export function findingsFromReviewText(text) {
     if (findings.length >= ORCH_FINDING_LIMIT) break
   }
   return findings
+}
+
+/** Resolved/withdrawn findings rendered by the runtime (`- [resolved] …`). */
+export function resolvedFindingsFromReviewText(text) {
+  const findings = []
+  const lines = String(text ?? '').split('\n')
+  const start = lines.findIndex(line => /^\s*resolved findings:\s*$/i.test(line))
+  if (start < 0) return findings
+  for (const line of lines.slice(start + 1)) {
+    const match = /^\s*-\s*\[(resolved|withdrawn)\]\s*(.+)$/i.exec(line)
+    if (match === null) {
+      if (line.trim().length === 0) continue
+      if (/^\s*↳/.test(line)) continue
+      break
+    }
+    const problem = oneLine(match[2], 220)
+    if (problem.length === 0) continue
+    findings.push({ severity: 'major', problem, status: match[1].toLowerCase() })
+    if (findings.length >= ORCH_FINDING_LIMIT) break
+  }
+  return findings
+}
+
+/** `Plan checks:` lines rendered by the runtime (`- S1: done — note`). */
+export function planChecksFromReviewText(text) {
+  const checks = []
+  const lines = String(text ?? '').split('\n')
+  const start = lines.findIndex(line => /^\s*plan checks:\s*$/i.test(line))
+  if (start < 0) return checks
+  for (const line of lines.slice(start + 1)) {
+    const match = /^\s*-\s*(.+?):\s*(done|skipped|deviated)(?:\s+—\s+(.+))?$/i.exec(line)
+    if (match === null) {
+      if (line.trim().length === 0) continue
+      break
+    }
+    checks.push({
+      step: match[1].trim(),
+      status: match[2].toLowerCase(),
+      ...(typeof match[3] === 'string' && match[3].trim().length > 0 ? { note: oneLine(match[3], 300) } : {}),
+    })
+    if (checks.length >= ORCH_PLAN_CHECK_LIMIT) break
+  }
+  return checks
 }
 
 export function latestReviewFromEvents(events) {
@@ -472,9 +522,12 @@ export function reviewEntryFromText(text, at) {
         : 'unknown'
   const summary = reviewSummaryFromText(text)
   const findings = findingsFromReviewText(text)
+  const resolvedFindings = resolvedFindingsFromReviewText(text)
+  const planChecks = planChecksFromReviewText(text)
   const requirements = requirementsFromReviewText(text)
   const header = text.split('\n', 1)[0] ?? ''
   const roundMatch = /·\s*round\s+(\d+)/i.exec(header)
+  const tierMatch = /·\s*(trivial · (?:light|skip)|standard|high-risk)\s*$/i.exec(header)
   const usageMatch = /usage:\s*(\d+)\s+in\s*\/\s*(\d+)\s*out(?:\s*\((\d+)%\s*cached)?/i.exec(text)
   const cacheHitRate = usageMatch !== null && usageMatch[3] !== undefined
     ? Math.min(100, Number(usageMatch[3]))
@@ -483,8 +536,11 @@ export function reviewEntryFromText(text, at) {
     verdict,
     ...(summary.length === 0 ? {} : { summary }),
     ...(findings.length === 0 ? {} : { findings }),
+    ...(resolvedFindings.length === 0 ? {} : { resolvedFindings }),
+    ...(planChecks.length === 0 ? {} : { planChecks }),
     ...(requirements === undefined ? {} : { requirements }),
     ...(roundMatch === null ? {} : { round: Number(roundMatch[1]) }),
+    ...(tierMatch === null ? {} : { reviewTier: tierMatch[1].toLowerCase() }),
     ...(cacheHitRate === undefined ? {} : { cacheHitRate }),
     ...(typeof at === 'number' ? { at } : {}),
   }
@@ -908,14 +964,21 @@ export function reviewForSession(record, tailEvents, getFacts) {
     : undefined
   if (recorded !== undefined) {
     const findings = normalizeRecordedFindings(recorded.findings)
+    const resolvedFindings = normalizeRecordedFindings(recorded.resolvedFindings)
+    const planChecks = normalizeRecordedPlanChecks(recorded.planChecks)
     return {
       verdict: recorded.verdict,
       ...(typeof recorded.summary === 'string' && recorded.summary.length > 0 ? { summary: recorded.summary } : {}),
       ...(findings.length === 0 ? {} : { findings }),
+      ...(resolvedFindings.length === 0 ? {} : { resolvedFindings }),
+      ...(planChecks.length === 0 ? {} : { planChecks }),
       ...(normalizeRecordedRequirements(recorded.requirements) === undefined
         ? {}
         : { requirements: normalizeRecordedRequirements(recorded.requirements) }),
       ...(typeof recorded.round === 'number' ? { round: recorded.round } : {}),
+      ...(typeof recorded.reviewTier === 'string' && recorded.reviewTier.length > 0
+        ? { reviewTier: recorded.reviewTier }
+        : {}),
       ...(typeof recorded.cacheHitRate === 'number' ? { cacheHitRate: recorded.cacheHitRate } : {}),
       ...(typeof recorded.at === 'number' ? { at: recorded.at } : {}),
       ...(recorded.fallback === undefined || recorded.fallback === null
@@ -941,13 +1004,20 @@ export function reviewHistoryForSession(record, tailEvents, getFacts) {
     return recorded.slice(-ORCH_REVIEW_HISTORY_LIMIT).map((entry) => {
       if (entry === null || typeof entry !== 'object') return undefined
       const findings = normalizeRecordedFindings(entry.findings)
+      const resolvedFindings = normalizeRecordedFindings(entry.resolvedFindings)
+      const planChecks = normalizeRecordedPlanChecks(entry.planChecks)
       const requirements = normalizeRecordedRequirements(entry.requirements)
       return {
         verdict: entry.verdict,
         ...(typeof entry.summary === 'string' && entry.summary.length > 0 ? { summary: entry.summary } : {}),
         ...(findings.length === 0 ? {} : { findings }),
+        ...(resolvedFindings.length === 0 ? {} : { resolvedFindings }),
+        ...(planChecks.length === 0 ? {} : { planChecks }),
         ...(requirements === undefined ? {} : { requirements }),
         ...(typeof entry.round === 'number' ? { round: entry.round } : {}),
+        ...(typeof entry.reviewTier === 'string' && entry.reviewTier.length > 0
+          ? { reviewTier: entry.reviewTier }
+          : {}),
         ...(typeof entry.cacheHitRate === 'number' ? { cacheHitRate: entry.cacheHitRate } : {}),
         ...(typeof entry.at === 'number' ? { at: entry.at } : {}),
         ...(entry.fallback === undefined || entry.fallback === null
@@ -1021,15 +1091,56 @@ export function normalizeRecordedFindings(raw) {
     if (item === null || typeof item !== 'object') continue
     const problem = typeof item.problem === 'string' ? oneLine(item.problem, 220) : ''
     if (problem.length === 0) continue
-    findings.push({
+    const finding = {
       severity: typeof item.severity === 'string' && item.severity.length > 0 ? item.severity : 'major',
       ...(typeof item.file === 'string' && item.file.length > 0 ? { file: item.file } : {}),
       ...(typeof item.line === 'number' ? { line: item.line } : {}),
       problem,
       ...(typeof item.fix === 'string' && item.fix.length > 0 ? { fix: oneLine(item.fix, 220) } : {}),
-    })
+      ...(typeof item.id === 'string' && item.id.length > 0 ? { id: item.id } : {}),
+      ...(['new', 'persisting', 'resolved', 'withdrawn'].includes(item.status) ? { status: item.status } : {}),
+      ...(typeof item.roundsOpen === 'number' && Number.isFinite(item.roundsOpen) && item.roundsOpen > 0
+        ? { roundsOpen: Math.floor(item.roundsOpen) }
+        : {}),
+      ...(typeof item.anchored === 'boolean' ? { anchored: item.anchored } : {}),
+      ...(typeof item.anchorReason === 'string' && item.anchorReason.length > 0
+        ? { anchorReason: oneLine(item.anchorReason, 240) }
+        : {}),
+      ...(typeof item.unanchoredRounds === 'number' && Number.isFinite(item.unanchoredRounds) && item.unanchoredRounds > 0
+        ? { unanchoredRounds: Math.floor(item.unanchoredRounds) }
+        : {}),
+      ...(typeof item.downgradedFrom === 'string' && item.downgradedFrom.length > 0
+        ? { downgradedFrom: item.downgradedFrom }
+        : {}),
+      ...(typeof item.downgradeNote === 'string' && item.downgradeNote.length > 0
+        ? { downgradeNote: oneLine(item.downgradeNote, 300) }
+        : {}),
+      ...(typeof item.resolvedRound === 'number' && Number.isFinite(item.resolvedRound)
+        ? { resolvedRound: Math.floor(item.resolvedRound) }
+        : {}),
+    }
+    if (item.dispute !== null && typeof item.dispute === 'object') {
+      const status = item.dispute.status === 'withdrawn' ? 'withdrawn' : item.dispute.status === 'upheld' ? 'upheld' : undefined
+      if (status !== undefined) {
+        finding.dispute = {
+          status,
+          ...(typeof item.dispute.reason === 'string' && item.dispute.reason.length > 0
+            ? { reason: oneLine(item.dispute.reason, 200) }
+            : {}),
+          ...(typeof item.dispute.note === 'string' && item.dispute.note.length > 0
+            ? { note: oneLine(item.dispute.note, 200) }
+            : {}),
+        }
+      }
+    }
+    findings.push(finding)
   }
   return findings
+}
+
+/** Compact plan-vs-checklist verdicts stored with a review record. */
+export function normalizeRecordedPlanChecks(raw) {
+  return normalizePlanChecks(raw).slice(0, ORCH_PLAN_CHECK_LIMIT)
 }
 
 /** Gate state for the panel: the runtime record wins, then the last verdict. */

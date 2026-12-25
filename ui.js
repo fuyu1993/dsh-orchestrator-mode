@@ -57,6 +57,7 @@ import {
   buildSeats,
   readJson,
 } from './ui-inspect.js'
+import { normalizeReviewPolicy } from './review-policy.js'
 
 export const name = 'orchestrator-mode-api'
 export const inject = ['webServer']
@@ -390,7 +391,7 @@ export function apply(ctx) {
           }
           for (const [key, value] of Object.entries(body.advanced)) {
             const bounds = ADVANCED_BOUNDS[key]
-            if (bounds === undefined && key !== 'reviewThread' && key !== 'incrementalReview') {
+            if (bounds === undefined && key !== 'reviewThread' && key !== 'incrementalReview' && key !== 'reviewPolicy') {
               return json(res, 400, { error: `unknown advanced key ${key}` })
             }
             if (value === null) continue
@@ -413,6 +414,11 @@ export function apply(ctx) {
               if (typeof value !== 'boolean') {
                 return json(res, 400, { error: 'advanced.incrementalReview must be a boolean' })
               }
+            }
+            if (key === 'reviewPolicy' && value !== false && normalizeReviewPolicy(value) === undefined) {
+              return json(res, 400, {
+                error: 'advanced.reviewPolicy must be false or an object with valid trivial/docsPaths/trivialLines/riskPaths fields',
+              })
             }
           }
         }

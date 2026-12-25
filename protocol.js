@@ -116,6 +116,7 @@ export const DEFAULT_PLUGIN_CONFIG = Object.freeze({
   incrementalReview: true,
   redactSecrets: true,
   sensitivePaths: undefined,
+  reviewPolicy: undefined,
 })
 
 export const SCREENSHOT_MEDIA_TYPES = new Map([
@@ -366,6 +367,8 @@ export function syncReviewTurn(state, marker, rootId) {
   state.reviewEvidence = undefined
   state.reviewThread = undefined
   state.reviewEpoch = 0
+  state.disputedIds = new Set()
+  state.reviewQualityTurn = undefined
   state.threadCacheIneffective = false
   state.reviewRouteKey = undefined
   state.reviewReqSig = undefined

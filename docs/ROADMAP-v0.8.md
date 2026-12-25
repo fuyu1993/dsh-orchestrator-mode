@@ -5,7 +5,7 @@
 > 涵盖模块：`index.js`、`client.js`、`ui.js`、`state.js`、`evidence.js`、`review-verdict.js`、`model-catalogue.js`、`cordis.patch.yml`、`.github/workflows/*`、`docs/*`  
 > 前序已完成清单：[OPTIMIZATION.md](./OPTIMIZATION.md)（13 项）、[ROADMAP-v0.6.md](./ROADMAP-v0.6.md)（18 项）、[ROADMAP-v0.7.md](./ROADMAP-v0.7.md)（20 项）
 
-`v0.7.1` 之后，「规划 · 决策 · 审查」主链路、质量闸门、增量复核、缓存、主备降级与搭配预设都已落地。DSH 已升级到 **0.4.\***（当前安装 `0.4.0-alpha.1`）；`v0.7.2` 已完成 DSH 0.4.* 兼容适配（C1–C4 已发布），`v0.8.0` 已完成安全加固与工程地基（1–5 已发布）；后续继续围绕四个方向推进：
+`v0.7.1` 之后，「规划 · 决策 · 审查」主链路、质量闸门、增量复核、缓存、主备降级与搭配预设都已落地。DSH 已升级到 **0.4.\***（当前安装 `0.4.0-alpha.1`）；`v0.7.2` 已完成 DSH 0.4.* 兼容适配（C1–C4 已发布），`v0.8.0` 已完成安全加固与工程地基（1–5 已发布），`v0.8.1` 已完成审查质量增强（6–10 已完成，待发布）；后续继续围绕四个方向推进：
 
 1. **安全与工程地基**：送审证据目前没有敏感信息防护；CI 只跑 Ubuntu；`client.js`（约 167 KB）和 `index.js`（约 142 KB）两个单文件过大；用户文档已经和发布版本脱节。
 2. **审查质量**：finding 没有跨轮追踪，也不校验是否指向真实代码；执行器遇到误报只能靠人工点「本次放行」；非 Git 目录只送文件清单，看不到内容。
@@ -22,7 +22,7 @@
 | --- | --- | --- | --- | --- |
 | 1 | `v0.7.2` | 兼容批次 · 适配 DSH 0.4.* | C1–C4 | `[x]` 已发布 |
 | 2 | `v0.8.0` | 第一批 · P0 安全加固与工程地基 | 1–5 | `[x]` 已发布 |
-| 3 | `v0.8.1` | 第二批 · P1 审查质量增强 | 6–10 | `[ ]` 计划中 |
+| 3 | `v0.8.1` | 第二批 · P1 审查质量增强 | 6–10 | `[x]` 已完成（待发布） |
 | 4 | `v0.9.0` | 第三批 · P1/P2 成本可视与预算控制 | 11–14 | `[ ]` 计划中 |
 | 5 | `v0.9.1` | 第四批 · P2 协同与扩展能力 | 15–19 | `[ ]` 计划中 |
 | 6 | `v1.0.0` | 第五批 · 稳定化与正式版 | 20–22 | `[ ]` 计划中 |
@@ -194,7 +194,7 @@ flowchart LR
 
 ## 第二批（`v0.8.1`）· P1 审查质量增强
 
-### 6. [ ] Finding 跨轮追踪与证据锚定
+### 6. [x] Finding 跨轮追踪与证据锚定
 
 - **位置**：`review-verdict.js`（`parseReviewVerdict`）、`index.js`（`state.lastFindings`、`orchestrator_review`）、`client.js`（`FindingRow`、审查轨迹）
 - **现状问题**：
@@ -206,7 +206,7 @@ flowchart LR
   3. 面板 finding 行显示 `新增` / `未解决 ×2` / `已解决` 徽标；审查轨迹 tooltip 显示每轮已解决数。
 - **验收标准**：同一问题连续两轮出现时显示「未解决 ×2」；修复后下一轮列入「已解决」；指向不存在文件的 `major` 在第二轮被降级，工具结果里能看到原因。
 
-### 7. [ ] 执行器申诉通道（`disputes`）
+### 7. [x] 执行器申诉通道（`disputes`）
 
 - **位置**：`index.js`（`orchestrator_review` 参数 Schema 与执行路径）、`review-verdict.js`、`client.js`
 - **现状问题**：
@@ -217,7 +217,7 @@ flowchart LR
   3. 防滥用：同一 `findingId` 只能申诉一次；被维持的申诉在面板上标红，并计入第 13 项的指标。
 - **验收标准**：审查者撤回唯一一条 `major` 后，闸门转为 `passed`，不需要人工放行；对同一 finding 第二次申诉会被拒绝并给出提示。
 
-### 8. [ ] 按风险分级的审查策略（`reviewPolicy`）
+### 8. [x] 按风险分级的审查策略（`reviewPolicy`）
 
 - **位置**：`index.js`（`agent/turn-stopping`、`orchestrator_review`、`selectionForKind`）、`state.js`、`ui.js`（`/select` 校验）、`client.js`（高级设置）
 - **现状问题**：
@@ -229,7 +229,7 @@ flowchart LR
   2. 工具结果和面板审查条目标注本轮使用的档位（`trivial · light` / `standard` / `high-risk`）。
 - **验收标准**：只改 `docs/x.md` 时，默认配置下审查以低强度完成；改 `db/migrations/001.sql` 时，实际传入 `prepareCall` 的推理强度为高档，且送审的是完整 diff。
 
-### 9. [ ] 非 Git 工作区内容级证据
+### 9. [x] 非 Git 工作区内容级证据
 
 - **位置**：`index.js`（`collectRepositoryEvidence` 非 Git 分支、`snapshotNonGitTree`、`workspaceFingerprint`）、`evidence.js`
 - **现状问题**：
@@ -240,7 +240,7 @@ flowchart LR
   3. 超出快照上限时退回现在的文件清单，并提示「建议 `git init` 以获得完整审查」。
 - **验收标准**：在非 Git 临时目录中修改一个已有文件并新建一个文件，送审文本包含两者的 unified diff；文件超过上限时退回文件清单，审查不中断。
 
-### 10. [ ] 计划步骤结构化与计划偏离核对（`planChecks`）
+### 10. [x] 计划步骤结构化与计划偏离核对（`planChecks`）
 
 - **位置**：`index.js`（`orchestrator_plan` 提示与结果解析、`orchestrator_review` 证据组装）、`review-verdict.js`、`client.js`（计划区块）
 - **现状问题**：

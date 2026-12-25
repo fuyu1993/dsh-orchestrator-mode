@@ -8,6 +8,13 @@
  * @module dsh-orchestrator-mode/review-verdict
  */
 
+import {
+  findingIdOf,
+  normalizeDisputeDecisions,
+  normalizeFindingStatuses,
+  normalizePlanChecks,
+} from './review-quality.js'
+
 export const ORCHESTRATOR_SYSTEM_PREFIX = `You are the Orchestrator model in a dual-model coding architecture.
 Your partner is a faster, lower-cost Executor model that holds all filesystem, search, build, and test tools; you have no tools and act solely on the user requirements and evidence provided.
 
@@ -27,6 +34,10 @@ Evaluate STRICTLY against the user's requirements (not extra features you wish e
   - "minor": small non-blocking imperfection, slight edge-case gap not central to the request.
   - "nit": style/naming preference only.
 - On re-reviews (whether in a multi-turn review thread or with a previous findings list), verify whether each earlier finding was actually resolved in the updated diff/evidence.
+- Earlier unresolved findings are listed with stable ids as \`[id: f_…]\`. For EVERY listed id, return one \`findingStatuses\` entry: "resolved" when the updated evidence fixes it, "persisting" when the problem still applies. Put only still-unresolved findings in \`findings\` (keep the same severity and problem wording so the id stays stable); resolved findings belong in \`findingStatuses\` only.
+- If \`[executor disputes]\` are present, judge each against the code evidence and return one \`disputeDecisions\` entry per disputed id: "withdrawn" only when the finding is wrong, unsupported by the evidence, or out of scope; otherwise "upheld". Add a short \`note\` justifying the decision.
+- Anchor every finding that cites a file/line to this round's evidence. A file outside the evidence or a line beyond the real end of the file is not anchored; the runtime records that, and an unanchored major found in two consecutive rounds is downgraded.
+- When \`[plan vs. checklist]\` is present, return \`planChecks\` for the planned steps (S1, S2, …): "done", "skipped", or "deviated" with an optional note. A skipped/deviated step is advisory unless a matching requirementChecks entry is "missing".
 - Every requirementChecks item must quote one concrete requirement. For "satisfied" items keep \`evidence\` to a single short sentence (cite the file or check, not the whole diff); spend the detail only on "partial" and "missing" items.
 - Set verdict to:
   - "fail" if ANY blocker or major finding exists (or a required check failed / was skipped).
@@ -42,8 +53,19 @@ Return ONLY valid JSON matching this exact schema (no markdown commentary outsid
   ],
   "findings": [
     { "severity": "blocker" | "major" | "minor" | "nit", "file": "optional/path", "line": 1, "problem": "concise issue", "fix": "concrete action to resolve" }
+  ],
+  "findingStatuses": [
+    { "id": "f_…", "status": "resolved" | "persisting" }
+  ],
+  "disputeDecisions": [
+    { "id": "f_…", "decision": "upheld" | "withdrawn", "note": "optional short justification" }
+  ],
+  "planChecks": [
+    { "step": "S1", "status": "done" | "skipped" | "deviated", "note": "optional" }
   ]
-}`
+}
+
+\`findingStatuses\` is required whenever earlier finding ids are listed (one entry per id). \`disputeDecisions\` and \`planChecks\` are optional when there is nothing to decide; omit them or return [].`
 
 export const ORCHESTRATOR_REVIEW_REPAIR_PROMPT = `You convert a draft code-review response into its required JSON form.
 Reply with ONLY one valid JSON object — no prose, no markdown fences.
@@ -57,10 +79,19 @@ Schema:
   ],
   "findings": [
     { "severity": "blocker" | "major" | "minor" | "nit", "file": "optional/path", "line": 1, "problem": "concise issue", "fix": "concrete action" }
+  ],
+  "findingStatuses": [
+    { "id": "f_…", "status": "resolved" | "persisting" }
+  ],
+  "disputeDecisions": [
+    { "id": "f_…", "decision": "upheld" | "withdrawn", "note": "optional" }
+  ],
+  "planChecks": [
+    { "step": "S1", "status": "done" | "skipped" | "deviated", "note": "optional" }
   ]
 }
 
-Preserve the draft's meaning exactly: do not invent findings, do not add praise, and keep every severity the draft already stated.
+Preserve the draft's meaning exactly: do not invent findings, statuses, dispute decisions or plan checks, do not add praise, and keep every severity the draft already stated.
 If the draft is truncated mid-object, close it with the findings it already contains.`
 
 function clip(value, limit) {
@@ -137,6 +168,20 @@ export function parseReviewVerdict(rawText) {
         }))
     : []
 
+  // Optional v0.8.1 fields. `findingStatuses` presence (even []) is meaningful:
+  // it switches on cross-round carry-forward, where a previous id without an
+  // entry defaults to "persisting". Old replies without the field keep the old
+  // behaviour and simply drop unlisted earlier findings.
+  const findingStatuses = parsed.findingStatuses === undefined
+    ? undefined
+    : normalizeFindingStatuses(parsed.findingStatuses)
+  const disputeDecisions = parsed.disputeDecisions === undefined
+    ? undefined
+    : normalizeDisputeDecisions(parsed.disputeDecisions)
+  const planChecks = parsed.planChecks === undefined
+    ? undefined
+    : normalizePlanChecks(parsed.planChecks)
+
   const hasSevere = findings.some(f => f.severity === 'blocker' || f.severity === 'major')
   // A requirement the model itself marked as missing must lock the gate even if
   // it forgot to put the corresponding blocker/major finding in `findings`.
@@ -158,6 +203,7 @@ export function parseReviewVerdict(rawText) {
     if (hasMissing) {
       findings.unshift({
         severity: 'major',
+        synthetic: true,
         problem: `Required check missing: ${missingChecks
           .slice(0, 3)
           .map(item => item.requirement.length > 0 ? item.requirement : '(unnamed requirement)')
@@ -167,18 +213,27 @@ export function parseReviewVerdict(rawText) {
     } else {
       findings.unshift({
         severity: 'major',
+        synthetic: true,
         problem: String(parsed.summary ?? 'Orchestrator review failed without listing a specific finding.').trim(),
         fix: 'Address the review summary feedback and run orchestrator_review again.',
       })
     }
   }
 
+  for (const finding of findings) {
+    if (typeof finding.id !== 'string' || finding.id.length === 0) finding.id = findingIdOf(finding)
+  }
+
   return {
     ok: true,
     verdict,
+    rawVerdict,
     summary: String(parsed.summary ?? '').trim() || (verdict === 'fail' ? 'Review failed.' : 'Review passed.'),
     requirementChecks,
     findings,
+    ...(findingStatuses === undefined ? {} : { findingStatuses }),
+    ...(disputeDecisions === undefined ? {} : { disputeDecisions }),
+    ...(planChecks === undefined ? {} : { planChecks }),
   }
 }
 

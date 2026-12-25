@@ -29,6 +29,11 @@
 - **用量里直接显示缓存**：`orchestrator_plan` / `decide` / `review` 的工具结果会显示本次调用 `N in / M out (P% cached)`。
 - **按需补上下文**：`orchestrator_review` 新增 `fullDiff: true`（本轮强制发送完整 diff）与 `contextFiles: ["path", "path:2-40"]`（只读、带行号的摘录，独立 8000 字预算，仓库外/二进制/忽略目录会被拒绝并注明），让没有文件系统工具的审查者也能核对跨文件约定。
 - **送审前脱敏**：`redactSecrets` 默认开启，`.env*`、私钥、凭据文件等敏感路径在 diff、未跟踪文件和 `contextFiles` 三条路径上统一拒读并标注 `(sensitive path, withheld)`；常见 API Key、Token、私钥块和引号内的密钥赋值会替换成 `«redacted:<kind>»`，证据头部与工具结果会注明「已脱敏 N 处」。`sensitivePaths` 可追加 glob；设为 `redactSecrets: false` 可回到 0.7.1 行为。
+- **Finding 跨轮追踪与证据锚定**：每条 finding 带稳定 `id`，复核时可标为 `new` / `persisting` / `resolved`（面板显示「新增」「未解决 ×N」「已解决」「已撤回」）。`file` 不在本轮证据或 `line` 超出文件行数的 finding 记为 `anchored: false`；连续两轮未锚定的 `major` 自动降为 `minor` 并注明原因，`blocker` 只提示不降级。
+- **执行器申诉通道**：`orchestrator_review` 可选 `disputes: [{ findingId, reason, evidence? }]`（最多 5 条）；审查者逐条裁决 `withdrawn`（撤回，不再锁闸门）或 `upheld`（维持，面板标红并计入后续指标）。同一 finding 只能申诉一次，参数在调用模型前严格校验。
+- **按风险分级的审查策略（`reviewPolicy`）**：仅文档或微小改动默认走低推理强度（`trivial: 'skip'` 可直接跳过且不消耗调用）；命中 migrations / auth / workflows / `*.sql` / `Dockerfile` 等高危路径时强制高推理强度、完整 diff，并把 `diffMaxChars` 预算提高 50%。工具结果、面板与历史记录都会标注 `trivial · light` / `standard` / `high-risk`；有未解决 finding 时不会因跳过策略而放行。
+- **非 Git 工作区内容级证据**：回合开始时在内存里做轻量基线快照（最多 400 个文件、单文件 64 KB、总量 4 MB，敏感路径只留元数据不读内容），送审时用零依赖的 Myers 行级 diff 生成 unified diff；超限或缺少基线时退回文件清单并建议 `git init`，审查不中断。
+- **计划步骤结构化与偏离核对**：`orchestrator_plan` 的编号步骤解析为 `planSteps`，审查提示追加 `[plan vs. checklist]`（计划步骤、最新 todo、本轮编辑文件），审查 JSON 可返回 `planChecks: [{ step, status: done|skipped|deviated, note }]`；面板计划区逐步显示 `✓` / `⤼ 偏离` / `– 跳过`，旧格式计划仍照常显示。
 - **截图真的能「看」**：`orchestrator_review` 的 `screenshots` 会把工作区内的 PNG / JPEG / WebP / GIF 经 DSH 附件服务转为**真实图片附件**交给 Orchestrator；模型不支持图像或宿主缺少附件服务时自动退化为路径说明，绝不阻断审查。
 - **连续报错自动介入**：同一任务连续 2 次工具失败时，`agent/pre-step` 会触发 Orchestrator 轻量诊断（无异常输出 `NO_CONCERNS` 静默放行，有偏航则给出具体排查指令）。
 - **只读命令不误判脏状态**：Shell 工具通过 Git 仓库指纹（`status` + `HEAD` + 脏文件内容，不再跑全量 `git diff`）比对前后变更，`ls` / `git status` / 跑单测不会误触发交付审查；已存在的未跟踪文件被改写也能识别。
@@ -79,6 +84,7 @@
 | `incrementalReview` | `true` | 复核时只发送自上次审查以来变化的文件；`false` 则每轮发送完整 diff |
 | `redactSecrets` | `true` | 送审前拒读敏感路径并把常见密钥替换为 `«redacted:<kind>»`；设为 `false` 恢复 0.7.1 行为 |
 | `sensitivePaths` | 未设置 | 追加的敏感路径 glob 列表（如 `["**/*.vault"]`），与内置规则一起生效 |
+| `reviewPolicy` | 未设置 | 按风险分级审查（未设置时使用默认：`trivial: 'light'`、`trivialLines: 10`、`docsPaths: ['**/*.md', 'docs/**']`、`riskPaths: ['**/migrations/**', '**/auth/**', '.github/workflows/**', '**/*.sql', 'Dockerfile']`）；`trivial: 'skip'` 可让仅文档/微小改动直接放行，命中 `riskPaths` 时强制高推理强度、fullDiff 并把 diff 预算提高 50%；设为 `false` 可关闭分级策略（始终按标准强度审查） |
 
 设置弹窗顶部还提供 **双模型搭配预设**：把当前 Orchestrator + 执行器 + 阶段强度存为命名预设，一键应用到当前对话（只影响这一段对话），或删除预设；`/orchestrator` 命令同样能搜索并应用已保存的搭配。对话框底部折叠的 **高级设置** 可直接调整审查节奏与预算（逐项边界校验，越界由宿主以 `400` 拒绝），保存后下一轮即生效，无需改 YAML 重启。
 

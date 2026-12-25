@@ -175,7 +175,17 @@
         lines.push('(no review yet)')
       } else {
         lines.push(`Verdict: ${String(review.verdict ?? 'unknown').toUpperCase()}`)
+        if (typeof review.reviewTier === 'string' && review.reviewTier.length > 0) {
+          lines.push(`Review tier: ${review.reviewTier}`)
+        }
         if (typeof review.summary === 'string' && review.summary.length > 0) lines.push(review.summary)
+        const planChecks = Array.isArray(review.planChecks) ? review.planChecks : []
+        if (planChecks.length > 0) {
+          lines.push('', 'Plan checks:')
+          for (const check of planChecks) {
+            lines.push(`- ${check?.step ?? '?'}: ${check?.status ?? '?'}${typeof check?.note === 'string' && check.note.length > 0 ? ` — ${check.note}` : ''}`)
+          }
+        }
         if (review.requirements !== undefined) {
           lines.push(`Requirements: ${review.requirements.satisfied ?? 0}/${review.requirements.total ?? 0}`)
         }
@@ -187,6 +197,16 @@
               ? ` ${finding.file}${typeof finding.line === 'number' ? `:${finding.line}` : ''}`
               : ''
             lines.push(`- [${finding?.severity ?? 'major'}]${location} ${finding?.problem ?? ''}${finding?.fix ? ` -> Fix: ${finding.fix}` : ''}`)
+          }
+        }
+        const resolvedFindings = Array.isArray(review.resolvedFindings) ? review.resolvedFindings : []
+        if (resolvedFindings.length > 0) {
+          lines.push('', 'Resolved findings:')
+          for (const finding of resolvedFindings) {
+            const location = typeof finding?.file === 'string'
+              ? ` ${finding.file}${typeof finding.line === 'number' ? `:${finding.line}` : ''}`
+              : ''
+            lines.push(`- [${finding?.status ?? 'resolved'}]${location} ${finding?.problem ?? ''}`)
           }
         }
       }
@@ -374,6 +394,77 @@
           : null)
     }
 
+    /** Glyph for one planned step against the latest review's planChecks. */
+    function planCheckGlyph(status) {
+      if (status === 'done') return copy.planCheckDone
+      if (status === 'skipped') return copy.planCheckSkipped
+      if (status === 'deviated') return copy.planCheckDeviated
+      return '○'
+    }
+
+    function PlanSteps({ steps, checks }) {
+      const checkByStep = new Map()
+      for (const check of Array.isArray(checks) ? checks : []) {
+        if (check !== null && typeof check === 'object' && typeof check.step === 'string') {
+          checkByStep.set(check.step, check)
+        }
+      }
+      return h('div', {
+        className: 'dsh-orch-plan-steps',
+        style: {
+          display: 'flex',
+          flexDirection: 'column',
+          gap: '4px',
+          padding: '6px 8px',
+          marginBottom: '6px',
+          borderRadius: '8px',
+          border: '1px solid var(--dsw-alias-border-l1,rgba(127,127,127,.16))',
+          background: 'var(--dsw-alias-bg-module-platform,rgba(127,127,127,.05))',
+          fontSize: '12px',
+          lineHeight: '1.55',
+        },
+      }, steps.map((step, index) => {
+        const id = typeof step?.id === 'string' ? step.id : undefined
+        const check = id === undefined ? undefined : checkByStep.get(id)
+        const status = typeof check?.status === 'string' ? check.status : undefined
+        const note = typeof check?.note === 'string' && check.note.length > 0 ? check.note : undefined
+        const tone = status === 'done' ? '#15803d' : status === 'deviated' ? '#b45309' : 'var(--dsw-alias-label-tertiary,#888)'
+        return h('div', {
+          key: `${id ?? index}`,
+          className: 'dsh-orch-plan-step',
+          'data-step': id,
+          'data-status': status ?? 'unchecked',
+          ...(note === undefined ? {} : { title: note }),
+          style: { display: 'flex', gap: '6px', alignItems: 'baseline' },
+        }, [
+          h('span', {
+            className: 'dsh-orch-plan-step-glyph',
+            key: 'g',
+            style: { flex: 'none', color: tone, fontWeight: 700 },
+          }, planCheckGlyph(status)),
+          h('span', {
+            className: 'dsh-orch-plan-step-text',
+            key: 't',
+            style: { minWidth: 0, wordBreak: 'break-word' },
+          }, [
+            id === undefined
+              ? null
+              : h('span', {
+                  key: 'id',
+                  style: { fontFamily: 'ui-monospace,monospace', fontSize: '11px', color: 'var(--dsw-alias-label-tertiary,#888)' },
+                }, `${id} `),
+            typeof step?.text === 'string' ? step.text : '',
+            note === undefined
+              ? null
+              : h('span', {
+                  key: 'note',
+                  style: { color: 'var(--dsw-alias-label-tertiary,#888)' },
+                }, ` — ${note}`),
+          ]),
+        ])
+      }))
+    }
+
     function TodoRow({ todo }) {
       const state = todo.status === 'completed'
         ? 'completed'
@@ -456,13 +547,64 @@
       const location = typeof finding?.file === 'string' && finding.file.length > 0
         ? `${finding.file}${typeof finding.line === 'number' ? `:${finding.line}` : ''}`
         : undefined
-      return h('div', { className: 'dsh-orch-finding' }, [
+      let statusLabel
+      if (finding?.status === 'new') statusLabel = copy.findingStatusNew
+      else if (finding?.status === 'persisting') {
+        const rounds = typeof finding?.roundsOpen === 'number' && finding.roundsOpen > 0 ? Math.floor(finding.roundsOpen) : 2
+        statusLabel = copy.findingStatusPersisting(rounds)
+      } else if (finding?.status === 'resolved') statusLabel = copy.findingStatusResolved
+      else if (finding?.status === 'withdrawn') statusLabel = copy.findingStatusWithdrawn
+      const disputeUpheld = finding?.dispute?.status === 'upheld'
+      const hints = []
+      if (disputeUpheld) {
+        const note = typeof finding.dispute.note === 'string' && finding.dispute.note.length > 0 ? `: ${finding.dispute.note}` : ''
+        hints.push(`${copy.findingDisputeUpheld}${note}`)
+      }
+      if (typeof finding?.downgradedFrom === 'string' && finding.downgradedFrom !== severity) {
+        hints.push(`${copy.findingDowngraded} ${finding.downgradedFrom} → ${severity}${typeof finding?.anchorReason === 'string' && finding.anchorReason.length > 0 ? ` · ${copy.findingUnanchored}: ${finding.anchorReason}` : ''}`)
+      } else if (finding?.anchored === false && typeof finding?.anchorReason === 'string' && finding.anchorReason.length > 0) {
+        hints.push(`${copy.findingUnanchored}: ${finding.anchorReason}`)
+      }
+      return h('div', {
+        className: 'dsh-orch-finding',
+        ...(typeof finding?.status === 'string' ? { 'data-status': finding.status } : {}),
+        ...(disputeUpheld ? { 'data-dispute': 'upheld', style: { color: '#dc2626' } } : {}),
+      }, [
         h('span', { className: 'dsh-orch-finding-sev', 'data-sev': severity, key: 'sev' }, severity),
+        statusLabel === undefined
+          ? null
+          : h('span', {
+              className: 'dsh-orch-finding-status',
+              'data-status': finding?.status ?? '',
+              key: 'status',
+              style: {
+                flex: 'none',
+                fontSize: '10px',
+                fontWeight: 600,
+                whiteSpace: 'nowrap',
+                color: finding?.status === 'resolved'
+                  ? '#15803d'
+                  : finding?.status === 'persisting'
+                    ? '#b45309'
+                    : 'var(--dsw-alias-label-tertiary,#888)',
+              },
+            }, statusLabel),
         h('span', { className: 'dsh-orch-finding-text', key: 'text' }, [
           location === undefined
             ? null
             : h('span', { className: 'dsh-orch-finding-loc', key: 'loc' }, `${location} `),
           h('span', { key: 'p' }, typeof finding?.problem === 'string' ? finding.problem : ''),
+          hints.length === 0
+            ? null
+            : h('span', {
+                className: 'dsh-orch-finding-note',
+                key: 'note',
+                style: {
+                  display: 'block',
+                  fontSize: '11px',
+                  color: disputeUpheld ? '#dc2626' : '#b45309',
+                },
+              }, hints.join(' · ')),
         ]),
         // v0.7.1 #20: copy one finding straight into the next edit request.
         h('button', {
@@ -530,6 +672,8 @@
         || reviewGate === 'passed'
         || reviewGate === 'exhausted'
       const reviewFindings = Array.isArray(activeReview?.findings) ? activeReview.findings : []
+      const resolvedReviewFindings = Array.isArray(activeReview?.resolvedFindings) ? activeReview.resolvedFindings : []
+      const planChecks = Array.isArray(activeReview?.planChecks) ? activeReview.planChecks : []
       const reviewRequirements = activeReview?.requirements
       const reviewIssues = Array.isArray(reviewRequirements?.issues) ? reviewRequirements.issues : []
       const decisions = Array.isArray(snapshot?.decisions)
@@ -605,11 +749,19 @@
         ...seats.map(seat => h(SeatRow, { key: seat.role, seat, onOpen: onOpenSettings })),
       ])
 
+      const planSteps = Array.isArray(plan?.steps)
+        ? plan.steps.filter(step => step !== null && typeof step === 'object')
+        : []
       const planSection = h('section', { className: 'dsh-orch-sec', key: 'plan' }, [
         h('div', { className: 'dsh-orch-sec-head', key: 'head' }, [h('b', { key: 'b' }, copy.planSection)]),
+        ...(planSteps.length > 0
+          ? [h(PlanSteps, { key: 'steps', steps: planSteps, checks: planChecks })]
+          : []),
         plan?.text
-          ? h(PlanBlock, { text: plan.text })
-          : h('div', { className: 'dsh-orch-panel-status', key: 'empty', style: { padding: 0 } }, copy.planEmpty),
+          ? h(PlanBlock, { key: 'text', text: plan.text })
+          : (planSteps.length === 0
+              ? h('div', { className: 'dsh-orch-panel-status', key: 'empty', style: { padding: 0 } }, copy.planEmpty)
+              : null),
       ])
 
       const reviewTrail = reviewHistory.length > 1
@@ -623,7 +775,13 @@
               'data-selected': index === trailSelection,
               ...(() => {
                 const trend = cacheTrendText(entry.cacheHitRate, reviewHistory[index - 1]?.cacheHitRate)
-                const title = [typeof entry.summary === 'string' ? entry.summary : undefined, trend]
+                const resolvedCount = Array.isArray(entry.resolvedFindings) ? entry.resolvedFindings.length : 0
+                const title = [
+                  typeof entry.summary === 'string' ? entry.summary : undefined,
+                  trend,
+                  typeof entry.reviewTier === 'string' ? entry.reviewTier : undefined,
+                  `${copy.reviewTrailResolved} ${resolvedCount}`,
+                ]
                   .filter(part => typeof part === 'string' && part.length > 0)
                   .join('\n')
                 return title.length === 0 ? {} : { title }
@@ -652,6 +810,13 @@
                     key: 'fb',
                     title: typeof activeReview.fallback.reason === 'string' ? activeReview.fallback.reason : undefined,
                   }, `${copy.fallbackBadge} · ${activeReview.fallback.model ?? activeReview.fallback.provider ?? ''}`),
+              typeof activeReview?.reviewTier === 'string' && activeReview.reviewTier.length > 0
+                ? h('span', {
+                    className: 'dsh-orch-sec-count',
+                    key: 'tier',
+                    title: copy.reviewTierTitle,
+                  }, activeReview.reviewTier)
+                : null,
               typeof onAction === 'function'
                 ? h('span', { className: 'dsh-orch-sec-actions', key: 'actions' }, [
                     reviewHistory.length > 0
@@ -696,6 +861,14 @@
               ? reviewFindings.slice(0, 6).map((finding, index) => h(FindingRow, { key: `f${index}`, finding }))
               : [h('div', { className: 'dsh-orch-panel-status', key: 'none', style: { padding: 0 } },
                   copy.reviewNoFindings)]),
+            ...(resolvedReviewFindings.length > 0
+              ? [
+                  h('div', { className: 'dsh-orch-req-head', key: 'resolved-head' },
+                    `${copy.resolvedFindings} ${resolvedReviewFindings.length}`),
+                  ...resolvedReviewFindings.slice(0, 6).map((finding, index) =>
+                    h(FindingRow, { key: `r${index}`, finding })),
+                ]
+              : []),
           ])
 
       const decisionsSection = decisions.length === 0
@@ -990,4 +1163,3 @@
         store.markSidebarReady(false)
       }
     }
-

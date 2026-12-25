@@ -29,14 +29,18 @@ import { readFileSync, readdirSync, realpathSync, statSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { apply as applyOrchestratorUi } from './ui.js'
 import { MODEL_INFO_TIMEOUT_MS, cachedModelInfo, describeAllProviders } from './model-catalogue.js'
+import { normalizeReviewPolicy } from './review-policy.js'
 import {
   FINGERPRINT_INLINE_MAX_BYTES,
   FINGERPRINT_MAX_PATHS,
   UNTRACKED_NOISE_RE,
+  buildNonGitEvidence,
+  buildNonGitFallbackEvidence,
   clip,
   diffChunkPath,
   diffEvidenceSince,
   formatDiffStat,
+  isSensitivePath,
   mixFileFingerprint,
   prioritizeDiff,
   readContextExcerpts,
@@ -44,6 +48,7 @@ import {
   readUntrackedEvidence,
   redactSecrets,
   repoRelativePath,
+  snapshotWorkspace,
   statusPathsOf,
   unquoteGitPath,
 } from './evidence.js'
@@ -57,7 +62,18 @@ import {
 
 // Re-exported for the public surface and the existing tests.
 export { parseReviewVerdict, summarizeRequirementChecks } from './review-verdict.js'
-export { unquoteGitPath, diffChunkPath, prioritizeDiff, formatDiffStat } from './evidence.js'
+export {
+  unquoteGitPath,
+  diffChunkPath,
+  prioritizeDiff,
+  formatDiffStat,
+  computeLineDiff,
+  unifiedDiff,
+  snapshotWorkspace,
+  diffWorkspaceSnapshots,
+  buildNonGitEvidence,
+  buildNonGitFallbackEvidence,
+} from './evidence.js'
 export { normalizeAdvanced, normalizeProfiles, ADVANCED_BOUNDS } from './state.js'
 import {
   ADVANCED_BOUNDS,
@@ -190,6 +206,11 @@ function applyOrchestratorPreset(ctx, config = {}) {
   const advancedConfig = advancedOverrides === null || advancedOverrides === undefined
     ? {}
     : Object.fromEntries(Object.entries(advancedOverrides).filter(([, value]) => value !== null && value !== undefined))
+  // `reviewPolicy` is also accepted as a top-level preset key; an `advanced`
+  // override wins key-for-key just like the other runtime overrides.
+  const topLevelReviewPolicy = config.reviewPolicy === false
+    ? false
+    : config.reviewPolicy === undefined ? undefined : normalizeReviewPolicy(config.reviewPolicy)
   // Repository review rules: a path (relative to the repository root) or false.
   const reviewRulesFile = config.reviewRulesFile === false
     ? false
@@ -234,6 +255,7 @@ function applyOrchestratorPreset(ctx, config = {}) {
       reviewThread,
       incrementalReview,
       timeoutSeconds,
+      ...(topLevelReviewPolicy === undefined ? {} : { reviewPolicy: topLevelReviewPolicy }),
       ...advancedConfig,
     },
     // The browser reads this back to word the "interrupt" hint with the real
@@ -249,6 +271,7 @@ function applyOrchestratorPreset(ctx, config = {}) {
     if (state === undefined) {
       state = {
         plan: undefined,
+        planSteps: [],
         decisions: [],
         calls: 0,
         dirty: false,
@@ -264,6 +287,8 @@ function applyOrchestratorPreset(ctx, config = {}) {
         reviewEvidence: undefined,
         reviewThread: undefined,
         reviewEpoch: 0,
+        disputedIds: new Set(),
+        reviewQualityTurn: undefined,
         threadCacheIneffective: false,
         reviewRouteKey: undefined,
         reviewReqSig: undefined,
@@ -703,6 +728,24 @@ function applyOrchestratorPreset(ctx, config = {}) {
     if (state.turnBaseHead !== undefined) return
     if (typeof cwd !== 'string' || cwd.length === 0) return
     const head = await runGit(['rev-parse', '--verify', 'HEAD'], cwd, signal)
+    // A non-Git workspace has no HEAD to diff against. Capture a bounded text
+    // snapshot here, before the first tool call of the turn can mutate it, and
+    // keep it on the turn object: later calls reuse it, and `syncReviewTurn`
+    // already drops `turnBaseHead` when the conversation enters a new turn.
+    // Git repositories (including an unborn one) never pay for this snapshot.
+    if (head === undefined && !hasGitMarker(cwd)) {
+      let nonGitSnapshot
+      try {
+        nonGitSnapshot = snapshotWorkspace(cwd, { sensitivePaths })
+      } catch {}
+      state.turnBaseHead = {
+        captured: true,
+        sha: undefined,
+        nonGitSnapshot,
+        touchedFiles: state.touchedFiles,
+      }
+      return
+    }
     state.turnBaseHead = { captured: true, sha: head === undefined ? undefined : head.trim() }
   }
 
@@ -924,17 +967,35 @@ function applyOrchestratorPreset(ctx, config = {}) {
       resolveGitRoot(cwd, signal),
     ])
     if (status === undefined) {
-      const files = snapshotNonGitTree(cwd, 120)
-      if (files.length === 0) return undefined
-      return {
-        text: [
-          '[workspace snapshot collected by runtime (non-git directory)]',
-          'Files (path:bytes:mtimeMs):',
-          ...files.map(line => `  ${line}`),
-        ].join('\n'),
-        chunks: new Map(),
-        untracked: new Map(),
-      }
+      // Non-Git workspace: diff the turn's in-memory baseline against the
+      // current text files so the reviewer sees content, not only file
+      // metadata. Missing baselines, snapshot-limit overruns and unexpected
+      // errors all fall through to the historical file list — review continues.
+      const baseline = turnBaseHead?.nonGitSnapshot
+      let snapshotNote
+      try {
+        if (baseline?.ok === true) {
+          const current = snapshotWorkspace(cwd, { sensitivePaths })
+          if (current.ok === true) {
+            return buildNonGitEvidence(baseline, current, {
+              charBudget,
+              priority,
+              redactSecrets: redactSecretsEnabled,
+              sensitivePaths,
+            })
+          }
+          snapshotNote = current.detail
+        } else {
+          snapshotNote = baseline?.detail
+        }
+      } catch {}
+      const listed = snapshotNonGitTree(cwd, 120)
+        .filter(line => !isSensitivePath(line.replace(/:\d+:\d+$/, ''), sensitivePaths))
+      if (listed.length === 0) return undefined
+      return buildNonGitFallbackEvidence(listed, {
+        detail: snapshotNote,
+        touchedPaths: [...(turnBaseHead?.touchedFiles ?? [])],
+      })
     }
 
     const currentHead = head === undefined ? undefined : head.trim()
@@ -1000,12 +1061,36 @@ function applyOrchestratorPreset(ctx, config = {}) {
       priority,
       { redactSecrets: redactSecretsEnabled, sensitivePaths },
     )
+    // The policy line count includes untracked text files as well: a one-line
+    // tracked import plus a 200-line new module is not a trivial change. Any
+    // untracked file whose line count is unknown (too large, binary, sensitive,
+    // over a read limit) makes the count unknown rather than under-reporting.
+    const untrackedPaths = status
+      .split('\n')
+      .filter(line => /^\?\?\s/.test(line))
+      .map(line => unquoteGitPath(line.slice(3)))
+      .filter(path => path.length > 0 && !UNTRACKED_NOISE_RE.test(path))
+    let untrackedLines = 0
+    let untrackedLinesComplete = true
+    for (const path of untrackedPaths) {
+      const count = untracked?.lineCounts?.get(path)
+      if (typeof count !== 'number') {
+        untrackedLinesComplete = false
+        break
+      }
+      untrackedLines += count
+    }
+    const policyChangedLines = untrackedLinesComplete
+      ? (stat === undefined && untrackedLines === 0 ? null : (stat === undefined ? 0 : stat.added + stat.removed) + untrackedLines)
+      : null
     const chunkPaths = body
       .split(/^(?=diff --git )/m)
       .filter(chunk => chunk.length > 0)
       .map(chunk => diffChunkPath(chunk))
       .filter(path => path.length > 0)
-    const changedPaths = [...new Set([...files, ...chunkPaths])]
+    // Returned to the review-policy layer: every path touched this turn,
+    // including ones whose diff was clipped or whose content is withheld.
+    const changedPaths = [...new Set([...statusPathsOf(status), ...chunkPaths])]
     const sections = [
       '[repository evidence collected by runtime]',
       ...(diffTarget !== undefined
@@ -1059,6 +1144,9 @@ function applyOrchestratorPreset(ctx, config = {}) {
       chunks,
       untracked: untracked?.blocks ?? new Map(),
       withheld: [...new Set([...withheldPaths, ...(untracked?.withheld ?? [])])],
+      changedPaths,
+      diffStat: stat,
+      policyChangedLines,
     }
   }
 
