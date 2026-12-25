@@ -2310,8 +2310,13 @@ assert.ok(
   // inode make the stamp usable as a cache key.
   assert.match(preferenceStamp(), /^[\d.]+:\d+:\d+$/)
 
-  const catalogueMode = statSync(new URL('../model-catalogue.js', import.meta.url)).mode & 0o777
-  assert.equal(catalogueMode.toString(8), '644', 'shared helper is readable like the other sources')
+  if (process.platform !== 'win32') {
+    const catalogueMode = statSync(new URL('../model-catalogue.js', import.meta.url)).mode & 0o777
+    assert.equal(catalogueMode.toString(8), '644', 'shared helper is readable like the other sources')
+  } else {
+    // Windows has no POSIX mode bits (stat reports 0o666); only readability is meaningful.
+    assert.ok((statSync(new URL('../model-catalogue.js', import.meta.url)).mode & 0o444) !== 0)
+  }
 
   let active = 0
   let maxActive = 0
