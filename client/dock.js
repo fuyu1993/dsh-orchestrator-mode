@@ -31,7 +31,13 @@
         return () => window.clearTimeout(id)
       }, [bannerVisible, live?.updatedAt, live?.status])
 
-      if (!state.active || live === undefined) return null
+      if (!state.active) return null
+      const budget = state?.budget
+      const budgetText = budget !== undefined && budget !== null && budget.status !== 'ok'
+        ? `${budget.status === 'exceeded'
+            ? copy.budgetExceeded(budget.percent ?? '100%')
+            : copy.budgetWarning(budget.percent ?? '80%')}${budget.reason === 'cost' ? ` · ${copy.costMoneyLabel}` : budget.reason === 'tokens' ? ` · ${copy.costTokenLabel}` : ''}`
+        : undefined
 
       if (running) {
         const secs = typeof live.startedAt === 'number' ? Math.max(0, Math.floor((now - live.startedAt) / 1000)) : 0
@@ -40,6 +46,7 @@
         if (typeof live.chars === 'number' && live.chars > 0) line += ` · ${live.chars}${copy.progressSuffix}`
         if (secs >= 15) line += ` · ${copy.waitedPrefix} ${secs}s`
         if (secs >= 35) line += ` · ${copy.interruptHint(state?.timeoutSeconds)}`
+        if (budgetText !== undefined) line += ` · ${budgetText}`
         return h('div', { className: 'dsh-orch-dock', role: 'status' }, [
           h('span', { className: 'dsh-orch-dot', key: 'd', 'aria-hidden': true }),
           h('span', { className: 'dsh-orch-dock-text', key: 't' }, line),
@@ -61,13 +68,14 @@
       }
 
       if (bannerVisible) {
-        const textLine = live.status === 'review_pass'
+        let textLine = live.status === 'review_pass'
           ? `${copy.reviewPassDock}${live.summary ? ` · ${live.summary}` : ''}`
           : live.status === 'review_fail'
             ? `${copy.reviewFailDock}${live.summary ? ` · ${live.summary}` : ''}`
             : live.status === 'unavailable'
               ? `${copy.unavailableHint}${live.summary ? ` · ${live.summary}` : ''}`
               : copy.noConcerns
+        if (budgetText !== undefined) textLine += ` · ${budgetText}`
         const dataState = live.status === 'review_pass' ? 'pass' : (live.status === 'review_fail' || live.status === 'unavailable') ? 'fail' : 'info'
         return h('div', { className: 'dsh-orch-dock', 'data-state': dataState, role: 'status' }, [
           h(OrchestratorGlyph, { key: 'g' }),
@@ -79,6 +87,13 @@
             'aria-label': copy.close,
             onClick: () => store.dismissDock(live.updatedAt),
           }, '×'),
+        ])
+      }
+
+      if (budgetText !== undefined) {
+        return h('div', { className: 'dsh-orch-dock', 'data-state': budget.status === 'exceeded' ? 'fail' : 'info', role: 'status' }, [
+          h(OrchestratorGlyph, { key: 'g' }),
+          h('span', { className: 'dsh-orch-dock-text', key: 't' }, budgetText),
         ])
       }
 

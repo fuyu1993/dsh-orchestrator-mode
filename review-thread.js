@@ -17,6 +17,7 @@ import {
 import { readSessionEvents, todosForSession } from './ui-inspect.js'
 import { evaluateReviewPolicy } from './review-policy.js'
 import { isSensitivePath } from './evidence.js'
+import { prepareBudgetCall } from './budget-runtime.js'
 
 export function registerReviewTool(runtime) {
   const { ADVANCED_BOUNDS, MAX_FORWARDED_IMAGES, MAX_THREAD_ROUNDS, ORCHESTRATOR_REVIEW_PROMPT, admitScreenshotCandidates, appendSessionOrchestrationEntry, cacheHitRate, clip, collectRepositoryEvidence, conversationUserMessageCount, ctx, diffEvidenceSince, effectiveFor, estimateMessagesTokens, extractConversationDigest, fallbackFor, fallbackNote, formatCallUsage, getSessionOrchestration, limitsFor, mergeCallUsage, objectSchema, orchestratorSessionId, parseReviewVerdict, patchSessionOrchestration, priorityPathsFor, readContextExcerpts, readReviewRules, readScreenshotCandidates, redactSecretsEnabled, repairReviewJson, repoRelativePath, requirementsSignature, resolveContextBudget, resolveGitRoot, reviewRulesFile, routeKeyOf, runOrchestrator, selectionForKind, sensitivePaths, shellCheckLines, stateOf, summarizeRequirementChecks, syncReviewTurn, text, totalInputTokens, usageLine } = runtime
@@ -289,6 +290,14 @@ export function registerReviewTool(runtime) {
         const disputeCheck = validateDisputes(args.disputes, availableFindingIds, state.disputedIds)
         if (!disputeCheck.ok) throw new Error(disputeCheck.error)
         const disputedNow = disputeCheck.disputes
+
+        // Resolve a budget downgrade before route/thread selection: a cheaper
+        // model must start with a fresh reviewer session and full diff, never
+        // inherit the primary model's replayState or incremental slice.
+        const budgetPrep = await prepareBudgetCall({
+          effective, limits, state, rootId, selection, llm: ctx.get('llm'),
+        })
+        if (budgetPrep.selection !== selection) selection = budgetPrep.selection
 
         const budget = await resolveContextBudget(selection, exec.signal)
         const digest = extractConversationDigest(exec.agent.session.deriveMessages(), budget)
@@ -751,6 +760,7 @@ export function registerReviewTool(runtime) {
         let res = await runOrchestrator({
           agent: exec.agent,
           selection,
+          budgetPrep,
           systemPrompt: ORCHESTRATOR_REVIEW_PROMPT,
           messages: messagesToSend,
           sessionId: reviewSessionId,
@@ -758,11 +768,11 @@ export function registerReviewTool(runtime) {
           signal: exec.signal,
           timeoutSeconds: limits.timeoutSeconds,
         })
-        let activeSelection = selection
+        let activeSelection = res.usedSelection ?? selection
         let fallback
         // A backup model must never inherit another model's conversation or an
         // incremental slice: the retry starts a fresh reviewer with the full diff.
-        if (res.unavailable && !res.interrupted) {
+        if (res.unavailable && !res.interrupted && res.budgetStopped !== true) {
           const fallbackRoute = fallbackFor(effective, selection)
           const backup = fallbackRoute === undefined || reviewPolicyResult.reviewEffort === undefined
             ? fallbackRoute
@@ -785,7 +795,7 @@ export function registerReviewTool(runtime) {
             })
             if (!retried.unavailable || retried.interrupted) {
               if (!retried.interrupted) fallback = { from: selection, to: backup, reason: res.failure }
-              activeSelection = backup
+              activeSelection = retried.usedSelection ?? backup
               res = retried
               pendingUserMsg = fallbackMessage
               messagesToSend = [fallbackMessage]
@@ -819,6 +829,37 @@ export function registerReviewTool(runtime) {
           }
         }
   
+        if (res.budgetStopped === true) {
+          state.reviewGate = 'exhausted'
+          state.dirty = false
+          state.nudges = 0
+          const summary = res.failure ?? 'Orchestrator budget limit reached; calls are stopped for this task.'
+          appendSessionOrchestrationEntry(rootId, 'reviews', {
+            verdict: 'unavailable',
+            summary,
+            findings: [],
+            round,
+            reviewTier: reviewPolicyResult.label,
+            provider: activeSelection.provider,
+            model: activeSelection.model,
+          })
+          patchSessionOrchestration(rootId, {
+            reviewGate: state.reviewGate,
+            reviewMode: activeReviewMode,
+            usage: { ...state.usage },
+          })
+          return {
+            verdict: 'unavailable',
+            summary: `${summary} The quality gate was released as exhausted.`,
+            provider: activeSelection.provider,
+            model: activeSelection.model,
+            round,
+            reviewTier: reviewPolicyResult.label,
+            findings: [],
+            note: res.budgetNotice ?? '预算停止：Orchestrator 调用已停止，质量闸门按 exhausted 放行。',
+          }
+        }
+
         if (res.unavailable) {
           invalidateReviewSession()
           appendSessionOrchestrationEntry(rootId, 'reviews', {
@@ -1074,6 +1115,7 @@ export function registerReviewTool(runtime) {
         if (staleDuringReview) {
           notes.push('The workspace changed while this review was running; the new changes still need a follow-up review before delivery.')
         }
+        if (typeof res.budgetNotice === 'string' && res.budgetNotice.length > 0) notes.push(res.budgetNotice)
         if (recoveredFrom !== undefined) {
           notes.push('Recovered from a malformed review response; the verdict JSON was repaired once.')
         }

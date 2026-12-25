@@ -1,26 +1,7 @@
 /*
  * Orchestrator mode — preset runtime & host/tool layer.
- *
- * Inspired by Antigravity's Orchestrator setting:
- *   - Executor model (main DSH session loop): executes retrieval, editing,
- *     building, and testing using all Standard tools, on a fast/low-cost model.
- *   - Orchestrator model (read-only top-tier brain): plans tasks, makes design
- *     decisions, intervenes on repeated stalls, and enforces a structured
- *     final review gate before delivery.
- *
- * By keeping noisy search/read/edit/test loops on the fast Executor model and
- * sending compact, requirement-preserving digests + ground-truth diffs to the
- * Orchestrator model, tasks achieve top-tier architectural quality with far
- * fewer frontier tokens.
- *
- * Tools:
- *   - `orchestrator_plan`: structured planning & design decisions before coding
- *   - `orchestrator_decide`: architectural trade-offs & blocker resolution
- *   - `orchestrator_review`: structured PASS/FAIL quality gate with git diff & evidence
- *   - `orchestrator_select`: fallback model/settings selector (for TUI/non-browser hosts)
- *   - `orchestrator_models`: read-only model directory + current dual-model setup & spend
- *
- * @module dsh-orchestrator-mode
+ * Planner tools, review gate, change tracker and lifecycle wiring; see
+ * protocol/tools/review-thread. @module dsh-orchestrator-mode
  */
 
 import { createHash, randomUUID } from 'node:crypto'
@@ -30,6 +11,9 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { apply as applyOrchestratorUi } from './ui.js'
 import { MODEL_INFO_TIMEOUT_MS, cachedModelInfo, describeAllProviders } from './model-catalogue.js'
 import { normalizeReviewPolicy } from './review-policy.js'
+import { normalizePricing } from './pricing.js'
+import { normalizeBudgetAction } from './budget.js'
+import { prepareBudgetCall, budgetAskMessage, budgetStopFields, finishBudgetCall } from './budget-runtime.js'
 import {
   FINGERPRINT_INLINE_MAX_BYTES,
   FINGERPRINT_MAX_PATHS,
@@ -206,6 +190,9 @@ function applyOrchestratorPreset(ctx, config = {}) {
   const advancedConfig = advancedOverrides === null || advancedOverrides === undefined
     ? {}
     : Object.fromEntries(Object.entries(advancedOverrides).filter(([, value]) => value !== null && value !== undefined))
+  const pricing = normalizePricing(config.pricing)
+  const metricsEnabled = normalizeBoolean(config.metrics) === true
+  const budgetAction = normalizeBudgetAction(config.budgetAction) ?? 'downgrade'
   // `reviewPolicy` is also accepted as a top-level preset key; an `advanced`
   // override wins key-for-key just like the other runtime overrides.
   const topLevelReviewPolicy = config.reviewPolicy === false
@@ -255,9 +242,12 @@ function applyOrchestratorPreset(ctx, config = {}) {
       reviewThread,
       incrementalReview,
       timeoutSeconds,
+      budgetAction,
       ...(topLevelReviewPolicy === undefined ? {} : { reviewPolicy: topLevelReviewPolicy }),
       ...advancedConfig,
     },
+    ...(pricing === undefined ? {} : { pricing }),
+    metrics: metricsEnabled,
     // The browser reads this back to word the "interrupt" hint with the real
     // per-call timeout instead of assuming the 5 minute default.
     timeoutSeconds: advancedConfig.timeoutSeconds ?? timeoutSeconds,
@@ -449,6 +439,9 @@ function applyOrchestratorPreset(ctx, config = {}) {
       reviewThread: pick('reviewThread', reviewThread),
       incrementalReview: pick('incrementalReview', incrementalReview),
       timeoutSeconds: pick('timeoutSeconds', timeoutSeconds),
+      maxTokensPerTask: pick('maxTokensPerTask', undefined),
+      maxCostPerTask: pick('maxCostPerTask', undefined),
+      budgetAction: pick('budgetAction', 'downgrade'),
     }
   }
 
@@ -479,6 +472,7 @@ function applyOrchestratorPreset(ctx, config = {}) {
       lines.push(`已脱敏 ${res.redactionCount} 处（secret-like values were replaced with «redacted:<kind>» before sending）`)
     }
     if (res?.truncated === true) lines.push('Truncated at Orchestrator max output tokens.')
+    if (typeof res?.budgetNotice === 'string' && res.budgetNotice.length > 0) lines.push(res.budgetNotice)
     return lines
   }
 
@@ -1167,16 +1161,22 @@ function applyOrchestratorPreset(ctx, config = {}) {
     signal,
     step,
     timeoutSeconds: callTimeoutSeconds = timeoutSeconds,
+    budgetPrep: providedBudgetPrep,
   }) {
     const llm = ctx.get('llm')
     if (llm === undefined) throw new Error('The llm service is not available in this Host.')
 
     const rootId = rootIdOf(agent)
     const state = stateOf(rootId)
-    // Keep the turn marker current before recording usage: a plan or decide can
-    // run before the first review of a turn, and the panel keys planner usage by
-    // this marker.
+    // Keep the turn marker current before recording usage.
     syncReviewTurn(state, conversationUserMessageCount(agent), rootId)
+    const effective = effectiveFor(agent)
+    const limits = limitsFor(effective)
+    const budgetPrep = providedBudgetPrep ?? await prepareBudgetCall({ effective, limits, state, rootId, selection, llm })
+    const budget = budgetPrep.budget
+    const budgetFrom = budgetPrep.from
+    if (budgetFrom !== undefined && selection === budgetFrom) selection = budgetPrep.selection
+    if (budget.ask) throw new Error(budgetAskMessage(budget))
     const startedAt = Date.now()
 
     const publishLive = (extra = {}) => {
@@ -1188,6 +1188,25 @@ function applyOrchestratorPreset(ctx, config = {}) {
         ...(step === undefined ? {} : { step }),
         ...extra,
       })
+    }
+
+    if (budget.stop) {
+      state.reviewGate = 'exhausted'
+      state.dirty = false
+      state.nudges = 0
+      patchSessionOrchestration(rootId, { reviewGate: 'exhausted', usage: { ...state.usage } })
+      const failure = 'Orchestrator budget limit reached (budgetAction=stop); calls are stopped for this task.'
+      publishLive({ status: 'unavailable', summary: failure })
+      return {
+        text: '',
+        usage: undefined,
+        interrupted: false,
+        unavailable: true,
+        budgetStopped: true,
+        truncated: false,
+        failure,
+        ...budgetStopFields(budget),
+      }
     }
 
     publishLive({ status: 'running', chars: 0 })
@@ -1354,15 +1373,20 @@ function applyOrchestratorPreset(ctx, config = {}) {
     setTaskUsage(rootId, state.usage)
     state.calls += 1
 
+    const budgetFields = {
+      usedSelection: selection,
+      ...finishBudgetCall({ prep: budgetPrep, selection, downgraded: budgetFrom !== undefined }),
+    }
+
     if (interruptedByUser) {
       publishLive({ status: 'interrupted' })
-      return { text: '', usage, interrupted: true, unavailable: false, truncated: false, redactionCount }
+      return { text: '', usage, interrupted: true, unavailable: false, truncated: false, redactionCount, ...budgetFields }
     }
     if (unavailable) {
       state.lastUnavailable = true
       if (trackReviewUnavailable) state.reviewUnavailable = true
       publishLive({ status: 'unavailable', summary: failure })
-      return { text: '', usage, interrupted: false, unavailable: true, truncated: false, failure, redactionCount }
+      return { text: '', usage, interrupted: false, unavailable: true, truncated: false, failure, redactionCount, ...budgetFields }
     }
 
     state.lastUnavailable = false
@@ -1379,6 +1403,7 @@ function applyOrchestratorPreset(ctx, config = {}) {
       sentMessages: streamMessages,
       publishLive,
       redactionCount,
+      ...budgetFields,
     }
   }
 

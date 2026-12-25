@@ -21,6 +21,8 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { normalizeReviewPolicy } from './review-policy.js'
+import { normalizePricing } from './pricing.js'
+import { normalizeBudgetAction } from './budget.js'
 
 export const DEFAULT_REQUIRE_REVIEW = true
 export const DEFAULT_AUTO_STALL_INTERVENTION = true
@@ -79,6 +81,9 @@ export const ADVANCED_BOUNDS = {
   maxCallsPerTask: { min: 1, max: 200 },
   diffMaxChars: { min: 2_000, max: 200_000 },
   timeoutSeconds: { min: 10, max: 3_600 },
+  maxTokensPerTask: { min: 1, max: 100_000_000 },
+  // Cost limits are decimals in the configured currency; 0 is an active limit.
+  maxCostPerTask: { min: 0, max: 1_000_000_000, decimal: true },
 }
 
 function clampInteger(value, bounds) {
@@ -86,6 +91,12 @@ function clampInteger(value, bounds) {
   const rounded = Math.round(value)
   if (rounded < bounds.min || rounded > bounds.max) return undefined
   return rounded
+}
+
+function clampNumber(value, bounds) {
+  if (!Number.isFinite(value)) return undefined
+  if (value < bounds.min || value > bounds.max) return undefined
+  return value
 }
 
 /**
@@ -103,7 +114,7 @@ export function normalizeAdvanced(raw) {
       out[key] = null
       continue
     }
-    const value = clampInteger(raw[key], bounds)
+    const value = bounds.decimal === true ? clampNumber(raw[key], bounds) : clampInteger(raw[key], bounds)
     if (value !== undefined) out[key] = value
   }
   if (raw.reviewThread !== undefined) {
@@ -122,6 +133,13 @@ export function normalizeAdvanced(raw) {
     else {
       const policy = normalizeReviewPolicy(raw.reviewPolicy)
       if (policy !== undefined) out.reviewPolicy = policy
+    }
+  }
+  if (raw.budgetAction !== undefined) {
+    if (raw.budgetAction === null) out.budgetAction = null
+    else {
+      const action = normalizeBudgetAction(raw.budgetAction)
+      if (action !== undefined) out.budgetAction = action
     }
   }
   return out
@@ -232,6 +250,8 @@ export function loadStore() {
     requireReview: undefined,
     autoStallIntervention: undefined,
     profiles: undefined,
+    pricing: undefined,
+    metrics: undefined,
     sessions: {},
   }
   try {
@@ -246,6 +266,8 @@ export function loadStore() {
     const profiles = normalizeProfiles(parsed.profiles)
     const requireReview = normalizeBoolean(parsed.requireReview)
     const autoStallIntervention = normalizeBoolean(parsed.autoStallIntervention)
+    const pricing = normalizePricing(parsed.pricing)
+    const metrics = normalizeBoolean(parsed.metrics)
     const sessions = {}
     if (typeof parsed.sessions === 'object' && parsed.sessions !== null && !Array.isArray(parsed.sessions)) {
       for (const [id, entry] of Object.entries(parsed.sessions)) {
@@ -263,6 +285,8 @@ export function loadStore() {
       advanced,
       requireReview,
       autoStallIntervention,
+      pricing,
+      metrics,
       ...(profiles.length === 0 ? {} : { profiles }),
       sessions,
     }
@@ -321,6 +345,8 @@ export function saveStore(doc) {
     ...(Array.isArray(doc.profiles) && doc.profiles.length > 0 ? { profiles: doc.profiles } : {}),
     ...(doc.requireReview === undefined ? {} : { requireReview: doc.requireReview }),
     ...(doc.autoStallIntervention === undefined ? {} : { autoStallIntervention: doc.autoStallIntervention }),
+    ...(doc.pricing === undefined ? {} : { pricing: doc.pricing }),
+    ...(doc.metrics === undefined ? {} : { metrics: doc.metrics }),
     ...(entries.length === 0 ? {} : { sessions: Object.fromEntries(entries) }),
     updatedAt: Date.now(),
   }
@@ -475,6 +501,9 @@ export function resolveEffectiveConfig(store, sessionId, defaults = {}) {
     ? sessionEntry.stallSelection
     : (store.stallSelection !== undefined ? store.stallSelection : normalizeSelection(defaults.stallSelection))
 
+  const pricing = normalizePricing(store.pricing !== undefined ? store.pricing : defaults.pricing)
+  const metrics = store.metrics ?? normalizeBoolean(defaults.metrics) ?? false
+
   return {
     selection,
     selectionScope,
@@ -491,6 +520,8 @@ export function resolveEffectiveConfig(store, sessionId, defaults = {}) {
     advanced,
     requireReview,
     autoStallIntervention,
+    ...(pricing === undefined ? {} : { pricing }),
+    metrics,
   }
 }
 

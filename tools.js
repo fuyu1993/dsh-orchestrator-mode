@@ -106,11 +106,11 @@ export function registerPlanningTools(runtime) {
           timeoutSeconds: limits.timeoutSeconds,
         })
         let res = await runPlan(selection)
-        let usedSelection = selection
+        let usedSelection = res.usedSelection ?? selection
         let fallback
         // One backup attempt, only for a route that reported itself unavailable:
         // a user interrupt must never be retried on another model.
-        if (res.unavailable && !res.interrupted) {
+        if (res.unavailable && !res.interrupted && res.budgetStopped !== true) {
           const backup = fallbackFor(effective, selection)
           if (backup !== undefined) {
             const retried = await runPlan(backup)
@@ -119,7 +119,7 @@ export function registerPlanningTools(runtime) {
             // during the backup's own prepareCall also surfaces as unavailable.
             if (!retried.unavailable || retried.interrupted) {
               if (!retried.interrupted) fallback = { from: selection, to: backup, reason: res.failure }
-              usedSelection = backup
+              usedSelection = retried.usedSelection ?? backup
               res = retried
             }
           }
@@ -272,9 +272,9 @@ export function registerPlanningTools(runtime) {
           timeoutSeconds: limits.timeoutSeconds,
         })
         let res = await runDecide(selection)
-        let usedSelection = selection
+        let usedSelection = res.usedSelection ?? selection
         let fallback
-        if (res.unavailable && !res.interrupted) {
+        if (res.unavailable && !res.interrupted && res.budgetStopped !== true) {
           const backup = fallbackFor(effective, selection)
           if (backup !== undefined) {
             const retried = await runDecide(backup)
@@ -283,7 +283,7 @@ export function registerPlanningTools(runtime) {
             // during the backup's own prepareCall also surfaces as unavailable.
             if (!retried.unavailable || retried.interrupted) {
               if (!retried.interrupted) fallback = { from: selection, to: backup, reason: res.failure }
-              usedSelection = backup
+              usedSelection = retried.usedSelection ?? backup
               res = retried
             }
           }

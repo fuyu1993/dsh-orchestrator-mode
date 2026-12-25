@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -13,6 +13,8 @@ const {
   recordTurnPlannerUsage,
   setLiveStatus,
   setTaskUsage,
+  getRuntimeDefaults,
+  setRuntimeDefaults,
 } = await import('../state.js')
 
 const routes = new Map()
@@ -1290,6 +1292,204 @@ assert.ok(sseChunks.some(c => c.includes('review_pass')))
     url: '/api/orchestrator-mode/state?sessionId=session-active&providers=0',
   }))
   assert.equal(withoutFallback.json.fallbackSelection, undefined, 'null clears the backup route')
+}
+
+// 16. v0.9.0 #11: configured pricing produces per-seat, task and counterfactual
+// costs for the current orchestration snapshot. Missing pricing never invents
+// an amount.
+{
+  const previous = getRuntimeDefaults()
+  setRuntimeDefaults({
+    ...(previous ?? {}),
+    pricing: {
+      'mock/top-tier': { input: 10, output: 20, cacheRead: 2, currency: 'USD' },
+      'mock/fast-exec': { input: 1, output: 2, currency: 'USD' },
+    },
+  })
+  try {
+    const priced = await call('/api/orchestrator-mode/orchestration', request({
+      url: '/api/orchestrator-mode/orchestration?sessionId=session-active',
+    }))
+    assert.equal(priced.status, 200)
+    assert.ok(Math.abs(priced.json.costs.planner.amount - 0.02328) < 1e-12, 'planner cost matches manual calculation')
+    assert.equal(priced.json.costs.planner.formatted, '$0.0233')
+    assert.ok(Math.abs(priced.json.costs.executor.amount - 0.003) < 1e-12)
+    assert.equal(priced.json.costs.executor.formatted, '$0.00300')
+    assert.ok(Math.abs(priced.json.costs.task.amount - 0.0294) < 1e-12)
+    assert.ok(Math.abs(priced.json.costs.turn.actual - 0.02628) < 1e-12)
+    assert.ok(Math.abs(priced.json.costs.turn.counterfactual - 0.05328) < 1e-12)
+    assert.ok(Math.abs(priced.json.costs.turn.savingPercent - 50.675675) < 0.001)
+    assert.ok(Math.abs(priced.json.seats[0].cost.amount - 0.02328) < 1e-12)
+    assert.ok(Math.abs(priced.json.seats[1].cost.amount - 0.003) < 1e-12)
+    assert.equal(priced.json.costs.planner.currency, 'USD')
+
+    setRuntimeDefaults(previous)
+    const unpriced = await call('/api/orchestrator-mode/orchestration', request({
+      url: '/api/orchestrator-mode/orchestration?sessionId=session-active',
+    }))
+    assert.equal(unpriced.json.costs.missing, true)
+    assert.equal(unpriced.json.costs.planner, undefined)
+    assert.equal(JSON.stringify(unpriced.json).includes('$'), false, 'no guessed amount when pricing is absent')
+  } finally {
+    setRuntimeDefaults(previous)
+  }
+}
+
+// 17. v0.9.0 #12: /state exposes the per-turn budget status; the advanced
+// overrides accept decimal cost limits and reject invalid values.
+{
+  sessions.set('session-budget', {
+    header: { id: 'session-budget', agentPreset: 'orchestrator' },
+    snapshotEvents: () => [{ type: 'user/message', data: { id: 'budget-u1' } }],
+  })
+  const accepted = await call('/api/orchestrator-mode/select', request({
+    method: 'POST',
+    body: JSON.stringify({
+      sessionId: 'session-budget',
+      advanced: { maxTokensPerTask: 1000, maxCostPerTask: 0.01, budgetAction: 'stop' },
+    }),
+  }))
+  assert.equal(accepted.status, 200)
+  recordTurnPlannerUsage('session-budget', 1, { usage: { inputTokens: 800, outputTokens: 100 }, durationMs: 1 })
+  const warning = await call('/api/orchestrator-mode/state', request({
+    url: '/api/orchestrator-mode/state?sessionId=session-budget&providers=0',
+  }))
+  assert.equal(warning.json.budget.status, 'warning')
+  assert.equal(warning.json.budget.percent, '90%')
+  assert.equal(warning.json.budget.reason, 'tokens')
+  recordTurnPlannerUsage('session-budget', 1, { usage: { inputTokens: 300, outputTokens: 0 }, durationMs: 1 })
+  const exceeded = await call('/api/orchestrator-mode/state', request({
+    url: '/api/orchestrator-mode/state?sessionId=session-budget&providers=0',
+  }))
+  assert.equal(exceeded.json.budget.status, 'exceeded')
+  assert.equal(exceeded.json.budget.action, 'stop')
+  assert.equal(exceeded.json.budget.stop, true)
+
+  for (const advanced of [
+    { maxTokensPerTask: 0 },
+    { maxCostPerTask: -1 },
+    { budgetAction: 'explode' },
+  ]) {
+    const rejected = await call('/api/orchestrator-mode/select', request({
+      method: 'POST',
+      body: JSON.stringify({ sessionId: 'session-budget', advanced }),
+    }))
+    assert.equal(rejected.status, 400, `invalid budget override must be rejected: ${JSON.stringify(advanced)}`)
+  }
+}
+
+// 18. v0.9.0 #13: the metrics route aggregates local rows and supports clearing.
+{
+  const previous = getRuntimeDefaults()
+  setRuntimeDefaults({ ...(previous ?? {}), metrics: true })
+  const { appendMetric, metricsFilePath } = await import('../metrics.js')
+  try {
+    appendMetric({
+      at: Date.now(),
+      presetId: 'p-ui',
+      orchestrator: { provider: 'mock', model: 'top-tier' },
+      executor: { provider: 'mock', model: 'fast-exec' },
+      reviewRounds: 1,
+      verdict: 'pass',
+      tokens: { planner: { input: 100, output: 20, cached: 50, cacheWrite: 0 }, executor: { input: 200, output: 30, cached: 100, cacheWrite: 0 } },
+      cost: { currency: 'USD', amount: 0.01 },
+    })
+    const listed = await call('/api/orchestrator-mode/metrics', request({
+      url: '/api/orchestrator-mode/metrics?sessionId=session-active',
+    }))
+    assert.equal(listed.status, 200)
+    assert.equal(listed.json.enabled, true)
+    assert.equal(listed.json.total, 1)
+    assert.equal(listed.json.groups[0].presetId, 'p-ui')
+    assert.equal(listed.json.groups[0].tasks, 1)
+    assert.equal(listed.json.groups[0].firstPassRate, 100)
+    assert.equal(listed.json.groups[0].avgCostFormatted, '$0.0100')
+    const cleared = await call('/api/orchestrator-mode/metrics', request({
+      method: 'POST',
+      body: JSON.stringify({ action: 'clear' }),
+    }))
+    assert.equal(cleared.status, 200)
+    assert.equal(existsSync(metricsFilePath()), false)
+    const afterClear = await call('/api/orchestrator-mode/metrics', request({
+      url: '/api/orchestrator-mode/metrics?sessionId=session-active',
+    }))
+    assert.equal(afterClear.json.total, 0)
+  } finally {
+    setRuntimeDefaults(previous)
+  }
+}
+
+// 19. v0.9.0 #14: the export route writes inside the session repository only,
+// validates internal fields/template, and never overwrites an existing file.
+{
+  const dir = mkdtempSync(join(tmpdir(), 'orch-ui-export-'))
+  sessions.set('session-export', {
+    header: { id: 'session-export', agentPreset: 'orchestrator', cwd: dir },
+    snapshotEvents: () => [],
+  })
+  const content = '## 变更概述\n\nEverything is fine.\n'
+  const saved = await call('/api/orchestrator-mode/export', request({
+    method: 'POST',
+    body: JSON.stringify({ sessionId: 'session-export', template: 'pr', content }),
+  }))
+  assert.equal(saved.status, 200)
+  assert.match(saved.json.relativePath, /^\.dsh\/reviews\/\d{8}-\d{4}-session-\.md$/)
+  assert.equal(existsSync(saved.json.path), true)
+  assert.equal(readFileSync(saved.json.path, 'utf8'), content)
+  const savedAgain = await call('/api/orchestrator-mode/export', request({
+    method: 'POST',
+    body: JSON.stringify({ sessionId: 'session-export', template: 'pr', content }),
+  }))
+  assert.equal(savedAgain.status, 200)
+  assert.notEqual(savedAgain.json.path, saved.json.path, 'an existing export is not clobbered')
+
+  const internal = await call('/api/orchestrator-mode/export', request({
+    method: 'POST',
+    body: JSON.stringify({ sessionId: 'session-export', template: 'pr', content: 'replayState leaked' }),
+  }))
+  assert.equal(internal.status, 400)
+  const badTemplate = await call('/api/orchestrator-mode/export', request({
+    method: 'POST',
+    body: JSON.stringify({ sessionId: 'session-export', template: 'html', content }),
+  }))
+  assert.equal(badTemplate.status, 400)
+  const missing = await call('/api/orchestrator-mode/export', request({
+    method: 'POST',
+    body: JSON.stringify({ sessionId: 'missing-session', template: 'pr', content }),
+  }))
+  assert.equal(missing.status, 404)
+  const crossOrigin = await call('/api/orchestrator-mode/export', request({
+    method: 'POST',
+    origin: 'https://evil.example',
+    body: JSON.stringify({ sessionId: 'session-export', template: 'pr', content }),
+  }))
+  assert.equal(crossOrigin.status, 403)
+}
+
+// 20. v0.9.0 #12: /state (structured turn bucket) and /orchestration (seat
+// usage shape) must compute the same budget total and status; cached tokens
+// are already included in inputTokens and output tokens must not be dropped.
+{
+  recordTurnPlannerUsage('session-active', 1, {
+    usage: { inputTokens: 1335, cacheReadTokens: 765, outputTokens: 420 },
+    durationMs: 1,
+  })
+  const selected = await call('/api/orchestrator-mode/select', request({
+    method: 'POST',
+    body: JSON.stringify({ sessionId: 'session-active', advanced: { maxTokensPerTask: 3000, budgetAction: 'downgrade' } }),
+  }))
+  assert.equal(selected.status, 200)
+  const stateBudget = await call('/api/orchestrator-mode/state', request({
+    url: '/api/orchestrator-mode/state?sessionId=session-active&providers=0',
+  }))
+  const orchestrationBudget = await call('/api/orchestrator-mode/orchestration', request({
+    url: '/api/orchestrator-mode/orchestration?sessionId=session-active',
+  }))
+  assert.equal(stateBudget.json.budget.used, 2520)
+  assert.equal(orchestrationBudget.json.budget.used, 2520, 'both routes count 2100 input (incl. 765 cached) + 420 output once')
+  assert.equal(stateBudget.json.budget.status, 'warning')
+  assert.equal(orchestrationBudget.json.budget.status, 'warning')
+  assert.equal(orchestrationBudget.json.budget.ratio, stateBudget.json.budget.ratio)
 }
 
 console.log('orchestrator-mode UI tests passed')

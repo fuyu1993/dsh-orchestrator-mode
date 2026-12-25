@@ -961,7 +961,7 @@ const findRoleTab = tree => collectNodes(tree, node => node.props?.role === 'tab
     advancedToggle.props.onClick()
     tree = harness.render(hero({ sessionId: 'blank-orch' }))
     const numberInputs = collectNodes(tree, node => node.props?.type === 'number')
-    assert.equal(numberInputs.length, 4, 'four numeric runtime overrides')
+    assert.equal(numberInputs.length, 6, 'six numeric runtime overrides (including the two budget limits)')
     assert.equal(numberInputs[0].props.min, 1, 'the input carries its lower bound')
     assert.equal(numberInputs[0].props.max, 10, 'the input carries its upper bound')
     // The value is edited as a draft and committed on blur, so a half-typed
@@ -982,6 +982,24 @@ const findRoleTab = tree => collectNodes(tree, node => node.props?.role === 'tab
       posted.filter(entry => entry.url.endsWith('/select')).some(entry => entry.body?.advanced?.maxReviewRounds === 99),
       false,
       'an out-of-range draft is not posted',
+    )
+    const tokenBudgetInput = numberInputs.find(input => input.props.max === 100000000)
+    assert.ok(tokenBudgetInput, 'the token budget input is rendered')
+    tokenBudgetInput.props.onChange({ target: { value: '5' } })
+    tokenBudgetInput.props.onBlur()
+    await flushAsync()
+    assert.equal(
+      posted.some(entry => entry.url.endsWith('/select') && entry.body?.advanced?.maxTokensPerTask === 5),
+      true,
+      'the optional budget value is committed',
+    )
+    tokenBudgetInput.props.onChange({ target: { value: '' } })
+    tokenBudgetInput.props.onBlur()
+    await flushAsync()
+    assert.equal(
+      posted.some(entry => entry.url.endsWith('/select') && entry.body?.advanced?.maxTokensPerTask === null),
+      true,
+      'clearing an optional budget input posts null so the limit can be removed',
     )
     globalThis.fetch = baseFetch
 
@@ -1148,6 +1166,130 @@ const findRoleTab = tree => collectNodes(tree, node => node.props?.role === 'tab
     await flushAsync()
     harness.render(body.component(pageProps))
     assert.equal(capturedKey, 'active-orch', 'the panel view is keyed by session id')
+  } finally {
+    globalThis.fetch = fallbackFetch
+  }
+}
+
+// 11. v0.9.0: cost/savings, budget warning, metrics view and the three export
+// templates are rendered from explicit snapshot fields only.
+{
+  const snapshot = {
+    sessionId: 'active-orch',
+    active: true,
+    seats: [
+      { role: 'planner', provider: 'mock', model: 'top-tier', name: 'TopTier', calls: 1, inputTokens: 100, outputTokens: 20, cost: { amount: 0.02328, currency: 'USD', formatted: '$0.0233' } },
+      { role: 'executor', provider: 'mock', model: 'fast-exec', name: 'FastExec', calls: 1, inputTokens: 200, outputTokens: 50, cost: { amount: 0.003, currency: 'USD', formatted: '$0.00300' } },
+    ],
+    costs: {
+      planner: { amount: 0.02328, currency: 'USD', formatted: '$0.0233' },
+      executor: { amount: 0.003, currency: 'USD', formatted: '$0.00300' },
+      task: { amount: 0.0294, currency: 'USD', formatted: '$0.0294' },
+      turn: { actual: 0.02628, counterfactual: 0.05328, saved: 0.027, savingPercent: 50.675, currency: 'USD', formattedActual: '$0.0263', formattedCounterfactual: '$0.0533', formattedSaved: '$0.0270' },
+    },
+    budget: { status: 'warning', percent: '90%', ratio: 0.9, reason: 'tokens', action: 'downgrade' },
+    plan: { text: 'Plan mentions replayState and live values' },
+    metrics: {
+      enabled: true,
+      groups: [{
+        key: 'p-ui', presetId: 'p-ui', tasks: 3, firstPassRate: 66.7,
+        avgReviewRounds: 1.33, cacheHitRate: 50, avgCostFormatted: '$0.0100',
+      }],
+    },
+    review: {
+      verdict: 'pass_with_notes', summary: 'Looks good', provider: 'mock', model: 'top-tier',
+      round: 2, reviewTier: 'standard',
+      requirements: { satisfied: 1, total: 2, issues: [{ status: 'missing', requirement: 'Add a test' }] },
+      findings: [{ severity: 'minor', file: 'app.js', line: 2, problem: 'Nit to fix' }],
+      replayState: 'must-not-leak',
+    },
+    reviewGate: 'passed',
+    replayState: 'must-not-leak',
+  }
+  const panelTree = renderDeep(orchestrationBody.component.preview(snapshot, { onAction: () => {} }))
+  const panelText = JSON.stringify(panelTree)
+  for (const expected of ['$0.0233', '$0.00300', '$0.0533', '50.7%', '预算预警', '统计', 'p-ui', '66.7%', '清空统计']) {
+    assert.ok(panelText.includes(expected), `the cost/budget/stats panel shows ${expected}`)
+  }
+  assert.ok(panelText.includes('$0.0263'), 'the actual turn cost is shown')
+  assert.ok(panelText.includes('$0.0294'), 'the task estimate is shown')
+  assert.equal(panelText.includes('must-not-leak'), false, 'internal snapshot fields never render')
+  const budgetNode = collectNodes(panelTree, node => node.props?.['data-budget'] === 'warning')[0]
+  assert.ok(budgetNode, 'the budget warning is marked for styling')
+  const clearButton = collectNodes(panelTree, node =>
+    node.props?.className === 'dsh-orch-mini' && String(node.children?.[0] ?? '') === '清空统计')[0]
+  assert.ok(clearButton, 'the stats view offers a clear action')
+
+  const actions = []
+  const actionTree = renderDeep(orchestrationBody.component.preview(snapshot, { onAction: action => actions.push(action) }))
+  const clear = collectNodes(actionTree, node =>
+    node.props?.className === 'dsh-orch-mini' && String(node.children?.[0] ?? '') === '清空统计')[0]
+  clear.props.onClick()
+  assert.deepEqual(actions, ['clear_metrics'])
+
+  const copied = []
+  const previousClipboard = globalThis.navigator.clipboard
+  globalThis.navigator.clipboard = { writeText: (text) => { copied.push(text) } }
+  try {
+    const exportTree = renderDeep(orchestrationBody.component.preview(snapshot, { onAction: () => {} }))
+    const prButton = collectNodes(exportTree, node =>
+      node.props?.className === 'dsh-orch-copy' && String(node.children?.[0] ?? '') === '复制 PR 描述')[0]
+    assert.ok(prButton, 'the panel offers a PR-description export')
+    prButton.props.onClick()
+    const pr = copied.at(-1)
+    assert.ok(pr.includes('## 变更概述'))
+    assert.ok(pr.includes('## 需求核对'))
+    assert.ok(pr.includes('## 审查结论'))
+    assert.ok(pr.includes('## 剩余 minor 项'))
+    assert.ok(pr.includes('Nit to fix'))
+    assert.ok(!pr.includes('must-not-leak'), 'the PR template never serializes internal fields')
+    assert.ok(!pr.includes('replayState'))
+    const trailerButton = collectNodes(exportTree, node =>
+      node.props?.className === 'dsh-orch-copy' && String(node.children?.[0] ?? '') === '复制提交尾注')[0]
+    assert.ok(trailerButton, 'the panel offers a commit-trailer export')
+    trailerButton.props.onClick()
+    const trailer = copied.at(-1)
+    assert.ok(trailer.includes('Reviewed-by: Orchestrator mock/top-tier'))
+    assert.ok(trailer.includes('Orchestrator-Verdict: pass_with_notes'))
+    assert.ok(trailer.includes('Orchestrator-Round: 2'))
+    assert.ok(trailer.includes('Orchestrator-Tier: standard'))
+    assert.ok(!trailer.includes('must-not-leak'))
+    const summaryButton = collectNodes(exportTree, node =>
+      node.props?.className === 'dsh-orch-copy' && String(node.children?.[0] ?? '').includes('摘要'))[0]
+    assert.ok(summaryButton, 'the summary export is still available')
+    summaryButton.props.onClick()
+    const summaryText = copied.at(-1)
+    assert.ok(summaryText.includes('[redacted]'), 'the summary template scrubs internal field names')
+    assert.ok(!summaryText.includes('replayState'))
+    assert.ok(!summaryText.includes('live values'))
+  } finally {
+    if (previousClipboard === undefined) delete globalThis.navigator.clipboard
+    else globalThis.navigator.clipboard = previousClipboard
+  }
+}
+
+// 12. v0.9.0: a budget warning still renders in the Dock after a refresh or
+// restart even when there is no active live status yet.
+{
+  const fallbackFetch = globalThis.fetch
+  const harness = loadClientWithHooks(async () => ({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      active: true,
+      isBlank: false,
+      selection: { provider: 'mock', model: 'top-tier' },
+      timeoutSeconds: 300,
+      providers: [],
+      budget: { status: 'warning', percent: '90%', reason: 'tokens' },
+    }),
+  }))
+  try {
+    const dock = harness.slot('conversation.composer.dock').component
+    harness.render(dock({ sessionId: 'budget-dock-only' }))
+    await flushAsync()
+    const tree = harness.render(dock({ sessionId: 'budget-dock-only' }))
+    assert.ok(nodeText(tree).includes('预算预警'), 'a budget-only dock is visible without a live status')
   } finally {
     globalThis.fetch = fallbackFetch
   }

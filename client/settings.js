@@ -246,9 +246,14 @@
         delete nextDraft[key]
         advancedDraftRef.current = nextDraft
         setAdvancedDraft(nextDraft)
+        if (String(raw).trim() === '') {
+          if (key === 'maxTokensPerTask' || key === 'maxCostPerTask') await applyAdvanced(key, null)
+          return
+        }
         const value = Number(raw)
         const bounds = ADVANCED_INPUT_BOUNDS[key]
-        if (raw === '' || !Number.isFinite(value) || !Number.isInteger(value)
+        if (raw === '' || !Number.isFinite(value)
+          || (!ADVANCED_DECIMAL_KEYS.has(key) && !Number.isInteger(value))
           || value < bounds[0] || value > bounds[1]) {
           return
         }
@@ -452,7 +457,7 @@
                           disabled: busy,
                           min: ADVANCED_INPUT_BOUNDS[key][0],
                           max: ADVANCED_INPUT_BOUNDS[key][1],
-                          step: 1,
+                          step: ADVANCED_DECIMAL_KEYS.has(key) ? 0.01 : 1,
                           value: advancedInputValue(key),
                           onChange: (e) => {
                             advancedDraftRef.current = { ...advancedDraftRef.current, [key]: e.target.value }
@@ -489,6 +494,18 @@
                         onChange: (e) => void applyAdvanced('incrementalReview', e.target.checked),
                       }),
                       h('span', { key: 'txt' }, copy.advancedLabels.incrementalReview),
+                    ]),
+                    h('label', { className: 'dsh-orch-role-row', key: 'budgetAction' }, [
+                      h('span', { key: 'n' }, copy.advancedLabels.budgetAction),
+                      h('select', {
+                        key: 's',
+                        className: 'dsh-orch-role-select',
+                        disabled: busy,
+                        value: typeof advancedValues.budgetAction === 'string' ? advancedValues.budgetAction : 'downgrade',
+                        onChange: (e) => void applyAdvanced('budgetAction', e.target.value),
+                      }, Object.entries(copy.budgetActionOptions).map(([value, label]) => (
+                        h('option', { key: value, value }, label)
+                      ))),
                     ]),
                   ])
                 : null,
@@ -702,4 +719,3 @@
         h(ChevronRight, { className: 'dsh-orch-menu-chev', key: 'c' }),
       ])
     }
-

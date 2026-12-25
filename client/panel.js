@@ -221,20 +221,7 @@
         if (planner !== undefined) lines.push(`- Planner: ${planner}`)
         if (executor !== undefined) lines.push(`- Executor: ${executor}`)
       }
-      return lines.join('\n')
-    }
-
-    function gateTone(gate) {
-      if (gate === 'failed') return 'fail'
-      if (gate === 'passed') return 'pass'
-      return 'muted'
-    }
-
-    function gateLabel(gate) {
-      if (gate === 'failed') return copy.gateFailed
-      if (gate === 'passed') return copy.gatePassed
-      if (gate === 'exhausted') return copy.gateLimitReached
-      return copy.gateNeedsReview
+      return scrubExportContent(lines.join('\n'))
     }
 
     function SeatRow({ seat, onOpen }) {
@@ -293,6 +280,9 @@
           cacheShare === undefined
             ? null
             : h('span', { key: 'cache', title: copy.spendCached }, cacheShare),
+          typeof seat.cost?.formatted === 'string'
+            ? h('span', { key: 'cost', title: copy.costEstimated }, seat.cost.formatted)
+            : null,
         ]),
       ])
     }
@@ -684,12 +674,31 @@
       const doneTodos = todos.filter(todo => todo.status === 'completed').length
 
       const [copied, setCopied] = useState(false)
+      const [exportMessage, setExportMessage] = useState('')
       const copyRoundSummary = () => {
         if (!copyTextToClipboard(buildRoundSummary(snapshot))) return
         setCopied(true)
         if (typeof window !== 'undefined' && typeof window.setTimeout === 'function') {
           window.setTimeout(() => setCopied(false), 1500)
         }
+      }
+      const savePrExport = () => {
+        if (typeof fetch !== 'function') return
+        const sessionId = typeof snapshot?.sessionId === 'string' ? snapshot.sessionId : ''
+        if (sessionId.length === 0) return
+        void fetch('/api/orchestrator-mode/export', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          credentials: 'same-origin',
+          body: JSON.stringify({ sessionId, template: 'pr', content: buildPrDescription(snapshot) }),
+        }).then(async (response) => {
+          let detail
+          try { detail = await response.json() } catch {}
+          if (!response.ok) throw new Error(detail?.error ?? `HTTP ${response.status}`)
+          setExportMessage(copy.exportSaved(detail?.relativePath ?? ''))
+        }).catch(() => {
+          setExportMessage(copy.exportFailed)
+        })
       }
       const header = h('div', { className: 'dsh-orch-panel-head', key: 'head' }, [
         h('span', {
@@ -819,6 +828,24 @@
                 : null,
               typeof onAction === 'function'
                 ? h('span', { className: 'dsh-orch-sec-actions', key: 'actions' }, [
+                    h('button', {
+                      key: 'copy-pr',
+                      type: 'button',
+                      className: 'dsh-orch-copy',
+                      onClick: () => copyTextToClipboard(buildPrDescription(snapshot)),
+                    }, copy.copyPr),
+                    h('button', {
+                      key: 'copy-trailer',
+                      type: 'button',
+                      className: 'dsh-orch-copy',
+                      onClick: () => copyTextToClipboard(buildCommitTrailer(snapshot)),
+                    }, copy.copyTrailer),
+                    h('button', {
+                      key: 'save-pr',
+                      type: 'button',
+                      className: 'dsh-orch-copy',
+                      onClick: () => savePrExport(),
+                    }, copy.saveExport),
                     reviewHistory.length > 0
                       ? h('button', {
                           key: 'reset',
@@ -842,6 +869,7 @@
             typeof activeReview?.summary === 'string' && activeReview.summary.length > 0
               ? h('p', { className: 'dsh-orch-review-summary', key: 'summary' }, activeReview.summary)
               : null,
+            exportMessage ? h('div', { className: 'dsh-orch-hint', key: 'exportmsg' }, exportMessage) : null,
             reviewRequirements === undefined
               ? null
               : h('div', { className: 'dsh-orch-req-head', key: 'req' },
@@ -965,17 +993,85 @@
           : ''
         taskLine = `${copy.usageTask}: ${taskUsage.calls} ${copy.seatCalls} · ↑${formatTokenCount(taskTotalIn)}${taskCached}${taskCacheWrite} ↓${formatTokenCount(taskUsage.output)}`
       }
-      const footer = usageBits.length > 0 || taskLine !== undefined
+      const costs = snapshot?.costs
+      const costBits = []
+      if (typeof costs?.planner?.formatted === 'string') costBits.push(`${copy.seatPlanner} ${costs.planner.formatted}`)
+      if (typeof costs?.executor?.formatted === 'string') costBits.push(`${copy.seatExecutor} ${costs.executor.formatted}`)
+      if (typeof costs?.task?.formatted === 'string') costBits.push(`${copy.costTask} ${costs.task.formatted}`)
+      if (costs?.turn !== undefined && typeof costs.turn.savingPercent === 'number'
+        && typeof costs.turn.formattedActual === 'string' && typeof costs.turn.formattedCounterfactual === 'string') {
+        costBits.push(`${copy.costCounterfactual} ${costs.turn.formattedCounterfactual} → ${copy.costActual} ${costs.turn.formattedActual} (${copy.costSaved} ${costs.turn.savingPercent.toFixed(1)}%)`)
+      } else if (costs?.turn !== undefined && typeof costs.turn.formattedActual === 'string') {
+        costBits.push(`${copy.costTurn} ${costs.turn.formattedActual}`)
+      }
+      const costLine = costBits.length > 0
+        ? costBits.join(' · ')
+        : (costs?.missing === true ? copy.costMissing : undefined)
+      const budget = snapshot?.budget
+      let budgetLine
+      if (budget !== undefined && budget !== null && budget.status !== 'ok') {
+        const percent = typeof budget.percent === 'string'
+          ? budget.percent
+          : (typeof budget.ratio === 'number' ? `${Math.floor(budget.ratio * 100)}%` : '')
+        const label = budget.status === 'exceeded' ? copy.budgetExceeded(percent) : copy.budgetWarning(percent)
+        const reason = budget.reason === 'cost' ? copy.costMoneyLabel : (budget.reason === 'tokens' ? copy.costTokenLabel : '')
+        const action = budget.status === 'exceeded'
+          ? (budget.action === 'stop' ? copy.budgetStopped : (budget.action === 'downgrade' ? copy.budgetDowngraded : ''))
+          : ''
+        budgetLine = [label, reason, action].filter(part => typeof part === 'string' && part.length > 0).join(' · ')
+      }
+      const metrics = snapshot?.metrics
+      const metricGroups = Array.isArray(metrics?.groups) ? metrics.groups : []
+      const statsSection = metrics === undefined
+        ? null
+        : h('section', { className: 'dsh-orch-sec', key: 'stats' }, [
+            h('div', { className: 'dsh-orch-sec-head', key: 'head' }, [
+              h('b', { key: 'b' }, copy.statsSection),
+              h('span', { className: 'dsh-orch-sec-count', key: 'c' }, metrics.enabled ? copy.statsWindow : ''),
+              metrics.enabled && metricGroups.length > 0 && typeof onAction === 'function'
+                ? h('span', { className: 'dsh-orch-sec-actions', key: 'actions' }, [
+                    h('button', {
+                      key: 'clear-stats',
+                      type: 'button',
+                      className: 'dsh-orch-mini',
+                      onClick: () => onAction('clear_metrics'),
+                    }, copy.statsClear),
+                  ])
+                : null,
+            ]),
+            !metrics.enabled
+              ? h('div', { className: 'dsh-orch-panel-status', key: 'off', style: { padding: 0 } }, copy.statsDisabled)
+              : metricGroups.length === 0
+                ? h('div', { className: 'dsh-orch-panel-status', key: 'empty', style: { padding: 0 } }, copy.statsEmpty)
+                : metricGroups.slice(0, 8).map((group, index) => h('div', {
+                    className: 'dsh-orch-metric-row',
+                    key: `g${index}`,
+                    'data-metric': group.key,
+                  }, [
+                    h('div', { className: 'dsh-orch-decision-q', key: 'name' },
+                      group.presetId ? `${copy.statsPreset}: ${group.presetId}` : (String(group.key ?? '').replace(/^models:/, '') || copy.statsUnknown)),
+                    h('div', { className: 'dsh-orch-hint', key: 'numbers' }, [
+                      `${group.tasks ?? 0} ${copy.statsTasks}`,
+                      `${copy.statsFirstPass} ${group.firstPassRate ?? '-'}%`,
+                      `${copy.statsAvgRounds} ${group.avgReviewRounds ?? '-'}`,
+                      `${copy.statsCache} ${group.cacheHitRate ?? '-'}%`,
+                      typeof group.avgCostFormatted === 'string' ? `${copy.statsAvgCost} ${group.avgCostFormatted}` : null,
+                    ].filter(Boolean).join(' · ')),
+                  ])),
+          ])
+      const footer = usageBits.length > 0 || taskLine !== undefined || costLine !== undefined || budgetLine !== undefined
         ? h('div', { className: 'dsh-orch-panel-foot', key: 'foot' }, [
             usageBits.length > 0
               ? h('div', { key: 'turn' }, `${copy.usageSection}: ${usageBits.join(' · ')}`)
               : null,
             taskLine === undefined ? null : h('div', { key: 'task' }, taskLine),
+            costLine === undefined ? null : h('div', { key: 'cost' }, costLine),
+            budgetLine === undefined ? null : h('div', { key: 'budget', 'data-budget': budget.status }, budgetLine),
           ])
         : null
 
       return h('div', { className: 'dsh-orch-panel' },
-        header, seatsSection, planSection, reviewSection, decisionsSection, checklistSection, stepsSection, footer)
+        header, seatsSection, planSection, reviewSection, decisionsSection, checklistSection, stepsSection, statsSection, footer)
     }
 
     function OrchestrationPage({ store, ctx, sessionId, visible, tab }) {
@@ -1045,6 +1141,15 @@
       // Clicking a seat opens the dual-model settings on that role's tab.
       const openSettings = (tab) => store.openDialog(sessionId, null, tab)
       const runPanelAction = (action) => {
+        if (action === 'clear_metrics') {
+          void fetch('/api/orchestrator-mode/metrics', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            credentials: 'same-origin',
+            body: JSON.stringify({ action: 'clear' }),
+          }).then(() => data.retry?.()).catch(() => {})
+          return
+        }
         void store.runAction(sessionId, action)
           .then(() => data.retry?.())
           .catch(() => {})

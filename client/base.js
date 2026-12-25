@@ -42,7 +42,10 @@ window.__ModuleLoader__.load({
       maxCallsPerTask: [1, 200],
       diffMaxChars: [2000, 200000],
       timeoutSeconds: [10, 3600],
+      maxTokensPerTask: [1, 100000000],
+      maxCostPerTask: [0, 1000000000],
     }
+    const ADVANCED_DECIMAL_KEYS = new Set(['maxCostPerTask'])
     // Elements the dialog's Tab loop may land on. `tabindex="-1"` stays out so
     // the container itself never traps focus.
     const FOCUSABLE_SELECTOR = 'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
@@ -105,3 +108,104 @@ window.__ModuleLoader__.load({
       return '○'
     }
 
+    const EXPORT_INTERNAL_RE = /\b(?:replayState|reviewEpoch|reviewThread|reviewRouteKey|reviewReqSig|turnBaseHead|mutationSeq|forSession|liveness|live)\b/g
+    function scrubExportContent(text) {
+      return String(text ?? '').replace(EXPORT_INTERNAL_RE, '[redacted]')
+    }
+
+    /** PR-description template: overview, requirement table, verdict, minor items. */
+    function buildPrDescription(snapshot) {
+      const lines = ['## 变更概述']
+      const planText = typeof snapshot?.plan?.text === 'string' ? snapshot.plan.text.trim() : ''
+      lines.push(planText.length > 0 ? planText : '(no plan)')
+      const todos = Array.isArray(snapshot?.todos) ? snapshot.todos : []
+      if (todos.length > 0) {
+        lines.push('', '### 任务清单')
+        for (const todo of todos) {
+          lines.push(`- [${todo?.status === 'completed' ? 'x' : ' '}] ${todo?.content ?? ''}`)
+        }
+      }
+      const review = snapshot?.review
+      const requirements = review?.requirements
+      lines.push('', '## 需求核对')
+      if (requirements !== undefined && requirements !== null && typeof requirements.total === 'number' && requirements.total > 0) {
+        lines.push(`${requirements.satisfied ?? 0}/${requirements.total} satisfied`)
+        const issues = Array.isArray(requirements.issues) ? requirements.issues : []
+        for (const issue of issues) {
+          if (typeof issue?.requirement !== 'string' || issue.requirement.length === 0) continue
+          lines.push(`- [${issue.status ?? 'unknown'}] ${issue.requirement}${issue.evidence ? ` — ${issue.evidence}` : ''}`)
+        }
+      } else {
+        lines.push('(no requirement checklist)')
+      }
+      lines.push('', '## 审查结论')
+      if (review === undefined || review === null) {
+        lines.push('(no review yet)')
+      } else {
+        lines.push(`Verdict: ${String(review.verdict ?? 'unknown').toUpperCase()}`)
+        if (typeof review.reviewTier === 'string' && review.reviewTier.length > 0) lines.push(`Review tier: ${review.reviewTier}`)
+        if (typeof review.round === 'number') lines.push(`Round: ${review.round}`)
+        if (typeof review.summary === 'string' && review.summary.length > 0) lines.push('', review.summary)
+        const findings = Array.isArray(review.findings) ? review.findings : []
+        if (findings.length > 0) {
+          lines.push('', '### 审查发现')
+          for (const finding of findings) {
+            const location = typeof finding?.file === 'string'
+              ? ` ${finding.file}${typeof finding.line === 'number' ? `:${finding.line}` : ''}`
+              : ''
+            lines.push(`- [${finding?.severity ?? 'major'}]${location} ${finding?.problem ?? ''}${finding?.fix ? ` -> Fix: ${finding.fix}` : ''}`)
+          }
+        }
+      }
+      lines.push('', '## 剩余 minor 项')
+      const minors = Array.isArray(review?.findings)
+        ? review.findings.filter(finding => (finding?.severity === 'minor' || finding?.severity === 'nit')
+            && finding?.status !== 'resolved' && finding?.status !== 'withdrawn' && finding?.resolved !== true)
+        : []
+      if (minors.length === 0) {
+        lines.push('无剩余 minor / nit 项。')
+      } else {
+        for (const finding of minors) {
+          const location = typeof finding?.file === 'string'
+            ? ` ${finding.file}${typeof finding.line === 'number' ? `:${finding.line}` : ''}`
+            : ''
+          lines.push(`- [${finding?.severity ?? 'minor'}]${location} ${finding?.problem ?? ''}`)
+        }
+      }
+      return scrubExportContent(lines.join('\n'))
+    }
+
+    /** Commit-trailer template: Reviewed-by plus the review verdict lines. */
+    function buildCommitTrailer(snapshot) {
+      const review = snapshot?.review
+      if (review === undefined || review === null) return 'Orchestrator-Verdict: unreviewed'
+      const plannerSeat = Array.isArray(snapshot?.seats)
+        ? snapshot.seats.find(seat => seat?.role === 'planner')
+        : undefined
+      const provider = typeof review.provider === 'string' && review.provider.length > 0
+        ? review.provider
+        : (plannerSeat?.provider ?? 'unknown')
+      const model = typeof review.model === 'string' && review.model.length > 0
+        ? review.model
+        : (plannerSeat?.model ?? 'unknown')
+      const lines = [
+        `Reviewed-by: Orchestrator ${provider}/${model}`,
+        `Orchestrator-Verdict: ${String(review.verdict ?? 'unknown')}`,
+      ]
+      if (typeof review.round === 'number') lines.push(`Orchestrator-Round: ${review.round}`)
+      if (typeof review.reviewTier === 'string' && review.reviewTier.length > 0) lines.push(`Orchestrator-Tier: ${review.reviewTier}`)
+      return scrubExportContent(lines.join('\n'))
+    }
+
+    function gateTone(gate) {
+      if (gate === 'failed') return 'fail'
+      if (gate === 'passed') return 'pass'
+      return 'muted'
+    }
+
+    function gateLabel(gate) {
+      if (gate === 'failed') return copy.gateFailed
+      if (gate === 'passed') return copy.gatePassed
+      if (gate === 'exhausted') return copy.gateLimitReached
+      return copy.gateNeedsReview
+    }

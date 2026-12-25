@@ -43,7 +43,10 @@ window.__ModuleLoader__.load({
       maxCallsPerTask: [1, 200],
       diffMaxChars: [2000, 200000],
       timeoutSeconds: [10, 3600],
+      maxTokensPerTask: [1, 100000000],
+      maxCostPerTask: [0, 1000000000],
     }
+    const ADVANCED_DECIMAL_KEYS = new Set(['maxCostPerTask'])
     // Elements the dialog's Tab loop may land on. `tabindex="-1"` stays out so
     // the container itself never traps focus.
     const FOCUSABLE_SELECTOR = 'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
@@ -106,6 +109,107 @@ window.__ModuleLoader__.load({
       return '○'
     }
 
+    const EXPORT_INTERNAL_RE = /\b(?:replayState|reviewEpoch|reviewThread|reviewRouteKey|reviewReqSig|turnBaseHead|mutationSeq|forSession|liveness|live)\b/g
+    function scrubExportContent(text) {
+      return String(text ?? '').replace(EXPORT_INTERNAL_RE, '[redacted]')
+    }
+
+    /** PR-description template: overview, requirement table, verdict, minor items. */
+    function buildPrDescription(snapshot) {
+      const lines = ['## 变更概述']
+      const planText = typeof snapshot?.plan?.text === 'string' ? snapshot.plan.text.trim() : ''
+      lines.push(planText.length > 0 ? planText : '(no plan)')
+      const todos = Array.isArray(snapshot?.todos) ? snapshot.todos : []
+      if (todos.length > 0) {
+        lines.push('', '### 任务清单')
+        for (const todo of todos) {
+          lines.push(`- [${todo?.status === 'completed' ? 'x' : ' '}] ${todo?.content ?? ''}`)
+        }
+      }
+      const review = snapshot?.review
+      const requirements = review?.requirements
+      lines.push('', '## 需求核对')
+      if (requirements !== undefined && requirements !== null && typeof requirements.total === 'number' && requirements.total > 0) {
+        lines.push(`${requirements.satisfied ?? 0}/${requirements.total} satisfied`)
+        const issues = Array.isArray(requirements.issues) ? requirements.issues : []
+        for (const issue of issues) {
+          if (typeof issue?.requirement !== 'string' || issue.requirement.length === 0) continue
+          lines.push(`- [${issue.status ?? 'unknown'}] ${issue.requirement}${issue.evidence ? ` — ${issue.evidence}` : ''}`)
+        }
+      } else {
+        lines.push('(no requirement checklist)')
+      }
+      lines.push('', '## 审查结论')
+      if (review === undefined || review === null) {
+        lines.push('(no review yet)')
+      } else {
+        lines.push(`Verdict: ${String(review.verdict ?? 'unknown').toUpperCase()}`)
+        if (typeof review.reviewTier === 'string' && review.reviewTier.length > 0) lines.push(`Review tier: ${review.reviewTier}`)
+        if (typeof review.round === 'number') lines.push(`Round: ${review.round}`)
+        if (typeof review.summary === 'string' && review.summary.length > 0) lines.push('', review.summary)
+        const findings = Array.isArray(review.findings) ? review.findings : []
+        if (findings.length > 0) {
+          lines.push('', '### 审查发现')
+          for (const finding of findings) {
+            const location = typeof finding?.file === 'string'
+              ? ` ${finding.file}${typeof finding.line === 'number' ? `:${finding.line}` : ''}`
+              : ''
+            lines.push(`- [${finding?.severity ?? 'major'}]${location} ${finding?.problem ?? ''}${finding?.fix ? ` -> Fix: ${finding.fix}` : ''}`)
+          }
+        }
+      }
+      lines.push('', '## 剩余 minor 项')
+      const minors = Array.isArray(review?.findings)
+        ? review.findings.filter(finding => (finding?.severity === 'minor' || finding?.severity === 'nit')
+            && finding?.status !== 'resolved' && finding?.status !== 'withdrawn' && finding?.resolved !== true)
+        : []
+      if (minors.length === 0) {
+        lines.push('无剩余 minor / nit 项。')
+      } else {
+        for (const finding of minors) {
+          const location = typeof finding?.file === 'string'
+            ? ` ${finding.file}${typeof finding.line === 'number' ? `:${finding.line}` : ''}`
+            : ''
+          lines.push(`- [${finding?.severity ?? 'minor'}]${location} ${finding?.problem ?? ''}`)
+        }
+      }
+      return scrubExportContent(lines.join('\n'))
+    }
+
+    /** Commit-trailer template: Reviewed-by plus the review verdict lines. */
+    function buildCommitTrailer(snapshot) {
+      const review = snapshot?.review
+      if (review === undefined || review === null) return 'Orchestrator-Verdict: unreviewed'
+      const plannerSeat = Array.isArray(snapshot?.seats)
+        ? snapshot.seats.find(seat => seat?.role === 'planner')
+        : undefined
+      const provider = typeof review.provider === 'string' && review.provider.length > 0
+        ? review.provider
+        : (plannerSeat?.provider ?? 'unknown')
+      const model = typeof review.model === 'string' && review.model.length > 0
+        ? review.model
+        : (plannerSeat?.model ?? 'unknown')
+      const lines = [
+        `Reviewed-by: Orchestrator ${provider}/${model}`,
+        `Orchestrator-Verdict: ${String(review.verdict ?? 'unknown')}`,
+      ]
+      if (typeof review.round === 'number') lines.push(`Orchestrator-Round: ${review.round}`)
+      if (typeof review.reviewTier === 'string' && review.reviewTier.length > 0) lines.push(`Orchestrator-Tier: ${review.reviewTier}`)
+      return scrubExportContent(lines.join('\n'))
+    }
+
+    function gateTone(gate) {
+      if (gate === 'failed') return 'fail'
+      if (gate === 'passed') return 'pass'
+      return 'muted'
+    }
+
+    function gateLabel(gate) {
+      if (gate === 'failed') return copy.gateFailed
+      if (gate === 'passed') return copy.gatePassed
+      if (gate === 'exhausted') return copy.gateLimitReached
+      return copy.gateNeedsReview
+    }
     const zh = typeof navigator !== 'undefined' && /^zh/i.test(navigator.language ?? '')
     const copy = zh
       ? {
@@ -149,6 +253,19 @@ window.__ModuleLoader__.load({
           spendOutput: '输出',
           spendCached: '缓存',
           spendCacheWrite: '写缓存',
+          costEstimated: '估算',
+          costTask: '本任务估算',
+          costTurn: '本轮估算',
+          costActual: '实际',
+          costCounterfactual: '若全程用 Orchestrator',
+          costSaved: '节省',
+          costMissing: '未配置单价',
+          costTokenLabel: 'Token',
+          costMoneyLabel: '成本',
+          budgetWarning: (percent) => `预算预警：已使用 ${percent}`,
+          budgetExceeded: (percent) => `预算超限：已使用 ${percent}`,
+          budgetDowngraded: '预算降级',
+          budgetStopped: '预算停止',
           spendElapsed: '耗时',
           thinkingLabel: '思考',
           cmdLabel: 'Orchestrator',
@@ -191,13 +308,35 @@ window.__ModuleLoader__.load({
             maxCallsPerTask: '最多调用次数',
             diffMaxChars: 'Diff 字符预算',
             timeoutSeconds: '单次超时（秒）',
+            maxTokensPerTask: '单任务 Token 上限',
+            maxCostPerTask: '单任务成本上限',
+            budgetAction: '预算用尽时',
             reviewThread: '复核会话模式',
             incrementalReview: '只发增量 diff',
           },
           advancedThreadOptions: { auto: 'auto（默认）', always: 'always', off: 'off' },
+          budgetActionOptions: { downgrade: 'downgrade（降级）', ask: 'ask（询问）', stop: 'stop（停止）' },
           cacheTrendLabel: '缓存',
           cacheTrendSame: '较上轮持平',
           copySummary: '复制本轮摘要',
+          copyPr: '复制 PR 描述',
+          copyTrailer: '复制提交尾注',
+          saveExport: '保存 PR 描述到仓库',
+          exportSaved: (path) => `已保存：${path}`,
+          exportFailed: '保存失败',
+          statsSection: '统计',
+          statsDisabled: '未开启本地统计（在配置中设 metrics: true）。只写本地，不上传。',
+          statsEmpty: '最近 30 天没有本地统计记录。',
+          statsWindow: '最近 30 天',
+          statsTasks: '任务',
+          statsFirstPass: '一次通过率',
+          statsAvgRounds: '平均审查轮次',
+          statsCache: '缓存命中',
+          statsAvgCost: '平均成本',
+          statsClear: '清空统计',
+          statsClearConfirm: '已清空本地统计',
+          statsPreset: '预设 / 搭配',
+          statsUnknown: '自定义搭配',
           copied: '已复制',
           copyFinding: '复制问题',
           noConcerns: 'Orchestrator 卡点检查：方向正常',
@@ -331,6 +470,19 @@ window.__ModuleLoader__.load({
           spendOutput: 'out',
           spendCached: 'cached',
           spendCacheWrite: 'cache-write',
+          costEstimated: 'estimated',
+          costTask: 'Task estimate',
+          costTurn: 'Turn estimate',
+          costActual: 'actual',
+          costCounterfactual: 'all-Orchestrator counterfactual',
+          costSaved: 'saved',
+          costMissing: 'pricing not configured',
+          costTokenLabel: 'Token',
+          costMoneyLabel: 'Cost',
+          budgetWarning: (percent) => `Budget warning: ${percent} used`,
+          budgetExceeded: (percent) => `Budget exceeded: ${percent} used`,
+          budgetDowngraded: 'Budget downgrade',
+          budgetStopped: 'Budget stop',
           spendElapsed: 'took',
           thinkingLabel: 'thinking',
           cmdLabel: 'Orchestrator',
@@ -373,13 +525,35 @@ window.__ModuleLoader__.load({
             maxCallsPerTask: 'Max calls per task',
             diffMaxChars: 'Diff char budget',
             timeoutSeconds: 'Call timeout (s)',
+            maxTokensPerTask: 'Task token budget',
+            maxCostPerTask: 'Task cost budget',
+            budgetAction: 'When budget is exhausted',
             reviewThread: 'Review thread mode',
             incrementalReview: 'Incremental diff only',
           },
           advancedThreadOptions: { auto: 'auto (default)', always: 'always', off: 'off' },
+          budgetActionOptions: { downgrade: 'downgrade', ask: 'ask', stop: 'stop' },
           cacheTrendLabel: 'cache',
           cacheTrendSame: 'same as previous',
           copySummary: 'Copy round summary',
+          copyPr: 'Copy PR description',
+          copyTrailer: 'Copy commit trailer',
+          saveExport: 'Save PR description to repo',
+          exportSaved: (path) => `Saved: ${path}`,
+          exportFailed: 'Save failed',
+          statsSection: 'Statistics',
+          statsDisabled: 'Local metrics are off (set metrics: true in config). Local only; never uploaded.',
+          statsEmpty: 'No local metrics in the last 30 days.',
+          statsWindow: 'Last 30 days',
+          statsTasks: 'tasks',
+          statsFirstPass: 'first-pass',
+          statsAvgRounds: 'avg rounds',
+          statsCache: 'cache hit',
+          statsAvgCost: 'avg cost',
+          statsClear: 'Clear stats',
+          statsClearConfirm: 'Local metrics cleared',
+          statsPreset: 'Preset / pairing',
+          statsUnknown: 'Custom pairing',
           copied: 'Copied',
           copyFinding: 'Copy finding',
           noConcerns: 'Orchestrator stall check: on track',
@@ -1503,9 +1677,14 @@ window.__ModuleLoader__.load({
         delete nextDraft[key]
         advancedDraftRef.current = nextDraft
         setAdvancedDraft(nextDraft)
+        if (String(raw).trim() === '') {
+          if (key === 'maxTokensPerTask' || key === 'maxCostPerTask') await applyAdvanced(key, null)
+          return
+        }
         const value = Number(raw)
         const bounds = ADVANCED_INPUT_BOUNDS[key]
-        if (raw === '' || !Number.isFinite(value) || !Number.isInteger(value)
+        if (raw === '' || !Number.isFinite(value)
+          || (!ADVANCED_DECIMAL_KEYS.has(key) && !Number.isInteger(value))
           || value < bounds[0] || value > bounds[1]) {
           return
         }
@@ -1709,7 +1888,7 @@ window.__ModuleLoader__.load({
                           disabled: busy,
                           min: ADVANCED_INPUT_BOUNDS[key][0],
                           max: ADVANCED_INPUT_BOUNDS[key][1],
-                          step: 1,
+                          step: ADVANCED_DECIMAL_KEYS.has(key) ? 0.01 : 1,
                           value: advancedInputValue(key),
                           onChange: (e) => {
                             advancedDraftRef.current = { ...advancedDraftRef.current, [key]: e.target.value }
@@ -1746,6 +1925,18 @@ window.__ModuleLoader__.load({
                         onChange: (e) => void applyAdvanced('incrementalReview', e.target.checked),
                       }),
                       h('span', { key: 'txt' }, copy.advancedLabels.incrementalReview),
+                    ]),
+                    h('label', { className: 'dsh-orch-role-row', key: 'budgetAction' }, [
+                      h('span', { key: 'n' }, copy.advancedLabels.budgetAction),
+                      h('select', {
+                        key: 's',
+                        className: 'dsh-orch-role-select',
+                        disabled: busy,
+                        value: typeof advancedValues.budgetAction === 'string' ? advancedValues.budgetAction : 'downgrade',
+                        onChange: (e) => void applyAdvanced('budgetAction', e.target.value),
+                      }, Object.entries(copy.budgetActionOptions).map(([value, label]) => (
+                        h('option', { key: value, value }, label)
+                      ))),
                     ]),
                   ])
                 : null,
@@ -1959,7 +2150,6 @@ window.__ModuleLoader__.load({
         h(ChevronRight, { className: 'dsh-orch-menu-chev', key: 'c' }),
       ])
     }
-
     function OrchestratorLiveDock({ store, ctx, sessionId }) {
       const state = useOrchestratorSession(store, ctx, sessionId)
       const [now, setNow] = useState(() => Date.now())
@@ -1993,7 +2183,13 @@ window.__ModuleLoader__.load({
         return () => window.clearTimeout(id)
       }, [bannerVisible, live?.updatedAt, live?.status])
 
-      if (!state.active || live === undefined) return null
+      if (!state.active) return null
+      const budget = state?.budget
+      const budgetText = budget !== undefined && budget !== null && budget.status !== 'ok'
+        ? `${budget.status === 'exceeded'
+            ? copy.budgetExceeded(budget.percent ?? '100%')
+            : copy.budgetWarning(budget.percent ?? '80%')}${budget.reason === 'cost' ? ` · ${copy.costMoneyLabel}` : budget.reason === 'tokens' ? ` · ${copy.costTokenLabel}` : ''}`
+        : undefined
 
       if (running) {
         const secs = typeof live.startedAt === 'number' ? Math.max(0, Math.floor((now - live.startedAt) / 1000)) : 0
@@ -2002,6 +2198,7 @@ window.__ModuleLoader__.load({
         if (typeof live.chars === 'number' && live.chars > 0) line += ` · ${live.chars}${copy.progressSuffix}`
         if (secs >= 15) line += ` · ${copy.waitedPrefix} ${secs}s`
         if (secs >= 35) line += ` · ${copy.interruptHint(state?.timeoutSeconds)}`
+        if (budgetText !== undefined) line += ` · ${budgetText}`
         return h('div', { className: 'dsh-orch-dock', role: 'status' }, [
           h('span', { className: 'dsh-orch-dot', key: 'd', 'aria-hidden': true }),
           h('span', { className: 'dsh-orch-dock-text', key: 't' }, line),
@@ -2023,13 +2220,14 @@ window.__ModuleLoader__.load({
       }
 
       if (bannerVisible) {
-        const textLine = live.status === 'review_pass'
+        let textLine = live.status === 'review_pass'
           ? `${copy.reviewPassDock}${live.summary ? ` · ${live.summary}` : ''}`
           : live.status === 'review_fail'
             ? `${copy.reviewFailDock}${live.summary ? ` · ${live.summary}` : ''}`
             : live.status === 'unavailable'
               ? `${copy.unavailableHint}${live.summary ? ` · ${live.summary}` : ''}`
               : copy.noConcerns
+        if (budgetText !== undefined) textLine += ` · ${budgetText}`
         const dataState = live.status === 'review_pass' ? 'pass' : (live.status === 'review_fail' || live.status === 'unavailable') ? 'fail' : 'info'
         return h('div', { className: 'dsh-orch-dock', 'data-state': dataState, role: 'status' }, [
           h(OrchestratorGlyph, { key: 'g' }),
@@ -2041,6 +2239,13 @@ window.__ModuleLoader__.load({
             'aria-label': copy.close,
             onClick: () => store.dismissDock(live.updatedAt),
           }, '×'),
+        ])
+      }
+
+      if (budgetText !== undefined) {
+        return h('div', { className: 'dsh-orch-dock', 'data-state': budget.status === 'exceeded' ? 'fail' : 'info', role: 'status' }, [
+          h(OrchestratorGlyph, { key: 'g' }),
+          h('span', { className: 'dsh-orch-dock-text', key: 't' }, budgetText),
         ])
       }
 
@@ -2387,20 +2592,7 @@ window.__ModuleLoader__.load({
         if (planner !== undefined) lines.push(`- Planner: ${planner}`)
         if (executor !== undefined) lines.push(`- Executor: ${executor}`)
       }
-      return lines.join('\n')
-    }
-
-    function gateTone(gate) {
-      if (gate === 'failed') return 'fail'
-      if (gate === 'passed') return 'pass'
-      return 'muted'
-    }
-
-    function gateLabel(gate) {
-      if (gate === 'failed') return copy.gateFailed
-      if (gate === 'passed') return copy.gatePassed
-      if (gate === 'exhausted') return copy.gateLimitReached
-      return copy.gateNeedsReview
+      return scrubExportContent(lines.join('\n'))
     }
 
     function SeatRow({ seat, onOpen }) {
@@ -2459,6 +2651,9 @@ window.__ModuleLoader__.load({
           cacheShare === undefined
             ? null
             : h('span', { key: 'cache', title: copy.spendCached }, cacheShare),
+          typeof seat.cost?.formatted === 'string'
+            ? h('span', { key: 'cost', title: copy.costEstimated }, seat.cost.formatted)
+            : null,
         ]),
       ])
     }
@@ -2850,12 +3045,31 @@ window.__ModuleLoader__.load({
       const doneTodos = todos.filter(todo => todo.status === 'completed').length
 
       const [copied, setCopied] = useState(false)
+      const [exportMessage, setExportMessage] = useState('')
       const copyRoundSummary = () => {
         if (!copyTextToClipboard(buildRoundSummary(snapshot))) return
         setCopied(true)
         if (typeof window !== 'undefined' && typeof window.setTimeout === 'function') {
           window.setTimeout(() => setCopied(false), 1500)
         }
+      }
+      const savePrExport = () => {
+        if (typeof fetch !== 'function') return
+        const sessionId = typeof snapshot?.sessionId === 'string' ? snapshot.sessionId : ''
+        if (sessionId.length === 0) return
+        void fetch('/api/orchestrator-mode/export', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          credentials: 'same-origin',
+          body: JSON.stringify({ sessionId, template: 'pr', content: buildPrDescription(snapshot) }),
+        }).then(async (response) => {
+          let detail
+          try { detail = await response.json() } catch {}
+          if (!response.ok) throw new Error(detail?.error ?? `HTTP ${response.status}`)
+          setExportMessage(copy.exportSaved(detail?.relativePath ?? ''))
+        }).catch(() => {
+          setExportMessage(copy.exportFailed)
+        })
       }
       const header = h('div', { className: 'dsh-orch-panel-head', key: 'head' }, [
         h('span', {
@@ -2985,6 +3199,24 @@ window.__ModuleLoader__.load({
                 : null,
               typeof onAction === 'function'
                 ? h('span', { className: 'dsh-orch-sec-actions', key: 'actions' }, [
+                    h('button', {
+                      key: 'copy-pr',
+                      type: 'button',
+                      className: 'dsh-orch-copy',
+                      onClick: () => copyTextToClipboard(buildPrDescription(snapshot)),
+                    }, copy.copyPr),
+                    h('button', {
+                      key: 'copy-trailer',
+                      type: 'button',
+                      className: 'dsh-orch-copy',
+                      onClick: () => copyTextToClipboard(buildCommitTrailer(snapshot)),
+                    }, copy.copyTrailer),
+                    h('button', {
+                      key: 'save-pr',
+                      type: 'button',
+                      className: 'dsh-orch-copy',
+                      onClick: () => savePrExport(),
+                    }, copy.saveExport),
                     reviewHistory.length > 0
                       ? h('button', {
                           key: 'reset',
@@ -3008,6 +3240,7 @@ window.__ModuleLoader__.load({
             typeof activeReview?.summary === 'string' && activeReview.summary.length > 0
               ? h('p', { className: 'dsh-orch-review-summary', key: 'summary' }, activeReview.summary)
               : null,
+            exportMessage ? h('div', { className: 'dsh-orch-hint', key: 'exportmsg' }, exportMessage) : null,
             reviewRequirements === undefined
               ? null
               : h('div', { className: 'dsh-orch-req-head', key: 'req' },
@@ -3131,17 +3364,85 @@ window.__ModuleLoader__.load({
           : ''
         taskLine = `${copy.usageTask}: ${taskUsage.calls} ${copy.seatCalls} · ↑${formatTokenCount(taskTotalIn)}${taskCached}${taskCacheWrite} ↓${formatTokenCount(taskUsage.output)}`
       }
-      const footer = usageBits.length > 0 || taskLine !== undefined
+      const costs = snapshot?.costs
+      const costBits = []
+      if (typeof costs?.planner?.formatted === 'string') costBits.push(`${copy.seatPlanner} ${costs.planner.formatted}`)
+      if (typeof costs?.executor?.formatted === 'string') costBits.push(`${copy.seatExecutor} ${costs.executor.formatted}`)
+      if (typeof costs?.task?.formatted === 'string') costBits.push(`${copy.costTask} ${costs.task.formatted}`)
+      if (costs?.turn !== undefined && typeof costs.turn.savingPercent === 'number'
+        && typeof costs.turn.formattedActual === 'string' && typeof costs.turn.formattedCounterfactual === 'string') {
+        costBits.push(`${copy.costCounterfactual} ${costs.turn.formattedCounterfactual} → ${copy.costActual} ${costs.turn.formattedActual} (${copy.costSaved} ${costs.turn.savingPercent.toFixed(1)}%)`)
+      } else if (costs?.turn !== undefined && typeof costs.turn.formattedActual === 'string') {
+        costBits.push(`${copy.costTurn} ${costs.turn.formattedActual}`)
+      }
+      const costLine = costBits.length > 0
+        ? costBits.join(' · ')
+        : (costs?.missing === true ? copy.costMissing : undefined)
+      const budget = snapshot?.budget
+      let budgetLine
+      if (budget !== undefined && budget !== null && budget.status !== 'ok') {
+        const percent = typeof budget.percent === 'string'
+          ? budget.percent
+          : (typeof budget.ratio === 'number' ? `${Math.floor(budget.ratio * 100)}%` : '')
+        const label = budget.status === 'exceeded' ? copy.budgetExceeded(percent) : copy.budgetWarning(percent)
+        const reason = budget.reason === 'cost' ? copy.costMoneyLabel : (budget.reason === 'tokens' ? copy.costTokenLabel : '')
+        const action = budget.status === 'exceeded'
+          ? (budget.action === 'stop' ? copy.budgetStopped : (budget.action === 'downgrade' ? copy.budgetDowngraded : ''))
+          : ''
+        budgetLine = [label, reason, action].filter(part => typeof part === 'string' && part.length > 0).join(' · ')
+      }
+      const metrics = snapshot?.metrics
+      const metricGroups = Array.isArray(metrics?.groups) ? metrics.groups : []
+      const statsSection = metrics === undefined
+        ? null
+        : h('section', { className: 'dsh-orch-sec', key: 'stats' }, [
+            h('div', { className: 'dsh-orch-sec-head', key: 'head' }, [
+              h('b', { key: 'b' }, copy.statsSection),
+              h('span', { className: 'dsh-orch-sec-count', key: 'c' }, metrics.enabled ? copy.statsWindow : ''),
+              metrics.enabled && metricGroups.length > 0 && typeof onAction === 'function'
+                ? h('span', { className: 'dsh-orch-sec-actions', key: 'actions' }, [
+                    h('button', {
+                      key: 'clear-stats',
+                      type: 'button',
+                      className: 'dsh-orch-mini',
+                      onClick: () => onAction('clear_metrics'),
+                    }, copy.statsClear),
+                  ])
+                : null,
+            ]),
+            !metrics.enabled
+              ? h('div', { className: 'dsh-orch-panel-status', key: 'off', style: { padding: 0 } }, copy.statsDisabled)
+              : metricGroups.length === 0
+                ? h('div', { className: 'dsh-orch-panel-status', key: 'empty', style: { padding: 0 } }, copy.statsEmpty)
+                : metricGroups.slice(0, 8).map((group, index) => h('div', {
+                    className: 'dsh-orch-metric-row',
+                    key: `g${index}`,
+                    'data-metric': group.key,
+                  }, [
+                    h('div', { className: 'dsh-orch-decision-q', key: 'name' },
+                      group.presetId ? `${copy.statsPreset}: ${group.presetId}` : (String(group.key ?? '').replace(/^models:/, '') || copy.statsUnknown)),
+                    h('div', { className: 'dsh-orch-hint', key: 'numbers' }, [
+                      `${group.tasks ?? 0} ${copy.statsTasks}`,
+                      `${copy.statsFirstPass} ${group.firstPassRate ?? '-'}%`,
+                      `${copy.statsAvgRounds} ${group.avgReviewRounds ?? '-'}`,
+                      `${copy.statsCache} ${group.cacheHitRate ?? '-'}%`,
+                      typeof group.avgCostFormatted === 'string' ? `${copy.statsAvgCost} ${group.avgCostFormatted}` : null,
+                    ].filter(Boolean).join(' · ')),
+                  ])),
+          ])
+      const footer = usageBits.length > 0 || taskLine !== undefined || costLine !== undefined || budgetLine !== undefined
         ? h('div', { className: 'dsh-orch-panel-foot', key: 'foot' }, [
             usageBits.length > 0
               ? h('div', { key: 'turn' }, `${copy.usageSection}: ${usageBits.join(' · ')}`)
               : null,
             taskLine === undefined ? null : h('div', { key: 'task' }, taskLine),
+            costLine === undefined ? null : h('div', { key: 'cost' }, costLine),
+            budgetLine === undefined ? null : h('div', { key: 'budget', 'data-budget': budget.status }, budgetLine),
           ])
         : null
 
       return h('div', { className: 'dsh-orch-panel' },
-        header, seatsSection, planSection, reviewSection, decisionsSection, checklistSection, stepsSection, footer)
+        header, seatsSection, planSection, reviewSection, decisionsSection, checklistSection, stepsSection, statsSection, footer)
     }
 
     function OrchestrationPage({ store, ctx, sessionId, visible, tab }) {
@@ -3211,6 +3512,15 @@ window.__ModuleLoader__.load({
       // Clicking a seat opens the dual-model settings on that role's tab.
       const openSettings = (tab) => store.openDialog(sessionId, null, tab)
       const runPanelAction = (action) => {
+        if (action === 'clear_metrics') {
+          void fetch('/api/orchestrator-mode/metrics', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            credentials: 'same-origin',
+            body: JSON.stringify({ action: 'clear' }),
+          }).then(() => data.retry?.()).catch(() => {})
+          return
+        }
         void store.runAction(sessionId, action)
           .then(() => data.retry?.())
           .catch(() => {})

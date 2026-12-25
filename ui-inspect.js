@@ -43,12 +43,12 @@ export function json(res, status, value) {
   res.end(JSON.stringify(value))
 }
 
-export async function readJson(req) {
+export async function readJson(req, maxBytes = MAX_BODY) {
   const chunks = []
   let size = 0
   for await (const chunk of req) {
     size += chunk.length
-    if (size > MAX_BODY) throw new Error('body too large')
+    if (size > maxBytes) throw new Error('body too large')
     chunks.push(chunk)
   }
   try {
@@ -979,6 +979,8 @@ export function reviewForSession(record, tailEvents, getFacts) {
       ...(typeof recorded.reviewTier === 'string' && recorded.reviewTier.length > 0
         ? { reviewTier: recorded.reviewTier }
         : {}),
+      ...(typeof recorded.provider === 'string' && recorded.provider.length > 0 ? { provider: recorded.provider } : {}),
+      ...(typeof recorded.model === 'string' && recorded.model.length > 0 ? { model: recorded.model } : {}),
       ...(typeof recorded.cacheHitRate === 'number' ? { cacheHitRate: recorded.cacheHitRate } : {}),
       ...(typeof recorded.at === 'number' ? { at: recorded.at } : {}),
       ...(recorded.fallback === undefined || recorded.fallback === null
@@ -1018,6 +1020,8 @@ export function reviewHistoryForSession(record, tailEvents, getFacts) {
         ...(typeof entry.reviewTier === 'string' && entry.reviewTier.length > 0
           ? { reviewTier: entry.reviewTier }
           : {}),
+        ...(typeof entry.provider === 'string' && entry.provider.length > 0 ? { provider: entry.provider } : {}),
+        ...(typeof entry.model === 'string' && entry.model.length > 0 ? { model: entry.model } : {}),
         ...(typeof entry.cacheHitRate === 'number' ? { cacheHitRate: entry.cacheHitRate } : {}),
         ...(typeof entry.at === 'number' ? { at: entry.at } : {}),
         ...(entry.fallback === undefined || entry.fallback === null

@@ -34,6 +34,10 @@
 - **按风险分级的审查策略（`reviewPolicy`）**：仅文档或微小改动默认走低推理强度（`trivial: 'skip'` 可直接跳过且不消耗调用）；命中 migrations / auth / workflows / `*.sql` / `Dockerfile` 等高危路径时强制高推理强度、完整 diff，并把 `diffMaxChars` 预算提高 50%。工具结果、面板与历史记录都会标注 `trivial · light` / `standard` / `high-risk`；有未解决 finding 时不会因跳过策略而放行。
 - **非 Git 工作区内容级证据**：回合开始时在内存里做轻量基线快照（最多 400 个文件、单文件 64 KB、总量 4 MB，敏感路径只留元数据不读内容），送审时用零依赖的 Myers 行级 diff 生成 unified diff；超限或缺少基线时退回文件清单并建议 `git init`，审查不中断。
 - **计划步骤结构化与偏离核对**：`orchestrator_plan` 的编号步骤解析为 `planSteps`，审查提示追加 `[plan vs. checklist]`（计划步骤、最新 todo、本轮编辑文件），审查 JSON 可返回 `planChecks: [{ step, status: done|skipped|deviated, note }]`；面板计划区逐步显示 `✓` / `⤼ 偏离` / `– 跳过`，旧格式计划仍照常显示。
+- **费用换算与节省对比**：配置 `pricing: { "provider/model": { input, output, cacheRead?, cacheWrite?, currency } }`（每百万 Token；宿主模型元数据带价格时优先）后，面板席位、本任务与本轮估算金额可见，并给出「若全程使用 Orchestrator」的反事实成本与节省比例；未配置单价时只显示 Token 并提示「未配置单价」。
+- **单任务预算闸**：`maxTokensPerTask` / `maxCostPerTask` 默认不设，达到 80% 在 Dock 与工具结果中预警；达到 100% 按 `budgetAction` 处理：`downgrade`（默认，后续调用切到 `stallSelection` / `fallbackSelection`）、`ask`（暂停并请用户确认）或 `stop`（停止调用并把闸门按 `exhausted` 放行）。预算按回合计数，新回合自动复位。
+- **本地统计（可选）**：`metrics: true`（默认关闭，只写本地不上传）时，每个回合结束向 `$DSH_HOME/orchestrator-mode/metrics.jsonl` 追加一行脱敏摘要（模型、审查轮次、结论、Token、成本、申诉统计），文件超过 5 MB 滚动保留最近记录；面板「统计」视图按预设 / 搭配聚合最近 30 天，支持清空。
+- **复盘导出增强**：除「本轮摘要」外新增「PR 描述」（变更概述、需求核对、审查结论、剩余 minor）与「提交尾注」（`Reviewed-by: Orchestrator <provider/model>`）模板；可将 PR 描述保存到仓库 `.dsh/reviews/<YYYYMMDD-HHmm>-<sessionId 前 8 位>.md`，写入接口沿用 loopback + 同源 JSON 校验且路径固定在仓库内。
 - **截图真的能「看」**：`orchestrator_review` 的 `screenshots` 会把工作区内的 PNG / JPEG / WebP / GIF 经 DSH 附件服务转为**真实图片附件**交给 Orchestrator；模型不支持图像或宿主缺少附件服务时自动退化为路径说明，绝不阻断审查。
 - **连续报错自动介入**：同一任务连续 2 次工具失败时，`agent/pre-step` 会触发 Orchestrator 轻量诊断（无异常输出 `NO_CONCERNS` 静默放行，有偏航则给出具体排查指令）。
 - **只读命令不误判脏状态**：Shell 工具通过 Git 仓库指纹（`status` + `HEAD` + 脏文件内容，不再跑全量 `git diff`）比对前后变更，`ls` / `git status` / 跑单测不会误触发交付审查；已存在的未跟踪文件被改写也能识别。
@@ -79,12 +83,15 @@
 | `stallSelection` | 未设置 | 自动卡点诊断专用的轻量模型（`{ provider, model, reasoningEffort? }`），未设时复用主 Orchestrator |
 | `reviewRulesFile` | `.dsh/orchestrator-review.md` | 仓库级审查红线文件（相对仓库根，限 4000 字）；设为 `false` 关闭 |
 | `fallbackSelection` | 未设置 | 主/备模型：主模型不可用（限流/超时）时自动用备用模型重试一次，并在结果与面板标注降级来源 |
-| `advanced` | 未设置 | 运行时参数覆盖：`maxReviewRounds` / `maxCallsPerTask` / `diffMaxChars` / `reviewThread` / `incrementalReview` / `timeoutSeconds`，保存后立即生效 |
+| `advanced` | 未设置 | 运行时参数覆盖：`maxReviewRounds` / `maxCallsPerTask` / `diffMaxChars` / `reviewThread` / `incrementalReview` / `timeoutSeconds` / `maxTokensPerTask` / `maxCostPerTask` / `budgetAction`，保存后立即生效 |
 | `reviewThread` | `'auto'` | 复核是否复用同一审查会话：`'auto'`（默认，前缀缓存可达时复用）、`'always'`、`'off'` |
 | `incrementalReview` | `true` | 复核时只发送自上次审查以来变化的文件；`false` 则每轮发送完整 diff |
 | `redactSecrets` | `true` | 送审前拒读敏感路径并把常见密钥替换为 `«redacted:<kind>»`；设为 `false` 恢复 0.7.1 行为 |
 | `sensitivePaths` | 未设置 | 追加的敏感路径 glob 列表（如 `["**/*.vault"]`），与内置规则一起生效 |
 | `reviewPolicy` | 未设置 | 按风险分级审查（未设置时使用默认：`trivial: 'light'`、`trivialLines: 10`、`docsPaths: ['**/*.md', 'docs/**']`、`riskPaths: ['**/migrations/**', '**/auth/**', '.github/workflows/**', '**/*.sql', 'Dockerfile']`）；`trivial: 'skip'` 可让仅文档/微小改动直接放行，命中 `riskPaths` 时强制高推理强度、fullDiff 并把 diff 预算提高 50%；设为 `false` 可关闭分级策略（始终按标准强度审查） |
+| `pricing` | 未设置 | 模型单价表（每百万 Token），如 `{"openai/gpt-4o":{"input":2.5,"output":10,"cacheRead":1.25,"currency":"USD"}}`；宿主模型元数据带价格时优先，缺失时只显示 Token |
+| `metrics` | `false` | 是否开启本地历史指标（只写 `$DSH_HOME/orchestrator-mode/metrics.jsonl`，不上传；5 MB 滚动，面板可清空） |
+| `budgetAction` | `downgrade` | 预算达到 100% 时的动作：`downgrade`（切到 stallSelection / fallbackSelection）、`ask`（暂停请用户确认）或 `stop`（停止调用，闸门按 exhausted 放行）；也可在 `advanced.budgetAction` 覆盖 |
 
 设置弹窗顶部还提供 **双模型搭配预设**：把当前 Orchestrator + 执行器 + 阶段强度存为命名预设，一键应用到当前对话（只影响这一段对话），或删除预设；`/orchestrator` 命令同样能搜索并应用已保存的搭配。对话框底部折叠的 **高级设置** 可直接调整审查节奏与预算（逐项边界校验，越界由宿主以 `400` 拒绝），保存后下一轮即生效，无需改 YAML 重启。
 

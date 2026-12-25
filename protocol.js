@@ -117,6 +117,9 @@ export const DEFAULT_PLUGIN_CONFIG = Object.freeze({
   redactSecrets: true,
   sensitivePaths: undefined,
   reviewPolicy: undefined,
+  pricing: undefined,
+  metrics: false,
+  budgetAction: 'downgrade',
 })
 
 export const SCREENSHOT_MEDIA_TYPES = new Map([
