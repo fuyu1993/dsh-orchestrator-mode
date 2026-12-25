@@ -1,6 +1,6 @@
 {
   "name": "@fuyu1993/dsh-orchestrator-mode",
-  "version": "0.7.1",
+  "version": "0.7.2",
   "type": "module",
   "description": "DSH Orchestrator mode inspired by Antigravity's Orchestrator setting: a top-tier Orchestrator model plans, decides, and reviews while a faster, cheaper Executor model does the retrieval, editing, builds, and tests — high-quality output with fewer tokens.",
   "license": "MIT",
@@ -62,7 +62,7 @@
   ],
   "engines": {
     "node": ">=22.14.0",
-    "dsh": "^0.3.0-rc.1"
+    "dsh": "^0.4.0-alpha.1"
   },
   "dsh": {
     "bundle": {
@@ -72,7 +72,6 @@
       "platform": "web",
       "immediately": true,
       "inject": [
-        "slots",
         "@deepseek-ai/dsh-client-ui-conversation"
       ]
     }

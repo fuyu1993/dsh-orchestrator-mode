@@ -1,0 +1,73 @@
+# Weekly compatibility guard: install the newest published DSH 0.4.x and run
+# npm run compat:check against it. A renamed Standard plugin, a changed config
+# key or a moved group fails this workflow before users report it.
+#
+# Also runnable by hand from the Actions tab.
+name: compat
+
+on:
+  schedule:
+    - cron: '17 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  latest-dsh-0-4:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Resolve the newest DSH 0.4.x
+        id: dsh
+        run: |
+          node --input-type=module <<'NODE'
+          import { execFileSync } from 'node:child_process'
+          import { appendFileSync } from 'node:fs'
+
+          const raw = JSON.parse(execFileSync('npm', ['view', '@deepseek-ai/dsh', 'versions', '--json'], { encoding: 'utf8' }))
+          const versions = (Array.isArray(raw) ? raw : [raw]).filter(version => /^0\.4\./.test(version))
+          if (versions.length === 0) throw new Error('no published DSH 0.4.x versions')
+          const parse = version => {
+            const dash = version.indexOf('-')
+            const core = (dash === -1 ? version : version.slice(0, dash)).split('.').map(Number)
+            const pre = dash === -1 ? [] : version.slice(dash + 1).split('.')
+            return { core, pre }
+          }
+          const compare = (a, b) => {
+            const pa = parse(a), pb = parse(b)
+            for (let i = 0; i < 3; i++) if (pa.core[i] !== pb.core[i]) return pa.core[i] - pb.core[i]
+            if (pa.pre.length === 0 || pb.pre.length === 0) return pb.pre.length - pa.pre.length
+            for (let i = 0; i < Math.max(pa.pre.length, pb.pre.length); i++) {
+              const x = pa.pre[i], y = pb.pre[i]
+              if (x === undefined) return -1
+              if (y === undefined) return 1
+              if (x === y) continue
+              const xn = /^\d+$/.test(x), yn = /^\d+$/.test(y)
+              if (xn && yn) return Number(x) - Number(y)
+              if (xn !== yn) return xn ? -1 : 1
+              return x < y ? -1 : 1
+            }
+            return 0
+          }
+          versions.sort(compare)
+          const version = versions[versions.length - 1]
+          appendFileSync(process.env.GITHUB_OUTPUT, `version=${version}\n`)
+          console.log(`newest DSH 0.4.x: ${version}`)
+          NODE
+
+      - name: Install DSH ${{ steps.dsh.outputs.version }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/dsh-compat"
+          cd "$RUNNER_TEMP/dsh-compat"
+          npm init -y >/dev/null
+          npm install --ignore-scripts --no-audit --no-fund "@deepseek-ai/dsh@${{ steps.dsh.outputs.version }}"
+
+      - name: Check compatibility
+        run: DSH_INSTALL_DIR="$RUNNER_TEMP/dsh-compat/node_modules/@deepseek-ai/dsh" node scripts/check-dsh-compat.mjs

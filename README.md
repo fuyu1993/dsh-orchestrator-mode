@@ -83,10 +83,10 @@
 
 ## 兼容性
 
-- **适配 DSH `0.3.0-rc.1`**：`package.json` 的 `engines.dsh` 声明为 `^0.3.0-rc.1`，更早的 `0.2.x` 安装会拒绝加载（`tool-office` 在 `0.2.3-alpha.2` 已改名为 `tool-document`，预设清单无法同时兼容两条版本线）。
-- **与 Standard 逐行对齐**：Orchestrator 预设重述 Standard 的完整插件清单（含 `tool-cordis`、`tool-document`），在仓库中升级 DSH 后可用 `npm run compat:check` 对照本机安装自检；清单变动会被 `test/standard-plugins.json` 快照挡下。
+- **适配 DSH `0.4.*`**：`package.json` 的 `engines.dsh` 声明为 `^0.4.0-alpha.1`（覆盖 0.4.*）；仍在 DSH `0.3.*` 的安装请留在 `v0.7.1`，两条版本线不能同时声明。
+- **Standard 清单对齐**：Orchestrator 预设补齐 0.4 新增的 `progress-updates`，移除已退役的 `workflow-ptc` / `tool-workflow` 与旧 `delegation` 分组。`npm run compat:check` 对照本机安装检查清单、分组路径、配置键、`dsh.client` 声明与 `engines.dsh`；`test/standard-plugins.json` 快照和每周 CI（`.github/workflows/compat.yml`）会在漂移时失败。
 - **仅有的两处刻意差异**：预设末尾追加本插件的 `orchestrator` 运行时（只属于 Orchestrator 模式）；`tool-fs` 显式 `applyPatch: false`，执行器不加载 `apply_patch` 以省下工具说明的 Token，编辑统一走 `edit`。
-- **Host 侧接口**：工具注册、`systemPrompt.section`、`llm.prepareCall`、`sessions`/`attachments`/`subagents` 服务与 `tools/execute`、`agent/pre-step`、`agent/turn-stopping`、`agent/inbox/inserted` 事件均按 `0.3.0-rc.1` 的签名工作；`tools/execute` 同时读取新字段 `arguments` 与旧字段 `args`。
+- **Host 侧接口**：工具注册、`systemPrompt.section`、`llm.prepareCall`、`sessions`/`attachments`/`subagents` 服务与 `tools/execute`、`agent/pre-step`、`agent/turn-stopping`、`agent/inbox/inserted` 事件均按 DSH `0.4.0-alpha.1` 的签名验证；`tools/execute` 仍同时读取 `arguments` 与旧字段 `args`。
 
 ## 文档
 
@@ -94,6 +94,8 @@
 - [实现细节](docs/DETAIL.md)：模块职责、接口与数据流。
 - [优化清单](docs/OPTIMIZATION.md)：第一轮 13 项优化建议的落地方案、验收标准与批次对照（已在 `0.2.1`–`0.3.0` 全部落地）。
 - [后续规划清单（v0.5.1 – v0.6.1）](docs/ROADMAP-v0.6.md)：以 `v0.5.0` 为基线，覆盖缓存口径修正、截图去重、无缓存自适应线程、边界 Bug 修复与性能/面板升级。
+- [规划清单（v0.6.4 – v0.7.1）](docs/ROADMAP-v0.7.md)：边界修复、性能收口、实测核验、按阶段模型、主备降级与搭配预设（20 项已全部落地）。
+- [迭代拓展建议与排期（v0.7.2 – v1.0.0）](docs/ROADMAP-v0.8.md)：先以 `v0.7.2` 适配 DSH 0.4.*，再做安全加固、审查质量、成本可视与预算、协同扩展、正式版稳定化；共 22 项功能条目与 4 项兼容条目，含版本顺序。
 
 ## 验证
 

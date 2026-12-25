@@ -1,6 +1,7 @@
 [
   "@deepseek-ai/dsh-agent-preset",
   "@deepseek-ai/dsh-persona",
+  "@deepseek-ai/dsh-progress-updates",
   "@deepseek-ai/dsh-agent-instructions",
   "@deepseek-ai/dsh-time-context",
   "@deepseek-ai/dsh-tool-bash",
@@ -19,8 +20,6 @@
   "@deepseek-ai/dsh-compaction-tool-result-pruner",
   "@deepseek-ai/dsh-tool-subagent-control",
   "@deepseek-ai/dsh-tool-subagent",
-  "@deepseek-ai/dsh-workflow-ptc",
-  "@deepseek-ai/dsh-tool-workflow",
   "@deepseek-ai/dsh-tool-ask-user",
   "@deepseek-ai/dsh-tool-todo",
   "@deepseek-ai/dsh-tool-web",
