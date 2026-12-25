@@ -154,6 +154,9 @@
       let styleInjected = false
       let dismissedAt = 0
       let sidebarReady = false
+      let recentSessionId
+      let recentActiveSessionId
+      let shortcutMode = 'unknown'
       const dialogHosts = []
 
       // A browser tab that stays open all day visits many conversations; the
@@ -208,7 +211,16 @@
       function openOrchestration(sessionId) {
         const sidebar = serviceOf(ctx, 'sidebarRight')
         if (sidebar === undefined) return false
+        let mounted
         try {
+          mounted = sidebar.mounted?.getSnapshot?.()
+        } catch {}
+        const explicit = typeof sessionId === 'string' && sessionId.length > 0
+        try {
+          if (explicit && mounted !== undefined && mounted !== sessionId && typeof sidebar.openTabIn === 'function') {
+            sidebar.openTabIn(sessionId, ORCH_TAB_KIND)
+            return true
+          }
           if (typeof sidebar.openTab === 'function') {
             sidebar.openTab(ORCH_TAB_KIND)
             return true
@@ -217,12 +229,103 @@
           // Fall back to the explicitly-session-scoped opener below.
         }
         try {
-          if (typeof sidebar.openTabIn === 'function' && typeof sessionId === 'string' && sessionId.length > 0) {
+          if (typeof sidebar.openTabIn === 'function' && explicit) {
             sidebar.openTabIn(sessionId, ORCH_TAB_KIND)
             return true
           }
         } catch {}
         return false
+      }
+
+      function noteSession(sessionId, active) {
+        if (typeof sessionId !== 'string' || sessionId.length === 0) return
+        recentSessionId = sessionId
+        if (active === true) recentActiveSessionId = sessionId
+      }
+
+      /** Current session (on screen / main view), else the most recent one seen. */
+      function resolveSessionId(sessionId) {
+        if (typeof sessionId === 'string' && sessionId.length > 0) return sessionId
+        try {
+          const mounted = serviceOf(ctx, 'sidebarRight')?.mounted?.getSnapshot?.()
+          if (typeof mounted === 'string' && mounted.length > 0) return mounted
+        } catch {}
+        try {
+          const byId = serviceOf(ctx, 'sessions')?.list?.getSnapshot?.()?.byId
+          if (byId !== null && typeof byId === 'object') {
+            for (const [id, row] of Object.entries(byId)) {
+              if (row !== null && typeof row === 'object' && (row.retainedBy?.mainView ?? 0) > 0) {
+                return typeof row.id === 'string' && row.id.length > 0 ? row.id : id
+              }
+            }
+          }
+        } catch {}
+        return recentActiveSessionId ?? recentSessionId
+      }
+
+      function isOrchestrationTab(tab) {
+        if (tab === null || tab === undefined || typeof tab !== 'object') return false
+        return tab.kind === ORCH_TAB_KIND || tab.contentId === ORCH_TAB_ID || tab.id === ORCH_TAB_ID
+      }
+
+      /** Shortcut only applies to known Orchestrator sessions (never Standard/subagents). */
+      function sessionAllowsOrchestration(sessionId) {
+        const status = sessionStatus(sessionId)
+        return status.isSubagent !== true
+          && !(status.presetKnown === true && status.active === false)
+      }
+
+      function canToggleOrchestration() {
+        const target = resolveSessionId()
+        return serviceOf(ctx, 'sidebarRight') !== undefined
+          && target !== undefined
+          && sessionAllowsOrchestration(target)
+      }
+
+      /** Open the panel, or close it when its tab is the visible active tab. */
+      function toggleOrchestration(sessionId) {
+        const sidebar = serviceOf(ctx, 'sidebarRight')
+        if (sidebar === undefined) return false
+        const target = resolveSessionId(sessionId)
+        try {
+          const active = typeof sidebar.active === 'function' ? sidebar.active() : undefined
+          if (isOrchestrationTab(active) && active.id !== undefined) {
+            const expanded = typeof sidebar.isExpanded === 'function' ? sidebar.isExpanded() : true
+            let mounted
+            try {
+              mounted = sidebar.mounted?.getSnapshot?.()
+            } catch {}
+            const sameSession = target === undefined || mounted === undefined || mounted === target
+            if (expanded === true && sameSession && typeof sidebar.close === 'function') {
+              sidebar.close(active.id)
+              return true
+            }
+          }
+        } catch {}
+        if (target !== undefined && !sessionAllowsOrchestration(target)) return false
+        return openOrchestration(target)
+      }
+
+      function setShortcutMode(mode) {
+        shortcutMode = mode
+      }
+
+      /** aria-keyshortcuts text: the host's effective binding, or the fallback Alt+O. */
+      function shortcutAria() {
+        if (shortcutMode === 'off') return undefined
+        const shortcuts = serviceOf(ctx, 'shortcuts')
+        if (shortcutMode === 'fallback' || shortcuts === undefined) {
+          return shortcutMode === 'fallback' ? ORCH_SHORTCUT_FALLBACK_ARIA : undefined
+        }
+        try {
+          const catalog = shortcuts.catalog?.getSnapshot?.()
+          if (Array.isArray(catalog)) {
+            const row = catalog.find(entry => entry?.id === ORCH_SHORTCUT_ID)
+            if (row === undefined) return undefined
+            return typeof row.aria === 'string' && row.aria.length > 0 ? row.aria : undefined
+          }
+        } catch {}
+        return ORCH_SHORTCUT_FALLBACK_ARIA
       }
 
       function sessionSummary(sessionId) {
@@ -529,6 +632,12 @@
         sidebarReady: () => sidebarReady,
         markSidebarReady,
         openOrchestration,
+        toggleOrchestration,
+        canToggleOrchestration,
+        resolveSessionId,
+        noteSession,
+        setShortcutMode,
+        shortcutAria,
       }
     }
 
@@ -573,6 +682,21 @@
         return store.retainPoll(sessionId, isRunning)
       }, [store, sessionId, state.active, isRunning])
 
+      // Re-render when the host shortcut catalog changes (e.g. a rebinding),
+      // so the entry button's aria-keyshortcuts tracks the effective binding.
+      useEffect(() => {
+        let off
+        try {
+          const catalog = serviceOf(ctx, 'shortcuts')?.catalog
+          if (typeof catalog?.subscribe === 'function') off = catalog.subscribe(() => setTick(n => n + 1))
+        } catch {}
+        return () => {
+          try {
+            if (typeof off === 'function') off()
+          } catch {}
+        }
+      }, [ctx])
+
+      store.noteSession(state.isSubagent === true ? undefined : sessionId, state.active === true)
       return state
     }
-

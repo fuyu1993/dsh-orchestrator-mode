@@ -1,6 +1,6 @@
 {
   "name": "@fuyu1993/dsh-orchestrator-mode",
-  "version": "0.9.1",
+  "version": "1.0.0",
   "type": "module",
   "description": "DSH Orchestrator mode inspired by Antigravity's Orchestrator setting: a top-tier Orchestrator model plans, decides, and reviews while a faster, cheaper Executor model does the retrieval, editing, builds, and tests — high-quality output with fewer tokens.",
   "license": "MIT",
@@ -37,6 +37,7 @@
   "exports": {
     ".": "./index.js",
     "./state": "./state.js",
+    "./state-migrations": "./state-migrations.js",
     "./evidence": "./evidence.js",
     "./review-verdict": "./review-verdict.js",
     "./review-policy": "./review-policy.js",
@@ -82,6 +83,7 @@
     "attribution.js",
     "runtime-limits.js",
     "result-notes.js",
+    "state-migrations.js",
     "change-tracker.js",
     "stall.js",
     "gate.js",

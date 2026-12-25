@@ -1,9 +1,110 @@
+    /** Register the panel toggle with the host shortcut service; conflicts stay silent. */
+    function registerOrchestrationShortcut(store, shortcuts) {
+      if (shortcuts === undefined || typeof shortcuts.register !== 'function') {
+        store.setShortcutMode('off')
+        return () => {}
+      }
+      let dispose
+      try {
+        dispose = shortcuts.register({
+          id: ORCH_SHORTCUT_ID,
+          label: () => copy.togglePanel,
+          aliases: ['orchestrator', 'orchestration panel', 'toggle orchestration panel'],
+          defaults: ORCH_SHORTCUT_DEFAULTS,
+          regions: ['page', 'editable', 'terminal'],
+          modals: [],
+          resolve: (context) => {
+            // Windows/macOS Desktop bindings override modal controls in the
+            // host; do not toggle the panel underneath an open modal.
+            if (context?.modal !== null && context?.modal !== undefined) return { status: 'pass' }
+            if (!store.canToggleOrchestration()) return { status: 'pass' }
+            return { status: 'handled', run: () => { store.toggleOrchestration() } }
+          },
+        })
+      } catch {
+        dispose = undefined
+      }
+      if (typeof dispose !== 'function') {
+        store.setShortcutMode('off')
+        return () => {}
+      }
+      store.setShortcutMode('host')
+      let released = false
+      return () => {
+        if (released) return
+        released = true
+        store.setShortcutMode('off')
+        try { dispose() } catch {}
+      }
+    }
+
+    function isEditableEventTarget(target) {
+      if (target === null || target === undefined) return false
+      const tag = typeof target.tagName === 'string' ? target.tagName.toUpperCase() : ''
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true
+      if (target.isContentEditable === true) return true
+      try {
+        return typeof target.closest === 'function'
+          && target.closest('[contenteditable="true"], [role="textbox"], [role="dialog"], [aria-modal="true"]') !== null
+      } catch {
+        return false
+      }
+    }
+
+    /** Alt+O fallback used only when the host exposes no shortcut service. */
+    function installFallbackOrchestrationShortcut(store) {
+      if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return () => {}
+      const onKeyDown = (event) => {
+        if (event === null || event === undefined) return
+        if (event.defaultPrevented === true || event.repeat === true || event.isComposing === true) return
+        if (event.altKey !== true || event.ctrlKey === true || event.metaKey === true || event.shiftKey === true) return
+        const code = typeof event.code === 'string' ? event.code : ''
+        const key = typeof event.key === 'string' ? event.key.toLowerCase() : ''
+        if (code !== 'KeyO' && key !== 'o' && key !== 'ø') return
+        if (isEditableEventTarget(event.target)) return
+        if (store.toggleOrchestration() === true) event.preventDefault?.()
+      }
+      window.addEventListener('keydown', onKeyDown)
+      return () => {
+        try { window.removeEventListener('keydown', onKeyDown) } catch {}
+      }
+    }
+
+    /**
+     * Host-managed when `shortcuts` is available (rebindable in host settings);
+     * otherwise a safe global Alt+O listener. A late-mounting host service
+     * replaces the fallback, and a conflicting registration is skipped silently.
+     */
+    function installOrchestrationShortcut(ctx, store) {
+      const shortcutsNow = serviceOf(ctx, 'shortcuts')
+      if (shortcutsNow !== undefined) return registerOrchestrationShortcut(store, shortcutsNow)
+      let disposeFallback = installFallbackOrchestrationShortcut(store)
+      let hostBound = false
+      store.setShortcutMode('fallback')
+      try {
+        ctx.inject?.(['shortcuts'], (scope) => {
+          if (hostBound) return
+          const shortcuts = serviceOf(scope, 'shortcuts') ?? serviceOf(ctx, 'shortcuts')
+          if (shortcuts === undefined) return
+          hostBound = true
+          try { disposeFallback() } catch {}
+          disposeFallback = () => {}
+          scope.effect(() => registerOrchestrationShortcut(store, shortcuts), 'orchestrator-mode: panel shortcut')
+        })
+      } catch {}
+      return () => {
+        try { disposeFallback() } catch {}
+        disposeFallback = () => {}
+      }
+    }
+
     return {
       inject: ['slots'],
       apply(ctx) {
         const store = createStore(ctx)
         ctx.effect(() => store.ensureStyle(), 'orchestrator-mode: styles')
         ctx.effect(() => installOrchestrationTab(ctx, store), 'orchestrator-mode: orchestration tab')
+        ctx.effect(() => installOrchestrationShortcut(ctx, store), 'orchestrator-mode: panel shortcut')
 
         try {
           const remote = ctx.get?.('remote')

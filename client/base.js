@@ -51,6 +51,22 @@ window.__ModuleLoader__.load({
     const FOCUSABLE_SELECTOR = 'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
     const ORCH_POLL_IDLE_MS = 8_000
     const ORCH_POLL_ERROR_MS = 15_000
+    // Panel toggle shortcut. Desktop keeps the plain Alt+O default; the host's
+    // Web profiles reject single-modifier Alt+O and reserve Mod+Alt+O for the
+    // workspace picker, so Web gets the three-modifier Mod+Alt+Shift+O chord.
+    // Web Linux stays unbound: its host profile only admits Mod+/, Mod+Shift+,
+    // and Mod+Shift+. defaults, all already taken by host commands.
+    const ORCH_SHORTCUT_ID = 'orchestrator-mode.toggle'
+    const ORCH_SHORTCUT_ALT_O = { code: 'KeyO', modifiers: ['alt'] }
+    const ORCH_SHORTCUT_WEB = { code: 'KeyO', modifiers: ['primary', 'alt', 'shift'] }
+    const ORCH_SHORTCUT_DEFAULTS = {
+      'desktop:macos': ORCH_SHORTCUT_ALT_O,
+      'desktop:windows': ORCH_SHORTCUT_ALT_O,
+      'desktop:linux': ORCH_SHORTCUT_ALT_O,
+      'web:macos': ORCH_SHORTCUT_WEB,
+      'web:windows': ORCH_SHORTCUT_WEB,
+    }
+    const ORCH_SHORTCUT_FALLBACK_ARIA = 'Alt+O'
 
     /** Read a Cordis service without letting an absent registry throw during load. */
     function serviceOf(target, name) {
@@ -303,4 +319,66 @@ window.__ModuleLoader__.load({
       if (gate === 'passed') return copy.gatePassed
       if (gate === 'exhausted') return copy.gateLimitReached
       return copy.gateNeedsReview
+    }
+
+    /** Gate text for the polite live region: a clean gate has its own wording. */
+    function gateLiveLabel(gate) {
+      if (gate === undefined || gate === 'clean') return copy.gateClean
+      return gateLabel(gate)
+    }
+
+    function reviewVerdictLabel(verdict) {
+      if (verdict === 'pass') return copy.reviewPassShort
+      if (verdict === 'pass_with_notes') return copy.reviewNotesShort
+      if (verdict === 'fail') return copy.reviewFailShort
+      return copy.reviewUnavailableShort
+    }
+
+    /** Screen-reader summary of one seat: role, model, effort, state and usage. */
+    function seatAriaLabel(seat, role) {
+      const modelLabel = seat?.disabled === true
+        ? copy.seatDisabled
+        : (seat?.name ?? seat?.model ?? copy.seatUnset)
+      const parts = [role === 'planner' ? copy.seatPlanner : copy.seatExecutor, modelLabel]
+      if (typeof seat?.reasoningEffort === 'string' && seat.reasoningEffort.length > 0) parts.push(seat.reasoningEffort)
+      if (seat?.active === true) parts.push(copy.seatActive)
+      if (typeof seat?.calls === 'number') parts.push(`${seat.calls} ${copy.seatCalls}`)
+      if (typeof seat?.inputTokens === 'number' || typeof seat?.outputTokens === 'number') {
+        parts.push(`${copy.tokenIn} ${formatTokenCount(seat?.inputTokens)} / ${copy.tokenOut} ${formatTokenCount(seat?.outputTokens)}`)
+      }
+      if (typeof seat?.cacheHitRate === 'number') parts.push(`${seat.cacheHitRate}% ${copy.spendCached}`)
+      else if (typeof seat?.calls === 'number' && seat.calls > 0 && seat?.cacheReported === false) parts.push(copy.cacheUnreported)
+      if (typeof seat?.cost?.formatted === 'string') parts.push(`${copy.costEstimated} ${seat.cost.formatted}`)
+      return parts.join(' · ')
+    }
+
+    /** Screen-reader summary of one review round in the trail. */
+    function reviewRoundAriaLabel(entry, index, selected) {
+      const round = typeof entry?.round === 'number' ? entry.round : index + 1
+      const parts = [
+        `${copy.turnPrefix} ${round} ${copy.turnSuffix}`.trim(),
+        reviewVerdictLabel(entry?.verdict),
+      ]
+      const findings = Array.isArray(entry?.findings) ? entry.findings.length : 0
+      if (findings > 0) parts.push(`${copy.reviewFindings} ${findings}`)
+      const resolved = Array.isArray(entry?.resolvedFindings) ? entry.resolvedFindings.length : 0
+      parts.push(`${copy.reviewTrailResolved} ${resolved}`)
+      if (typeof entry?.summary === 'string' && entry.summary.length > 0) parts.push(entry.summary)
+      return parts.join(' · ')
+    }
+
+    function findingAriaLabel(severity, location, problem, statusLabel, hints) {
+      return [severity, location, problem, statusLabel, ...(Array.isArray(hints) ? hints : [])]
+        .filter(part => typeof part === 'string' && part.length > 0)
+        .join(' · ')
+    }
+
+    /** Next review round for a trail key; -1 when the key is not a trail key. */
+    function nextReviewIndex(key, index, count) {
+      if (!(count > 0)) return -1
+      if (key === 'ArrowLeft') return (index - 1 + count) % count
+      if (key === 'ArrowRight') return (index + 1) % count
+      if (key === 'Home') return 0
+      if (key === 'End') return count - 1
+      return -1
     }

@@ -19,6 +19,7 @@
       const [selectedProfile, setSelectedProfile] = useState('')
       const [profileName, setProfileName] = useState('')
       const [profileError, setProfileError] = useState(undefined)
+      const [recoveryDismissing, setRecoveryDismissing] = useState(false)
       const [advancedDraft, setAdvancedDraft] = useState({})
       // Mirrors `advancedDraft` synchronously: blur/Enter can fire before React
       // has re-rendered the field, and the commit must see the typed value.
@@ -260,6 +261,20 @@
         await applyAdvanced(key, value)
       }
 
+      const dismissRecoveryNotice = async () => {
+        setRecoveryDismissing(true)
+        try {
+          await fetch('/api/orchestrator-mode/select', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ acknowledgeRecoveryNotice: true }),
+          })
+        } catch {}
+        setRecoveryDismissing(false)
+        await store.load(sessionId, true, false).catch(() => {})
+      }
+
       const spendLine = formatSpend(state.usage)
 
       return ReactDOM.createPortal(
@@ -290,11 +305,25 @@
               onClick: () => store.closeDialog(),
             }, '×'),
           ]),
+          state.recoveryNotice !== undefined && state.recoveryNotice !== null
+            ? h('div', { className: 'dsh-orch-warn', key: 'recoveryNotice', role: 'status' }, [
+                h('strong', { key: 'title' }, copy.recoveryNoticeTitle),
+                h('div', { key: 'message' }, state.recoveryNotice.message ?? ''),
+                h('button', {
+                  key: 'dismiss',
+                  type: 'button',
+                  className: 'dsh-orch-mini',
+                  disabled: recoveryDismissing,
+                  onClick: () => void dismissRecoveryNotice(),
+                }, copy.recoveryNoticeDismiss),
+              ])
+            : null,
           // v0.7.1 #19: saved pairings apply to this chat only.
           h('div', { className: 'dsh-orch-profiles', key: 'profiles' }, [
             h('select', {
               key: 'pick',
               className: 'dsh-orch-profile-select',
+              'aria-label': copy.profileNone,
               value: selectedProfile,
               disabled: busy,
               onChange: (e) => setSelectedProfile(e.target.value),
@@ -314,6 +343,7 @@
               type: 'text',
               className: 'dsh-orch-profile-name',
               placeholder: copy.profileNamePlaceholder,
+              'aria-label': copy.profileNamePlaceholder,
               value: profileName,
               maxLength: 60,
               disabled: busy,
@@ -520,6 +550,7 @@
               type: 'search',
               className: 'dsh-orch-search',
               placeholder: copy.searchPlaceholder,
+              'aria-label': copy.searchPlaceholder,
               value: query,
               onChange: (e) => setQuery(e.target.value),
             }),
@@ -608,6 +639,7 @@
                   key: 'panel',
                   type: 'button',
                   className: 'dsh-orch-btn',
+                  'aria-label': copy.openPanel,
                   style: { marginRight: 'auto' },
                   onClick: () => {
                     store.openOrchestration(sessionId)
@@ -619,6 +651,7 @@
               key: 'refresh',
               type: 'button',
               className: 'dsh-orch-btn',
+              'aria-label': copy.refresh,
               disabled: busy,
               onClick: () => void store.load(sessionId, true, true).catch(e => setError(e instanceof Error ? e.message : String(e))),
             }, copy.refresh),
@@ -626,6 +659,7 @@
               key: 'done',
               type: 'button',
               className: 'dsh-orch-btn',
+              'aria-label': copy.close,
               onClick: () => store.closeDialog(),
             }, copy.close),
           ]),

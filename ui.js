@@ -19,6 +19,8 @@ import {
   freshStore,
   getLiveStatus,
   getOrchestratorControls,
+  getStoreRecoveryNotice,
+  clearStoreRecoveryNotice,
   getRuntimeDefaults,
   getSessionOrchestration,
   getTaskUsage,
@@ -249,6 +251,7 @@ export function apply(ctx) {
       const budget = session === undefined
         ? undefined
         : await budgetSummary(effective, getTurnPlannerUsage(rootId, userMessageCount))
+      const recoveryNotice = getStoreRecoveryNotice()
 
       return json(res, 200, {
         active,
@@ -282,6 +285,7 @@ export function apply(ctx) {
         ...(live === undefined ? {} : { live }),
         ...(usage === undefined ? {} : { usage }),
         ...(budget === undefined ? {} : { budget }),
+        ...(recoveryNotice === undefined ? {} : { recoveryNotice }),
         ...(withProviders ? { providers: await readCatalogue(refresh) } : {}),
       })
     },
@@ -480,6 +484,10 @@ export function apply(ctx) {
       }
       if (body.onReviewComplete !== undefined) {
         return json(res, 400, { error: 'onReviewComplete can only be configured in cordis.patch.yml or the local preference file' })
+      }
+      if (body.acknowledgeRecoveryNotice === true) {
+        clearStoreRecoveryNotice()
+        return json(res, 200, { ok: true, acknowledged: true })
       }
 
       const sessionIdParam = typeof body.sessionId === 'string' && body.sessionId.length > 0

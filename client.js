@@ -52,6 +52,22 @@ window.__ModuleLoader__.load({
     const FOCUSABLE_SELECTOR = 'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
     const ORCH_POLL_IDLE_MS = 8_000
     const ORCH_POLL_ERROR_MS = 15_000
+    // Panel toggle shortcut. Desktop keeps the plain Alt+O default; the host's
+    // Web profiles reject single-modifier Alt+O and reserve Mod+Alt+O for the
+    // workspace picker, so Web gets the three-modifier Mod+Alt+Shift+O chord.
+    // Web Linux stays unbound: its host profile only admits Mod+/, Mod+Shift+,
+    // and Mod+Shift+. defaults, all already taken by host commands.
+    const ORCH_SHORTCUT_ID = 'orchestrator-mode.toggle'
+    const ORCH_SHORTCUT_ALT_O = { code: 'KeyO', modifiers: ['alt'] }
+    const ORCH_SHORTCUT_WEB = { code: 'KeyO', modifiers: ['primary', 'alt', 'shift'] }
+    const ORCH_SHORTCUT_DEFAULTS = {
+      'desktop:macos': ORCH_SHORTCUT_ALT_O,
+      'desktop:windows': ORCH_SHORTCUT_ALT_O,
+      'desktop:linux': ORCH_SHORTCUT_ALT_O,
+      'web:macos': ORCH_SHORTCUT_WEB,
+      'web:windows': ORCH_SHORTCUT_WEB,
+    }
+    const ORCH_SHORTCUT_FALLBACK_ARIA = 'Alt+O'
 
     /** Read a Cordis service without letting an absent registry throw during load. */
     function serviceOf(target, name) {
@@ -305,6 +321,68 @@ window.__ModuleLoader__.load({
       if (gate === 'exhausted') return copy.gateLimitReached
       return copy.gateNeedsReview
     }
+
+    /** Gate text for the polite live region: a clean gate has its own wording. */
+    function gateLiveLabel(gate) {
+      if (gate === undefined || gate === 'clean') return copy.gateClean
+      return gateLabel(gate)
+    }
+
+    function reviewVerdictLabel(verdict) {
+      if (verdict === 'pass') return copy.reviewPassShort
+      if (verdict === 'pass_with_notes') return copy.reviewNotesShort
+      if (verdict === 'fail') return copy.reviewFailShort
+      return copy.reviewUnavailableShort
+    }
+
+    /** Screen-reader summary of one seat: role, model, effort, state and usage. */
+    function seatAriaLabel(seat, role) {
+      const modelLabel = seat?.disabled === true
+        ? copy.seatDisabled
+        : (seat?.name ?? seat?.model ?? copy.seatUnset)
+      const parts = [role === 'planner' ? copy.seatPlanner : copy.seatExecutor, modelLabel]
+      if (typeof seat?.reasoningEffort === 'string' && seat.reasoningEffort.length > 0) parts.push(seat.reasoningEffort)
+      if (seat?.active === true) parts.push(copy.seatActive)
+      if (typeof seat?.calls === 'number') parts.push(`${seat.calls} ${copy.seatCalls}`)
+      if (typeof seat?.inputTokens === 'number' || typeof seat?.outputTokens === 'number') {
+        parts.push(`${copy.tokenIn} ${formatTokenCount(seat?.inputTokens)} / ${copy.tokenOut} ${formatTokenCount(seat?.outputTokens)}`)
+      }
+      if (typeof seat?.cacheHitRate === 'number') parts.push(`${seat.cacheHitRate}% ${copy.spendCached}`)
+      else if (typeof seat?.calls === 'number' && seat.calls > 0 && seat?.cacheReported === false) parts.push(copy.cacheUnreported)
+      if (typeof seat?.cost?.formatted === 'string') parts.push(`${copy.costEstimated} ${seat.cost.formatted}`)
+      return parts.join(' · ')
+    }
+
+    /** Screen-reader summary of one review round in the trail. */
+    function reviewRoundAriaLabel(entry, index, selected) {
+      const round = typeof entry?.round === 'number' ? entry.round : index + 1
+      const parts = [
+        `${copy.turnPrefix} ${round} ${copy.turnSuffix}`.trim(),
+        reviewVerdictLabel(entry?.verdict),
+      ]
+      const findings = Array.isArray(entry?.findings) ? entry.findings.length : 0
+      if (findings > 0) parts.push(`${copy.reviewFindings} ${findings}`)
+      const resolved = Array.isArray(entry?.resolvedFindings) ? entry.resolvedFindings.length : 0
+      parts.push(`${copy.reviewTrailResolved} ${resolved}`)
+      if (typeof entry?.summary === 'string' && entry.summary.length > 0) parts.push(entry.summary)
+      return parts.join(' · ')
+    }
+
+    function findingAriaLabel(severity, location, problem, statusLabel, hints) {
+      return [severity, location, problem, statusLabel, ...(Array.isArray(hints) ? hints : [])]
+        .filter(part => typeof part === 'string' && part.length > 0)
+        .join(' · ')
+    }
+
+    /** Next review round for a trail key; -1 when the key is not a trail key. */
+    function nextReviewIndex(key, index, count) {
+      if (!(count > 0)) return -1
+      if (key === 'ArrowLeft') return (index - 1 + count) % count
+      if (key === 'ArrowRight') return (index + 1) % count
+      if (key === 'Home') return 0
+      if (key === 'End') return count - 1
+      return -1
+    }
     const zh = typeof navigator !== 'undefined' && /^zh/i.test(navigator.language ?? '')
     const copy = zh
       ? {
@@ -317,6 +395,8 @@ window.__ModuleLoader__.load({
           noneDesc: '不调用 Orchestrator，仅保留当前执行器与标准模式能力',
           title: 'Orchestrator 双模型设置',
           subtitle: '更强、更聪明的 Orchestrator 负责规划、设计决策与最终审查；更快、更实惠的执行器负责检索、编辑、构建与测试，用更少 Token 获得高质量输出。',
+          recoveryNoticeTitle: '偏好文件已恢复',
+          recoveryNoticeDismiss: '知道了',
           tabOrch: 'Orchestrator 模型',
           tabOrchHint: '规划任务 · 设计决策 · 审查最终结果（建议顶尖模型）',
           tabExec: '执行器模型',
@@ -365,6 +445,7 @@ window.__ModuleLoader__.load({
           thinkingLabel: '思考',
           cmdLabel: 'Orchestrator',
           cmdDesc: '为当前对话或默认配置指定 Orchestrator / 执行器模型',
+          togglePanel: '打开或关闭编排面板',
           cmdAdvanced: '打开 Orchestrator & 执行器完整设置…',
           cmdAdvancedDetail: '同时配置 Orchestrator、执行器模型、推理强度与质量闸门',
           phasePlan: 'Orchestrator 规划任务中',
@@ -522,6 +603,7 @@ window.__ModuleLoader__.load({
           gateFailed: '闸门锁定',
           gatePassed: '已通过',
           gateLimitReached: '达上限放行',
+          gateClean: '无需审查',
           reviewPassShort: '审查通过',
           reviewNotesShort: '通过·有备注',
           reviewFailShort: '审查未通过',
@@ -544,6 +626,8 @@ window.__ModuleLoader__.load({
           noneDesc: 'Keep Standard capabilities without calling an Orchestrator model',
           title: 'Orchestrator dual-model settings',
           subtitle: 'Pair a stronger Orchestrator model (planning, design decisions, final review) with a faster, lower-cost Executor model (search, edit, build, test) for high quality with fewer tokens.',
+          recoveryNoticeTitle: 'Preferences recovered',
+          recoveryNoticeDismiss: 'Got it',
           tabOrch: 'Orchestrator model',
           tabOrchHint: 'Task planning · design decisions · final review (top-tier model recommended)',
           tabExec: 'Executor model',
@@ -592,6 +676,7 @@ window.__ModuleLoader__.load({
           thinkingLabel: 'thinking',
           cmdLabel: 'Orchestrator',
           cmdDesc: 'Set Orchestrator / Executor models for this chat or globally',
+          togglePanel: 'Toggle the orchestration panel',
           cmdAdvanced: 'Open Orchestrator & Executor settings…',
           cmdAdvancedDetail: 'Configure Orchestrator, Executor, reasoning effort, and quality gate',
           phasePlan: 'Orchestrator planning',
@@ -749,6 +834,7 @@ window.__ModuleLoader__.load({
           gateFailed: 'Gate locked',
           gatePassed: 'Passed',
           gateLimitReached: 'Limit reached',
+          gateClean: 'No review needed',
           reviewPassShort: 'Review passed',
           reviewNotesShort: 'Passed with notes',
           reviewFailShort: 'Review failed',
@@ -964,8 +1050,9 @@ window.__ModuleLoader__.load({
       .dsh-orch-panel-status{padding:16px 12px;color:var(--dsw-alias-label-secondary,#666);font-size:12px;line-height:1.65}
       .dsh-orch-panel-foot{display:flex;flex-direction:column;gap:2px;padding:10px 12px 14px;color:var(--dsw-alias-label-tertiary,#888);font-size:11px;line-height:1.6}
       .dsh-orch-panel-foot b{font-weight:600;color:var(--dsw-alias-label-secondary,#666)}
+      .dsh-orch-sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
+      .dsh-orch-review-round:focus-visible,.dsh-orch-copy:focus-visible,.dsh-orch-mini:focus-visible,.dsh-orch-btn:focus-visible,.dsh-orch-filter:focus-visible,.dsh-orch-plan-link:focus-visible,.dsh-orch-roles-toggle:focus-visible,.dsh-orch-step[data-clickable=true]:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary,#2ea8fb);outline-offset:2px}
     `
-
     function OrchestratorGlyph(props) {
       return h('svg', {
         viewBox: '0 0 16 16',
@@ -1122,6 +1209,9 @@ window.__ModuleLoader__.load({
       let styleInjected = false
       let dismissedAt = 0
       let sidebarReady = false
+      let recentSessionId
+      let recentActiveSessionId
+      let shortcutMode = 'unknown'
       const dialogHosts = []
 
       // A browser tab that stays open all day visits many conversations; the
@@ -1176,7 +1266,16 @@ window.__ModuleLoader__.load({
       function openOrchestration(sessionId) {
         const sidebar = serviceOf(ctx, 'sidebarRight')
         if (sidebar === undefined) return false
+        let mounted
         try {
+          mounted = sidebar.mounted?.getSnapshot?.()
+        } catch {}
+        const explicit = typeof sessionId === 'string' && sessionId.length > 0
+        try {
+          if (explicit && mounted !== undefined && mounted !== sessionId && typeof sidebar.openTabIn === 'function') {
+            sidebar.openTabIn(sessionId, ORCH_TAB_KIND)
+            return true
+          }
           if (typeof sidebar.openTab === 'function') {
             sidebar.openTab(ORCH_TAB_KIND)
             return true
@@ -1185,12 +1284,103 @@ window.__ModuleLoader__.load({
           // Fall back to the explicitly-session-scoped opener below.
         }
         try {
-          if (typeof sidebar.openTabIn === 'function' && typeof sessionId === 'string' && sessionId.length > 0) {
+          if (typeof sidebar.openTabIn === 'function' && explicit) {
             sidebar.openTabIn(sessionId, ORCH_TAB_KIND)
             return true
           }
         } catch {}
         return false
+      }
+
+      function noteSession(sessionId, active) {
+        if (typeof sessionId !== 'string' || sessionId.length === 0) return
+        recentSessionId = sessionId
+        if (active === true) recentActiveSessionId = sessionId
+      }
+
+      /** Current session (on screen / main view), else the most recent one seen. */
+      function resolveSessionId(sessionId) {
+        if (typeof sessionId === 'string' && sessionId.length > 0) return sessionId
+        try {
+          const mounted = serviceOf(ctx, 'sidebarRight')?.mounted?.getSnapshot?.()
+          if (typeof mounted === 'string' && mounted.length > 0) return mounted
+        } catch {}
+        try {
+          const byId = serviceOf(ctx, 'sessions')?.list?.getSnapshot?.()?.byId
+          if (byId !== null && typeof byId === 'object') {
+            for (const [id, row] of Object.entries(byId)) {
+              if (row !== null && typeof row === 'object' && (row.retainedBy?.mainView ?? 0) > 0) {
+                return typeof row.id === 'string' && row.id.length > 0 ? row.id : id
+              }
+            }
+          }
+        } catch {}
+        return recentActiveSessionId ?? recentSessionId
+      }
+
+      function isOrchestrationTab(tab) {
+        if (tab === null || tab === undefined || typeof tab !== 'object') return false
+        return tab.kind === ORCH_TAB_KIND || tab.contentId === ORCH_TAB_ID || tab.id === ORCH_TAB_ID
+      }
+
+      /** Shortcut only applies to known Orchestrator sessions (never Standard/subagents). */
+      function sessionAllowsOrchestration(sessionId) {
+        const status = sessionStatus(sessionId)
+        return status.isSubagent !== true
+          && !(status.presetKnown === true && status.active === false)
+      }
+
+      function canToggleOrchestration() {
+        const target = resolveSessionId()
+        return serviceOf(ctx, 'sidebarRight') !== undefined
+          && target !== undefined
+          && sessionAllowsOrchestration(target)
+      }
+
+      /** Open the panel, or close it when its tab is the visible active tab. */
+      function toggleOrchestration(sessionId) {
+        const sidebar = serviceOf(ctx, 'sidebarRight')
+        if (sidebar === undefined) return false
+        const target = resolveSessionId(sessionId)
+        try {
+          const active = typeof sidebar.active === 'function' ? sidebar.active() : undefined
+          if (isOrchestrationTab(active) && active.id !== undefined) {
+            const expanded = typeof sidebar.isExpanded === 'function' ? sidebar.isExpanded() : true
+            let mounted
+            try {
+              mounted = sidebar.mounted?.getSnapshot?.()
+            } catch {}
+            const sameSession = target === undefined || mounted === undefined || mounted === target
+            if (expanded === true && sameSession && typeof sidebar.close === 'function') {
+              sidebar.close(active.id)
+              return true
+            }
+          }
+        } catch {}
+        if (target !== undefined && !sessionAllowsOrchestration(target)) return false
+        return openOrchestration(target)
+      }
+
+      function setShortcutMode(mode) {
+        shortcutMode = mode
+      }
+
+      /** aria-keyshortcuts text: the host's effective binding, or the fallback Alt+O. */
+      function shortcutAria() {
+        if (shortcutMode === 'off') return undefined
+        const shortcuts = serviceOf(ctx, 'shortcuts')
+        if (shortcutMode === 'fallback' || shortcuts === undefined) {
+          return shortcutMode === 'fallback' ? ORCH_SHORTCUT_FALLBACK_ARIA : undefined
+        }
+        try {
+          const catalog = shortcuts.catalog?.getSnapshot?.()
+          if (Array.isArray(catalog)) {
+            const row = catalog.find(entry => entry?.id === ORCH_SHORTCUT_ID)
+            if (row === undefined) return undefined
+            return typeof row.aria === 'string' && row.aria.length > 0 ? row.aria : undefined
+          }
+        } catch {}
+        return ORCH_SHORTCUT_FALLBACK_ARIA
       }
 
       function sessionSummary(sessionId) {
@@ -1497,6 +1687,12 @@ window.__ModuleLoader__.load({
         sidebarReady: () => sidebarReady,
         markSidebarReady,
         openOrchestration,
+        toggleOrchestration,
+        canToggleOrchestration,
+        resolveSessionId,
+        noteSession,
+        setShortcutMode,
+        shortcutAria,
       }
     }
 
@@ -1541,9 +1737,24 @@ window.__ModuleLoader__.load({
         return store.retainPoll(sessionId, isRunning)
       }, [store, sessionId, state.active, isRunning])
 
+      // Re-render when the host shortcut catalog changes (e.g. a rebinding),
+      // so the entry button's aria-keyshortcuts tracks the effective binding.
+      useEffect(() => {
+        let off
+        try {
+          const catalog = serviceOf(ctx, 'shortcuts')?.catalog
+          if (typeof catalog?.subscribe === 'function') off = catalog.subscribe(() => setTick(n => n + 1))
+        } catch {}
+        return () => {
+          try {
+            if (typeof off === 'function') off()
+          } catch {}
+        }
+      }, [ctx])
+
+      store.noteSession(state.isSubagent === true ? undefined : sessionId, state.active === true)
       return state
     }
-
     function OrchestratorDialogHost({ store, ctx, hostId }) {
       const [, setTick] = useState(0)
       useEffect(() => store.subscribe(() => setTick(n => n + 1)), [store])
@@ -1565,6 +1776,7 @@ window.__ModuleLoader__.load({
       const [selectedProfile, setSelectedProfile] = useState('')
       const [profileName, setProfileName] = useState('')
       const [profileError, setProfileError] = useState(undefined)
+      const [recoveryDismissing, setRecoveryDismissing] = useState(false)
       const [advancedDraft, setAdvancedDraft] = useState({})
       // Mirrors `advancedDraft` synchronously: blur/Enter can fire before React
       // has re-rendered the field, and the commit must see the typed value.
@@ -1806,6 +2018,20 @@ window.__ModuleLoader__.load({
         await applyAdvanced(key, value)
       }
 
+      const dismissRecoveryNotice = async () => {
+        setRecoveryDismissing(true)
+        try {
+          await fetch('/api/orchestrator-mode/select', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ acknowledgeRecoveryNotice: true }),
+          })
+        } catch {}
+        setRecoveryDismissing(false)
+        await store.load(sessionId, true, false).catch(() => {})
+      }
+
       const spendLine = formatSpend(state.usage)
 
       return ReactDOM.createPortal(
@@ -1836,11 +2062,25 @@ window.__ModuleLoader__.load({
               onClick: () => store.closeDialog(),
             }, '×'),
           ]),
+          state.recoveryNotice !== undefined && state.recoveryNotice !== null
+            ? h('div', { className: 'dsh-orch-warn', key: 'recoveryNotice', role: 'status' }, [
+                h('strong', { key: 'title' }, copy.recoveryNoticeTitle),
+                h('div', { key: 'message' }, state.recoveryNotice.message ?? ''),
+                h('button', {
+                  key: 'dismiss',
+                  type: 'button',
+                  className: 'dsh-orch-mini',
+                  disabled: recoveryDismissing,
+                  onClick: () => void dismissRecoveryNotice(),
+                }, copy.recoveryNoticeDismiss),
+              ])
+            : null,
           // v0.7.1 #19: saved pairings apply to this chat only.
           h('div', { className: 'dsh-orch-profiles', key: 'profiles' }, [
             h('select', {
               key: 'pick',
               className: 'dsh-orch-profile-select',
+              'aria-label': copy.profileNone,
               value: selectedProfile,
               disabled: busy,
               onChange: (e) => setSelectedProfile(e.target.value),
@@ -1860,6 +2100,7 @@ window.__ModuleLoader__.load({
               type: 'text',
               className: 'dsh-orch-profile-name',
               placeholder: copy.profileNamePlaceholder,
+              'aria-label': copy.profileNamePlaceholder,
               value: profileName,
               maxLength: 60,
               disabled: busy,
@@ -2066,6 +2307,7 @@ window.__ModuleLoader__.load({
               type: 'search',
               className: 'dsh-orch-search',
               placeholder: copy.searchPlaceholder,
+              'aria-label': copy.searchPlaceholder,
               value: query,
               onChange: (e) => setQuery(e.target.value),
             }),
@@ -2154,6 +2396,7 @@ window.__ModuleLoader__.load({
                   key: 'panel',
                   type: 'button',
                   className: 'dsh-orch-btn',
+                  'aria-label': copy.openPanel,
                   style: { marginRight: 'auto' },
                   onClick: () => {
                     store.openOrchestration(sessionId)
@@ -2165,6 +2408,7 @@ window.__ModuleLoader__.load({
               key: 'refresh',
               type: 'button',
               className: 'dsh-orch-btn',
+              'aria-label': copy.refresh,
               disabled: busy,
               onClick: () => void store.load(sessionId, true, true).catch(e => setError(e instanceof Error ? e.message : String(e))),
             }, copy.refresh),
@@ -2172,6 +2416,7 @@ window.__ModuleLoader__.load({
               key: 'done',
               type: 'button',
               className: 'dsh-orch-btn',
+              'aria-label': copy.close,
               onClick: () => store.closeDialog(),
             }, copy.close),
           ]),
@@ -2600,10 +2845,7 @@ window.__ModuleLoader__.load({
     }
 
     function reviewLabel(verdict) {
-      if (verdict === 'pass') return copy.reviewPassShort
-      if (verdict === 'pass_with_notes') return copy.reviewNotesShort
-      if (verdict === 'fail') return copy.reviewFailShort
-      return copy.reviewUnavailableShort
+      return reviewVerdictLabel(verdict)
     }
 
     function reviewModeLabel(mode) {
@@ -2650,12 +2892,13 @@ window.__ModuleLoader__.load({
       const clickable = typeof onOpen === 'function'
       return h('div', {
         className: 'dsh-orch-seat',
+        role: clickable ? 'button' : 'group',
+        'aria-label': seatAriaLabel(seat, role),
         'data-role': role,
         'data-active': seat.active === true,
         'data-clickable': clickable,
         ...(clickable
           ? {
-              role: 'button',
               tabIndex: 0,
               title: copy.openSettings,
               onClick: () => onOpen(role === 'planner' ? 'orchestrator' : 'executor'),
@@ -2793,6 +3036,7 @@ window.__ModuleLoader__.load({
           ? h('button', {
               type: 'button',
               className: 'dsh-orch-plan-link',
+              'aria-expanded': open,
               onClick: () => setOpen(value => !value),
             }, open ? copy.planCollapse : copy.planExpand(lines.length))
           : null)
@@ -2975,6 +3219,8 @@ window.__ModuleLoader__.load({
       }
       return h('div', {
         className: 'dsh-orch-finding',
+        role: 'group',
+        'aria-label': findingAriaLabel(severity, location, finding?.problem, statusLabel, hints),
         ...(typeof finding?.status === 'string' ? { 'data-status': finding.status } : {}),
         ...(disputeUpheld ? { 'data-dispute': 'upheld', style: { color: '#dc2626' } } : {}),
       }, [
@@ -3064,6 +3310,7 @@ window.__ModuleLoader__.load({
         .map(entry => `${typeof entry?.round === 'number' ? entry.round : ''}@${typeof entry?.at === 'number' ? entry.at : ''}`)
         .join('|')}`
       const [pinned, setPinned] = useState(undefined)
+      const trailButtonsRef = useRef([])
       const pinnedRound = pinned !== undefined && pinned.trailKey === trailKey ? pinned.index : undefined
       const trailSelection = typeof reviewIndex === 'number'
         ? reviewIndex
@@ -3095,6 +3342,14 @@ window.__ModuleLoader__.load({
 
       const [copied, setCopied] = useState(false)
       const [exportMessage, setExportMessage] = useState('')
+      const onTrailKey = (event, index) => {
+        const next = nextReviewIndex(event?.key, index, reviewHistory.length)
+        if (next < 0) return
+        event.preventDefault?.()
+        event.stopPropagation?.()
+        setPinned({ trailKey, index: next })
+        trailButtonsRef.current?.[next]?.focus?.()
+      }
       const copyRoundSummary = () => {
         if (!copyTextToClipboard(buildRoundSummary(snapshot))) return
         setCopied(true)
@@ -3164,10 +3419,18 @@ window.__ModuleLoader__.load({
           key: 'summary',
           type: 'button',
           title: copy.copySummary,
+          'aria-label': copy.copySummary,
           onClick: copyRoundSummary,
         }, copied ? copy.copied : copy.copySummary),
         h('span', { className: 'dsh-orch-panel-meta', key: 'meta' },
           runningSteps > 0 ? copy.runningCount(runningSteps) : copy.idle),
+        h('span', {
+          className: 'dsh-orch-sr-only',
+          key: 'gate-live',
+          role: 'status',
+          'aria-live': 'polite',
+          'aria-atomic': 'true',
+        }, gateLiveLabel(reviewGate)),
       ])
 
       const seatsSection = h('section', { className: 'dsh-orch-sec', key: 'seats' }, [
@@ -3194,12 +3457,22 @@ window.__ModuleLoader__.load({
       ])
 
       const reviewTrail = reviewHistory.length > 1
-        ? h('div', { className: 'dsh-orch-review-trail', key: 'trail' }, [
+        ? h('div', {
+            className: 'dsh-orch-review-trail',
+            key: 'trail',
+            role: 'group',
+            'aria-label': copy.reviewTrail,
+          }, [
             h('span', { key: 'label' }, copy.reviewTrail),
             ...reviewHistory.map((entry, index) => h('button', {
               key: `r${index}`,
               type: 'button',
               className: 'dsh-orch-review-round',
+              ref: (element) => { trailButtonsRef.current[index] = element },
+              'aria-label': reviewRoundAriaLabel(entry, index, index === trailSelection),
+              'aria-pressed': index === trailSelection,
+              ...(index === trailSelection ? { 'aria-current': 'true' } : {}),
+              onKeyDown: (event) => onTrailKey(event, index),
               'data-tone': reviewTone(entry.verdict),
               'data-selected': index === trailSelection,
               ...(() => {
@@ -3252,18 +3525,21 @@ window.__ModuleLoader__.load({
                       key: 'copy-pr',
                       type: 'button',
                       className: 'dsh-orch-copy',
+                      'aria-label': copy.copyPr,
                       onClick: () => copyTextToClipboard(buildPrDescription(snapshot)),
                     }, copy.copyPr),
                     h('button', {
                       key: 'copy-trailer',
                       type: 'button',
                       className: 'dsh-orch-copy',
+                      'aria-label': copy.copyTrailer,
                       onClick: () => copyTextToClipboard(buildCommitTrailer(snapshot)),
                     }, copy.copyTrailer),
                     h('button', {
                       key: 'save-pr',
                       type: 'button',
                       className: 'dsh-orch-copy',
+                      'aria-label': copy.saveExport,
                       onClick: () => savePrExport(),
                     }, copy.saveExport),
                     reviewHistory.length > 0
@@ -3271,6 +3547,7 @@ window.__ModuleLoader__.load({
                           key: 'reset',
                           type: 'button',
                           className: 'dsh-orch-mini',
+                          'aria-label': copy.resetReview,
                           onClick: () => onAction('reset_review'),
                         }, copy.resetReview)
                       : null,
@@ -3279,6 +3556,7 @@ window.__ModuleLoader__.load({
                           key: 'bypass',
                           type: 'button',
                           className: 'dsh-orch-mini',
+                          'aria-label': copy.bypassGate,
                           onClick: () => onAction('bypass_gate'),
                         }, copy.bypassGate)
                       : null,
@@ -3466,6 +3744,7 @@ window.__ModuleLoader__.load({
                       key: 'clear-stats',
                       type: 'button',
                       className: 'dsh-orch-mini',
+                      'aria-label': copy.statsClear,
                       onClick: () => onAction('clear_metrics'),
                     }, copy.statsClear),
                   ])
@@ -3611,6 +3890,8 @@ window.__ModuleLoader__.load({
         type: 'button',
         className: 'dsh-orch-pill dsh-orch-pill-compact',
         title: copy.orchOpenTitle,
+        'aria-label': copy.orchOpenTitle,
+        'aria-keyshortcuts': store.shortcutAria?.(),
         onClick: () => store.openOrchestration(sessionId),
       }, [
         h('span', { className: 'dsh-orch-open-glyph', key: 'g', 'aria-hidden': true }, '◈'),
@@ -3701,12 +3982,113 @@ window.__ModuleLoader__.load({
         store.markSidebarReady(false)
       }
     }
+    /** Register the panel toggle with the host shortcut service; conflicts stay silent. */
+    function registerOrchestrationShortcut(store, shortcuts) {
+      if (shortcuts === undefined || typeof shortcuts.register !== 'function') {
+        store.setShortcutMode('off')
+        return () => {}
+      }
+      let dispose
+      try {
+        dispose = shortcuts.register({
+          id: ORCH_SHORTCUT_ID,
+          label: () => copy.togglePanel,
+          aliases: ['orchestrator', 'orchestration panel', 'toggle orchestration panel'],
+          defaults: ORCH_SHORTCUT_DEFAULTS,
+          regions: ['page', 'editable', 'terminal'],
+          modals: [],
+          resolve: (context) => {
+            // Windows/macOS Desktop bindings override modal controls in the
+            // host; do not toggle the panel underneath an open modal.
+            if (context?.modal !== null && context?.modal !== undefined) return { status: 'pass' }
+            if (!store.canToggleOrchestration()) return { status: 'pass' }
+            return { status: 'handled', run: () => { store.toggleOrchestration() } }
+          },
+        })
+      } catch {
+        dispose = undefined
+      }
+      if (typeof dispose !== 'function') {
+        store.setShortcutMode('off')
+        return () => {}
+      }
+      store.setShortcutMode('host')
+      let released = false
+      return () => {
+        if (released) return
+        released = true
+        store.setShortcutMode('off')
+        try { dispose() } catch {}
+      }
+    }
+
+    function isEditableEventTarget(target) {
+      if (target === null || target === undefined) return false
+      const tag = typeof target.tagName === 'string' ? target.tagName.toUpperCase() : ''
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true
+      if (target.isContentEditable === true) return true
+      try {
+        return typeof target.closest === 'function'
+          && target.closest('[contenteditable="true"], [role="textbox"], [role="dialog"], [aria-modal="true"]') !== null
+      } catch {
+        return false
+      }
+    }
+
+    /** Alt+O fallback used only when the host exposes no shortcut service. */
+    function installFallbackOrchestrationShortcut(store) {
+      if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return () => {}
+      const onKeyDown = (event) => {
+        if (event === null || event === undefined) return
+        if (event.defaultPrevented === true || event.repeat === true || event.isComposing === true) return
+        if (event.altKey !== true || event.ctrlKey === true || event.metaKey === true || event.shiftKey === true) return
+        const code = typeof event.code === 'string' ? event.code : ''
+        const key = typeof event.key === 'string' ? event.key.toLowerCase() : ''
+        if (code !== 'KeyO' && key !== 'o' && key !== 'ø') return
+        if (isEditableEventTarget(event.target)) return
+        if (store.toggleOrchestration() === true) event.preventDefault?.()
+      }
+      window.addEventListener('keydown', onKeyDown)
+      return () => {
+        try { window.removeEventListener('keydown', onKeyDown) } catch {}
+      }
+    }
+
+    /**
+     * Host-managed when `shortcuts` is available (rebindable in host settings);
+     * otherwise a safe global Alt+O listener. A late-mounting host service
+     * replaces the fallback, and a conflicting registration is skipped silently.
+     */
+    function installOrchestrationShortcut(ctx, store) {
+      const shortcutsNow = serviceOf(ctx, 'shortcuts')
+      if (shortcutsNow !== undefined) return registerOrchestrationShortcut(store, shortcutsNow)
+      let disposeFallback = installFallbackOrchestrationShortcut(store)
+      let hostBound = false
+      store.setShortcutMode('fallback')
+      try {
+        ctx.inject?.(['shortcuts'], (scope) => {
+          if (hostBound) return
+          const shortcuts = serviceOf(scope, 'shortcuts') ?? serviceOf(ctx, 'shortcuts')
+          if (shortcuts === undefined) return
+          hostBound = true
+          try { disposeFallback() } catch {}
+          disposeFallback = () => {}
+          scope.effect(() => registerOrchestrationShortcut(store, shortcuts), 'orchestrator-mode: panel shortcut')
+        })
+      } catch {}
+      return () => {
+        try { disposeFallback() } catch {}
+        disposeFallback = () => {}
+      }
+    }
+
     return {
       inject: ['slots'],
       apply(ctx) {
         const store = createStore(ctx)
         ctx.effect(() => store.ensureStyle(), 'orchestrator-mode: styles')
         ctx.effect(() => installOrchestrationTab(ctx, store), 'orchestrator-mode: orchestration tab')
+        ctx.effect(() => installOrchestrationShortcut(ctx, store), 'orchestrator-mode: panel shortcut')
 
         try {
           const remote = ctx.get?.('remote')

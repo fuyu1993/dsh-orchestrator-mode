@@ -201,5 +201,6 @@
       .dsh-orch-panel-status{padding:16px 12px;color:var(--dsw-alias-label-secondary,#666);font-size:12px;line-height:1.65}
       .dsh-orch-panel-foot{display:flex;flex-direction:column;gap:2px;padding:10px 12px 14px;color:var(--dsw-alias-label-tertiary,#888);font-size:11px;line-height:1.6}
       .dsh-orch-panel-foot b{font-weight:600;color:var(--dsw-alias-label-secondary,#666)}
+      .dsh-orch-sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
+      .dsh-orch-review-round:focus-visible,.dsh-orch-copy:focus-visible,.dsh-orch-mini:focus-visible,.dsh-orch-btn:focus-visible,.dsh-orch-filter:focus-visible,.dsh-orch-plan-link:focus-visible,.dsh-orch-roles-toggle:focus-visible,.dsh-orch-step[data-clickable=true]:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary,#2ea8fb);outline-offset:2px}
     `
-

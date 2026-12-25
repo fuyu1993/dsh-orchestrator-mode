@@ -114,10 +114,7 @@
     }
 
     function reviewLabel(verdict) {
-      if (verdict === 'pass') return copy.reviewPassShort
-      if (verdict === 'pass_with_notes') return copy.reviewNotesShort
-      if (verdict === 'fail') return copy.reviewFailShort
-      return copy.reviewUnavailableShort
+      return reviewVerdictLabel(verdict)
     }
 
     function reviewModeLabel(mode) {
@@ -164,12 +161,13 @@
       const clickable = typeof onOpen === 'function'
       return h('div', {
         className: 'dsh-orch-seat',
+        role: clickable ? 'button' : 'group',
+        'aria-label': seatAriaLabel(seat, role),
         'data-role': role,
         'data-active': seat.active === true,
         'data-clickable': clickable,
         ...(clickable
           ? {
-              role: 'button',
               tabIndex: 0,
               title: copy.openSettings,
               onClick: () => onOpen(role === 'planner' ? 'orchestrator' : 'executor'),
@@ -307,6 +305,7 @@
           ? h('button', {
               type: 'button',
               className: 'dsh-orch-plan-link',
+              'aria-expanded': open,
               onClick: () => setOpen(value => !value),
             }, open ? copy.planCollapse : copy.planExpand(lines.length))
           : null)
@@ -489,6 +488,8 @@
       }
       return h('div', {
         className: 'dsh-orch-finding',
+        role: 'group',
+        'aria-label': findingAriaLabel(severity, location, finding?.problem, statusLabel, hints),
         ...(typeof finding?.status === 'string' ? { 'data-status': finding.status } : {}),
         ...(disputeUpheld ? { 'data-dispute': 'upheld', style: { color: '#dc2626' } } : {}),
       }, [
@@ -578,6 +579,7 @@
         .map(entry => `${typeof entry?.round === 'number' ? entry.round : ''}@${typeof entry?.at === 'number' ? entry.at : ''}`)
         .join('|')}`
       const [pinned, setPinned] = useState(undefined)
+      const trailButtonsRef = useRef([])
       const pinnedRound = pinned !== undefined && pinned.trailKey === trailKey ? pinned.index : undefined
       const trailSelection = typeof reviewIndex === 'number'
         ? reviewIndex
@@ -609,6 +611,14 @@
 
       const [copied, setCopied] = useState(false)
       const [exportMessage, setExportMessage] = useState('')
+      const onTrailKey = (event, index) => {
+        const next = nextReviewIndex(event?.key, index, reviewHistory.length)
+        if (next < 0) return
+        event.preventDefault?.()
+        event.stopPropagation?.()
+        setPinned({ trailKey, index: next })
+        trailButtonsRef.current?.[next]?.focus?.()
+      }
       const copyRoundSummary = () => {
         if (!copyTextToClipboard(buildRoundSummary(snapshot))) return
         setCopied(true)
@@ -678,10 +688,18 @@
           key: 'summary',
           type: 'button',
           title: copy.copySummary,
+          'aria-label': copy.copySummary,
           onClick: copyRoundSummary,
         }, copied ? copy.copied : copy.copySummary),
         h('span', { className: 'dsh-orch-panel-meta', key: 'meta' },
           runningSteps > 0 ? copy.runningCount(runningSteps) : copy.idle),
+        h('span', {
+          className: 'dsh-orch-sr-only',
+          key: 'gate-live',
+          role: 'status',
+          'aria-live': 'polite',
+          'aria-atomic': 'true',
+        }, gateLiveLabel(reviewGate)),
       ])
 
       const seatsSection = h('section', { className: 'dsh-orch-sec', key: 'seats' }, [
@@ -708,12 +726,22 @@
       ])
 
       const reviewTrail = reviewHistory.length > 1
-        ? h('div', { className: 'dsh-orch-review-trail', key: 'trail' }, [
+        ? h('div', {
+            className: 'dsh-orch-review-trail',
+            key: 'trail',
+            role: 'group',
+            'aria-label': copy.reviewTrail,
+          }, [
             h('span', { key: 'label' }, copy.reviewTrail),
             ...reviewHistory.map((entry, index) => h('button', {
               key: `r${index}`,
               type: 'button',
               className: 'dsh-orch-review-round',
+              ref: (element) => { trailButtonsRef.current[index] = element },
+              'aria-label': reviewRoundAriaLabel(entry, index, index === trailSelection),
+              'aria-pressed': index === trailSelection,
+              ...(index === trailSelection ? { 'aria-current': 'true' } : {}),
+              onKeyDown: (event) => onTrailKey(event, index),
               'data-tone': reviewTone(entry.verdict),
               'data-selected': index === trailSelection,
               ...(() => {
@@ -766,18 +794,21 @@
                       key: 'copy-pr',
                       type: 'button',
                       className: 'dsh-orch-copy',
+                      'aria-label': copy.copyPr,
                       onClick: () => copyTextToClipboard(buildPrDescription(snapshot)),
                     }, copy.copyPr),
                     h('button', {
                       key: 'copy-trailer',
                       type: 'button',
                       className: 'dsh-orch-copy',
+                      'aria-label': copy.copyTrailer,
                       onClick: () => copyTextToClipboard(buildCommitTrailer(snapshot)),
                     }, copy.copyTrailer),
                     h('button', {
                       key: 'save-pr',
                       type: 'button',
                       className: 'dsh-orch-copy',
+                      'aria-label': copy.saveExport,
                       onClick: () => savePrExport(),
                     }, copy.saveExport),
                     reviewHistory.length > 0
@@ -785,6 +816,7 @@
                           key: 'reset',
                           type: 'button',
                           className: 'dsh-orch-mini',
+                          'aria-label': copy.resetReview,
                           onClick: () => onAction('reset_review'),
                         }, copy.resetReview)
                       : null,
@@ -793,6 +825,7 @@
                           key: 'bypass',
                           type: 'button',
                           className: 'dsh-orch-mini',
+                          'aria-label': copy.bypassGate,
                           onClick: () => onAction('bypass_gate'),
                         }, copy.bypassGate)
                       : null,
@@ -980,6 +1013,7 @@
                       key: 'clear-stats',
                       type: 'button',
                       className: 'dsh-orch-mini',
+                      'aria-label': copy.statsClear,
                       onClick: () => onAction('clear_metrics'),
                     }, copy.statsClear),
                   ])
@@ -1125,6 +1159,8 @@
         type: 'button',
         className: 'dsh-orch-pill dsh-orch-pill-compact',
         title: copy.orchOpenTitle,
+        'aria-label': copy.orchOpenTitle,
+        'aria-keyshortcuts': store.shortcutAria?.(),
         onClick: () => store.openOrchestration(sessionId),
       }, [
         h('span', { className: 'dsh-orch-open-glyph', key: 'g', 'aria-hidden': true }, '◈'),

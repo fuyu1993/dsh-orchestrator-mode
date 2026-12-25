@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, readFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -15,6 +15,7 @@ const {
   setTaskUsage,
   getRuntimeDefaults,
   setRuntimeDefaults,
+  preferenceFilePath,
 } = await import('../state.js')
 
 const routes = new Map()
@@ -1528,6 +1529,29 @@ assert.ok(sseChunks.some(c => c.includes('review_pass')))
     assert.equal(response.status, 400, `onReviewComplete must not be writable via /select: ${JSON.stringify(payload)}`)
   }
   assert.equal(JSON.stringify(freshStore()), before, 'rejected hook writes leave the preference store unchanged')
+}
+
+// 23. v1.0.0 #20: a corrupt preference file produces a recovery notice on /state
+// and the settings UI can acknowledge it once (clearing the server notice).
+{
+  writeFileSync(preferenceFilePath(), '{ this is not valid json', 'utf8')
+  freshStore()
+  const noticeState = await call('/api/orchestrator-mode/state', request({
+    url: '/api/orchestrator-mode/state?sessionId=session-active&providers=0',
+  }))
+  assert.equal(noticeState.status, 200)
+  assert.equal(noticeState.json.recoveryNotice.kind, 'corrupt')
+  assert.match(noticeState.json.recoveryNotice.backupPath, /orchestrator-mode\.json\.corrupt-\d+/)
+  assert.ok(String(noticeState.json.recoveryNotice.message).includes('备份'))
+  const acknowledged = await call('/api/orchestrator-mode/select', request({
+    method: 'POST',
+    body: JSON.stringify({ acknowledgeRecoveryNotice: true }),
+  }))
+  assert.equal(acknowledged.status, 200)
+  const clearedState = await call('/api/orchestrator-mode/state', request({
+    url: '/api/orchestrator-mode/state?sessionId=session-active&providers=0',
+  }))
+  assert.equal(clearedState.json.recoveryNotice, undefined)
 }
 
 console.log('orchestrator-mode UI tests passed')

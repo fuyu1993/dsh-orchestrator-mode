@@ -43,6 +43,9 @@
 - **自适应规划（`planPolicy`）**：`'auto'`（默认）按用户消息长度、需求点数量、跨模块引用与上一轮 Q&A 信号，在系统提示中动态加入「建议先规划」或「可直接执行，无需 plan」；`'always'` 强制规划，`'manual'` 完全不干预。规划后未发生编辑的回合计入本地指标 `planWithoutEdit`。
 - **按路径生效的审查规则**：兼容单文件 `.dsh/orchestrator-review.md`，并新增 `.dsh/review-rules/*.md`：frontmatter 的 `paths:` glob 与 `priority:` 决定规则是否注入；只注入与本轮改动文件有交集的规则（无 `paths` 为全局），按优先级稳定排序并共享 4000 字预算，工具结果显示生效规则文件名。
 - **审查完成本地钩子（`onReviewComplete`）**：仅可在 `cordis.patch.yml` 或本地偏好文件中配置 `{ command: string[], timeoutSeconds? }`，不经 UI 写入；成功解析审查后以 `execFile`（无 Shell）在仓库根执行，stdin 为脱敏结论 JSON。超时（默认 10s）或失败只追加一行工具结果警告，不影响闸门。
+- **偏好文件版本化与恢复**：`orchestrator-mode.json` 带 `schemaVersion`，旧版（v0.6.x / v0.7.x）读取时按有序迁移表升级并原子写回；损坏文件会逐字节备份为 `orchestrator-mode.json.corrupt-<ts>` 后以默认设置继续运行，设置弹窗提示一次。
+- **可访问性与键盘操作**：席位、审查轨迹、finding 与控制按钮补充 ARIA 名称/角色与键盘操作，闸门状态通过 `aria-live="polite"` 播报；编排面板快捷键可在宿主 **Keyboard shortcuts** 设置中重绑定——Desktop 默认 `Alt+O`，Web 按宿主键位规则默认 `Mod+Alt+Shift+O`（macOS ⌘⌥⇧O / Windows Ctrl+Alt+Shift+O），冲突时不注册。
+- **English user guide**：新增 [USER_GUIDE.en.md](docs/USER_GUIDE.en.md)，与中文手册逐章对应并纳入文档一致性检查。
 - **截图真的能「看」**：`orchestrator_review` 的 `screenshots` 会把工作区内的 PNG / JPEG / WebP / GIF 经 DSH 附件服务转为**真实图片附件**交给 Orchestrator；模型不支持图像或宿主缺少附件服务时自动退化为路径说明，绝不阻断审查。
 - **连续报错自动介入**：同一任务连续 2 次工具失败时，`agent/pre-step` 会触发 Orchestrator 轻量诊断（无异常输出 `NO_CONCERNS` 静默放行，有偏航则给出具体排查指令）。
 - **只读命令不误判脏状态**：Shell 工具通过 Git 仓库指纹（`status` + `HEAD` + 脏文件内容，不再跑全量 `git diff`）比对前后变更，`ls` / `git status` / 跑单测不会误触发交付审查；已存在的未跟踪文件被改写也能识别。
@@ -107,7 +110,7 @@
 
 ## 兼容性
 
-- **适配 DSH `0.4.*`**：`package.json` 的 `engines.dsh` 声明为 `^0.4.0-alpha.1`（覆盖 0.4.*）；仍在 DSH `0.3.*` 的安装请留在 `v0.7.1`，两条版本线不能同时声明。
+- **适配 DSH `0.4.*`**：`package.json` 的 `engines.dsh` 声明为 `^0.4.0-alpha.1`（覆盖 0.4.*）；v1.0.0 发布前复核时 npm 上最新 0.4.x 仍为 `0.4.0-alpha.1`（尚无 0.4.0 正式版），已在该安装上重跑 `npm test` 与 `compat:check`；仍在 DSH `0.3.*` 的安装请留在 `v0.7.1`。
 - **Standard 清单对齐**：Orchestrator 预设补齐 0.4 新增的 `progress-updates`，移除已退役的 `workflow-ptc` / `tool-workflow` 与旧 `delegation` 分组。`npm run compat:check` 对照本机安装检查清单、分组路径、配置键、`dsh.client` 声明与 `engines.dsh`；`test/standard-plugins.json` 快照和每周 CI（`.github/workflows/compat.yml`）会在漂移时失败。
 - **仅有的两处刻意差异**：预设末尾追加本插件的 `orchestrator` 运行时（只属于 Orchestrator 模式）；`tool-fs` 显式 `applyPatch: false`，执行器不加载 `apply_patch` 以省下工具说明的 Token，编辑统一走 `edit`。
 - **Host 侧接口**：工具注册、`systemPrompt.section`、`llm.prepareCall`、`sessions`/`attachments`/`subagents` 服务与 `tools/execute`、`agent/pre-step`、`agent/turn-stopping`、`agent/inbox/inserted` 事件均按 DSH `0.4.0-alpha.1` 的签名验证；`tools/execute` 仍同时读取 `arguments` 与旧字段 `args`。
@@ -115,6 +118,7 @@
 ## 文档
 
 - **[使用手册（中文）](docs/使用手册.md)**：安装、首次配置、界面导览、质量闸门与常见问题，面向日常使用者。
+- **[User guide (English)](docs/USER_GUIDE.en.md)**：the English edition mirrors the Chinese manual chapter by chapter.
 - [实现细节](docs/DETAIL.md)：模块职责、接口与数据流。
 - [优化清单](docs/OPTIMIZATION.md)：第一轮 13 项优化建议的落地方案、验收标准与批次对照（已在 `0.2.1`–`0.3.0` 全部落地）。
 - [后续规划清单（v0.5.1 – v0.6.1）](docs/ROADMAP-v0.6.md)：以 `v0.5.0` 为基线，覆盖缓存口径修正、截图去重、无缓存自适应线程、边界 Bug 修复与性能/面板升级。

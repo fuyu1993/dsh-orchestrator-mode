@@ -16,9 +16,9 @@
  * @module dsh-orchestrator-mode/state
  */
 
-import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { normalizeReviewPolicy } from './review-policy.js'
 import { normalizePricing } from './pricing.js'
@@ -26,6 +26,15 @@ import { normalizeBudgetAction } from './budget.js'
 import { normalizePlanPolicy, DEFAULT_PLAN_POLICY } from './plan-policy.js'
 import { normalizeSecondaryReviewer } from './secondary-review.js'
 import { normalizeReviewHook } from './review-hook.js'
+import {
+  CURRENT_SCHEMA_VERSION,
+  FUTURE_STORE_FIELDS,
+  MIGRATIONS,
+  migrateStore,
+  schemaVersionOf,
+} from './state-migrations.js'
+
+export { CURRENT_SCHEMA_VERSION, MIGRATIONS, migrateStore }
 
 export const DEFAULT_REQUIRE_REVIEW = true
 export const DEFAULT_AUTO_STALL_INTERVENTION = true
@@ -239,75 +248,282 @@ function normalizeScopeEntry(raw) {
   }
 }
 
+// Every known top-level preference key. Anything else found in a document with
+// a future schemaVersion is preserved through FUTURE_STORE_FIELDS (see below)
+// instead of being dropped.
+const KNOWN_STORE_FIELDS = new Set([
+  'schemaVersion',
+  'selection',
+  'executorSelection',
+  'stallSelection',
+  'fallbackSelection',
+  'roleEfforts',
+  'advanced',
+  'profiles',
+  'requireReview',
+  'autoStallIntervention',
+  'pricing',
+  'metrics',
+  'planPolicy',
+  'secondaryReviewer',
+  'onReviewComplete',
+  'sessions',
+  'updatedAt',
+])
+
+const RECOVERY_NOTICE_KEY = Symbol.for('dsh-orchestrator-mode.store-recovery-notice')
+
+function isPlainObject(value) {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
+  const prototype = Object.getPrototypeOf(value)
+  return prototype === Object.prototype || prototype === null
+}
+
+/**
+ * Normalize a parsed preference document into the in-memory store shape.
+ * Existing fields keep their exact loadStore semantics; the only additions are
+ * `schemaVersion` and, for documents from a future version, the unknown
+ * top-level fields kept on the non-enumerable FUTURE_STORE_FIELDS slot so a
+ * later `saveStore` can write them back untouched.
+ */
+function normalizeStoreDocument(parsed, schemaVersion, preserveUnknown = false) {
+  const selection = parsed.selection === null ? null : normalizeSelection(parsed.selection)
+  const executorSelection = parsed.executorSelection === null ? null : normalizeSelection(parsed.executorSelection)
+  const stallSelection = parsed.stallSelection === null ? null : normalizeSelection(parsed.stallSelection)
+  const fallbackSelection = parsed.fallbackSelection === null ? null : normalizeSelection(parsed.fallbackSelection)
+  const roleEfforts = normalizeRoleEfforts(parsed.roleEfforts)
+  const advanced = normalizeAdvanced(parsed.advanced)
+  const profiles = normalizeProfiles(parsed.profiles)
+  const requireReview = normalizeBoolean(parsed.requireReview)
+  const autoStallIntervention = normalizeBoolean(parsed.autoStallIntervention)
+  const pricing = normalizePricing(parsed.pricing)
+  const metrics = normalizeBoolean(parsed.metrics)
+  const planPolicy = normalizePlanPolicy(parsed.planPolicy)
+  const secondaryReviewer = normalizeSecondaryReviewer(parsed.secondaryReviewer)
+  const rawHook = parsed.onReviewComplete
+  const onReviewComplete = rawHook === undefined || rawHook === null
+    ? undefined
+    : (normalizeReviewHook(rawHook) ?? rawHook)
+  const sessions = {}
+  if (typeof parsed.sessions === 'object' && parsed.sessions !== null && !Array.isArray(parsed.sessions)) {
+    for (const [id, entry] of Object.entries(parsed.sessions)) {
+      if (typeof id !== 'string' || id.length === 0) continue
+      const normalized = normalizeScopeEntry(entry)
+      if (normalized !== undefined) sessions[id] = normalized
+    }
+  }
+  const store = {
+    schemaVersion,
+    selection,
+    executorSelection,
+    stallSelection,
+    fallbackSelection,
+    roleEfforts,
+    advanced,
+    requireReview,
+    autoStallIntervention,
+    pricing,
+    metrics,
+    planPolicy,
+    secondaryReviewer,
+    onReviewComplete,
+    ...(profiles.length === 0 ? {} : { profiles }),
+    sessions,
+  }
+  if (preserveUnknown) {
+    const extras = {}
+    for (const [key, value] of Object.entries(parsed)) {
+      if (!KNOWN_STORE_FIELDS.has(key)) extras[key] = value
+    }
+    if (Object.keys(extras).length > 0) {
+      Object.defineProperty(store, FUTURE_STORE_FIELDS, {
+        value: extras,
+        enumerable: false,
+        configurable: true,
+        writable: true,
+      })
+    }
+  }
+  return store
+}
+
+/** The store used when no usable preference file exists yet. */
+function defaultStore() {
+  return normalizeStoreDocument({}, CURRENT_SCHEMA_VERSION)
+}
+
+// The recovery notice lives on globalThis so every importer of state.js in the
+// same process (Host routes, preset runtime, settings UI) sees the same notice.
+function recoveryNoticeSlot() {
+  if (globalThis[RECOVERY_NOTICE_KEY] === undefined) {
+    globalThis[RECOVERY_NOTICE_KEY] = { notice: undefined }
+  }
+  return globalThis[RECOVERY_NOTICE_KEY]
+}
+
+function setStoreRecoveryNotice(notice) {
+  recoveryNoticeSlot().notice = notice
+}
+
+/**
+ * The most recent corrupt-preference recovery, until it is cleared.
+ *
+ * @returns {{ kind: 'corrupt', backupPath: string | undefined, at: number, reason: 'invalid-json' | 'invalid-root', message: string } | undefined}
+ */
+export function getStoreRecoveryNotice() {
+  const notice = recoveryNoticeSlot().notice
+  return notice === undefined ? undefined : { ...notice }
+}
+
+/** Clear the recovery notice after the settings UI has shown it once. */
+export function clearStoreRecoveryNotice() {
+  recoveryNoticeSlot().notice = undefined
+}
+
+/**
+ * Copy the original bytes of a corrupt preference file to
+ * `<preference>.corrupt-<ts>` (then `-2`, `-3`, …). Exclusive creation (`wx`)
+ * guarantees an older backup is never overwritten, even when two corruptions
+ * happen in the same millisecond. Returns the backup path, or undefined when
+ * the backup could not be written.
+ */
+function backupCorruptFile(target, rawBytes, at) {
+  for (let attempt = 1; attempt <= 10_000; attempt += 1) {
+    const suffix = attempt === 1 ? '' : `-${attempt}`
+    const candidate = `${target}.corrupt-${at}${suffix}`
+    try {
+      writeFileSync(candidate, rawBytes, { flag: 'wx' })
+      return candidate
+    } catch (error) {
+      if (error?.code === 'EEXIST') continue
+      return undefined
+    }
+  }
+  return undefined
+}
+
+/**
+ * Write a complete JSON document through a randomly-named sibling temporary
+ * file and an atomic rename. A failed write or rename removes the temporary
+ * file and leaves the previous target untouched.
+ */
+function writeDocumentAtomic(target, document) {
+  mkdirSync(dirname(target), { recursive: true })
+  const temporary = `${target}.${randomUUID()}.tmp`
+  try {
+    writeFileSync(temporary, `${JSON.stringify(document, null, 2)}\n`, 'utf8')
+    renameSync(temporary, target)
+  } catch (error) {
+    try {
+      unlinkSync(temporary)
+    } catch {
+      // The temporary file was never created, or the rename already consumed it.
+    }
+    throw error
+  }
+}
+
+/**
+ * Turn a corrupt preference file into a recoverable state:
+ *   1. back up the original bytes (never overwriting an existing backup),
+ *   2. reset the main file to a valid default document (only after a backup
+ *      succeeded, so the only copy of the original is never clobbered),
+ *   3. publish a recovery notice for the settings UI and keep running on defaults.
+ */
+function recoverCorruptStore(target, rawBytes, reason) {
+  const at = Date.now()
+  const backupPath = backupCorruptFile(target, rawBytes, at)
+  const store = defaultStore()
+  let wrote = false
+  if (backupPath !== undefined) {
+    try {
+      writeDocumentAtomic(target, persistedDocument(store, []))
+      wrote = true
+    } catch {
+      // The backup already holds the original bytes; keep running on defaults.
+    }
+  }
+  const problem = reason === 'invalid-root'
+    ? '偏好文件顶层不是 JSON 对象'
+    : '偏好文件不是有效的 JSON'
+  setStoreRecoveryNotice({
+    kind: 'corrupt',
+    backupPath,
+    at,
+    reason,
+    message: backupPath === undefined
+      ? `${problem}，备份原文件失败；已使用默认设置继续运行，原文件未被覆盖。`
+      : `${problem}，已将原文件备份为 ${basename(backupPath)}，并恢复默认设置继续运行。`,
+  })
+  return { store, wrote }
+}
+
+/**
+ * Read, migrate (and write back), or recover the durable preference document.
+ * Returns both the store and whether the file was rewritten, so `freshStore`
+ * can refresh its cache stamp without a second parse.
+ */
+function readStoreDocument() {
+  const target = preferenceFilePath()
+  let rawBytes
+  try {
+    rawBytes = readFileSync(target)
+  } catch {
+    // A missing file is not corruption: defaults, no notice, no file created.
+    // Any other read failure (permissions, directory, …) also falls back to
+    // defaults without touching bytes we could not inspect.
+    return { store: defaultStore(), wrote: false }
+  }
+  let parsed
+  try {
+    parsed = JSON.parse(rawBytes.toString('utf8'))
+  } catch {
+    return recoverCorruptStore(target, rawBytes, 'invalid-json')
+  }
+  if (!isPlainObject(parsed)) {
+    return recoverCorruptStore(target, rawBytes, 'invalid-root')
+  }
+  let migration
+  try {
+    migration = migrateStore(parsed)
+  } catch {
+    // A broken migration table must never destroy a parseable document: serve
+    // the known fields at their original version and leave the file alone.
+    return {
+      store: normalizeStoreDocument(parsed, schemaVersionOf(parsed)),
+      wrote: false,
+    }
+  }
+  if (migration.future) {
+    return {
+      store: normalizeStoreDocument(parsed, migration.toVersion, true),
+      wrote: false,
+    }
+  }
+  const store = normalizeStoreDocument(migration.store, migration.toVersion)
+  if (!migration.migrated) return { store, wrote: false }
+  let wrote = false
+  try {
+    // Write back the migrated raw document (every field preserved, sessions not
+    // pruned); a failed write keeps the migrated store in memory for this call
+    // and is retried by the next load.
+    writeDocumentAtomic(target, migration.store)
+    wrote = true
+  } catch {
+    // Ignore: callers still get the fully migrated in-memory store.
+  }
+  return { store, wrote }
+}
+
 /**
  * Load the durable Orchestrator configuration document.
+ *
+ * Legacy documents are migrated in memory and written back atomically with
+ * `schemaVersion`; corrupt files are backed up and replaced by defaults while a
+ * recovery notice is published (see `getStoreRecoveryNotice`).
  */
 export function loadStore() {
-  const empty = {
-    selection: undefined,
-    executorSelection: undefined,
-    stallSelection: undefined,
-    fallbackSelection: undefined,
-    roleEfforts: undefined,
-    advanced: undefined,
-    requireReview: undefined,
-    autoStallIntervention: undefined,
-    profiles: undefined,
-    pricing: undefined,
-    metrics: undefined,
-    planPolicy: undefined,
-    secondaryReviewer: undefined,
-    onReviewComplete: undefined,
-    sessions: {},
-  }
-  try {
-    const parsed = JSON.parse(readFileSync(preferenceFilePath(), 'utf8'))
-    if (typeof parsed !== 'object' || parsed === null) return empty
-    const selection = parsed.selection === null ? null : normalizeSelection(parsed.selection)
-    const executorSelection = parsed.executorSelection === null ? null : normalizeSelection(parsed.executorSelection)
-    const stallSelection = parsed.stallSelection === null ? null : normalizeSelection(parsed.stallSelection)
-    const fallbackSelection = parsed.fallbackSelection === null ? null : normalizeSelection(parsed.fallbackSelection)
-    const roleEfforts = normalizeRoleEfforts(parsed.roleEfforts)
-    const advanced = normalizeAdvanced(parsed.advanced)
-    const profiles = normalizeProfiles(parsed.profiles)
-    const requireReview = normalizeBoolean(parsed.requireReview)
-    const autoStallIntervention = normalizeBoolean(parsed.autoStallIntervention)
-    const pricing = normalizePricing(parsed.pricing)
-    const metrics = normalizeBoolean(parsed.metrics)
-    const planPolicy = normalizePlanPolicy(parsed.planPolicy)
-    const secondaryReviewer = normalizeSecondaryReviewer(parsed.secondaryReviewer)
-    const rawHook = parsed.onReviewComplete
-    const onReviewComplete = rawHook === undefined || rawHook === null
-      ? undefined
-      : (normalizeReviewHook(rawHook) ?? rawHook)
-    const sessions = {}
-    if (typeof parsed.sessions === 'object' && parsed.sessions !== null && !Array.isArray(parsed.sessions)) {
-      for (const [id, entry] of Object.entries(parsed.sessions)) {
-        if (typeof id !== 'string' || id.length === 0) continue
-        const normalized = normalizeScopeEntry(entry)
-        if (normalized !== undefined) sessions[id] = normalized
-      }
-    }
-    return {
-      selection,
-      executorSelection,
-      stallSelection,
-      fallbackSelection,
-      roleEfforts,
-      advanced,
-      requireReview,
-      autoStallIntervention,
-      pricing,
-      metrics,
-      planPolicy,
-      secondaryReviewer,
-      onReviewComplete,
-      ...(profiles.length === 0 ? {} : { profiles }),
-      sessions,
-    }
-  } catch {
-    return empty
-  }
+  return readStoreDocument().store
 }
 
 // The panel polls `/state` every couple of seconds; re-reading and re-parsing the
@@ -321,8 +537,11 @@ let storeCacheStamp
 export function freshStore() {
   const stamp = preferenceStamp()
   if (storeCache === undefined || stamp !== storeCacheStamp) {
-    storeCache = loadStore()
-    storeCacheStamp = stamp
+    const loaded = readStoreDocument()
+    storeCache = loaded.store
+    // A migration write-back or corrupt reset just replaced the file; stamp the
+    // cache with the new file so the next tick does not re-read it.
+    storeCacheStamp = loaded.wrote ? preferenceStamp() : stamp
   }
   return storeCache
 }
@@ -335,22 +554,20 @@ export function adoptStore(doc) {
 }
 
 /**
- * Atomically persist the configuration document, pruning old session entries.
- *
- * Returns the pruned `sessions` map that actually landed on disk, so a caller
- * can keep its in-memory document identical to the file instead of holding
- * entries the next load will never see.
+ * Build the on-disk document from a store. Unknown top-level fields carried by
+ * a future-version store are written back first, and a future `schemaVersion`
+ * is kept instead of being downgraded to CURRENT_SCHEMA_VERSION.
  */
-export function saveStore(doc) {
-  const dir = dshHome()
-  mkdirSync(dir, { recursive: true })
-  // A frozen entry may only carry `pinnedAt` from an older writer; keep it ahead
-  // of truly stale entries when pruning.
-  const recency = entry => Math.max(entry.updatedAt ?? 0, entry.pinnedAt ?? 0)
-  const entries = Object.entries(doc.sessions ?? {})
-    .sort(([, a], [, b]) => recency(b) - recency(a))
-    .slice(0, MAX_PERSISTED_SESSIONS)
-  const payload = {
+function persistedDocument(doc, entries) {
+  const futureFields = isPlainObject(doc[FUTURE_STORE_FIELDS]) ? doc[FUTURE_STORE_FIELDS] : undefined
+  const schemaVersion = typeof doc.schemaVersion === 'number'
+    && Number.isInteger(doc.schemaVersion)
+    && doc.schemaVersion > CURRENT_SCHEMA_VERSION
+    ? doc.schemaVersion
+    : CURRENT_SCHEMA_VERSION
+  return {
+    schemaVersion,
+    ...(futureFields === undefined ? {} : futureFields),
     ...(doc.selection === undefined ? {} : { selection: doc.selection }),
     ...(doc.executorSelection === undefined ? {} : { executorSelection: doc.executorSelection }),
     ...(doc.stallSelection === undefined ? {} : { stallSelection: doc.stallSelection }),
@@ -368,10 +585,24 @@ export function saveStore(doc) {
     ...(entries.length === 0 ? {} : { sessions: Object.fromEntries(entries) }),
     updatedAt: Date.now(),
   }
-  const target = preferenceFilePath()
-  const temporary = `${target}.${randomUUID()}.tmp`
-  writeFileSync(temporary, `${JSON.stringify(payload, null, 2)}\n`, 'utf8')
-  renameSync(temporary, target)
+}
+
+/**
+ * Atomically persist the configuration document, pruning old session entries.
+ *
+ * Returns the pruned `sessions` map that actually landed on disk, so a caller
+ * can keep its in-memory document identical to the file instead of holding
+ * entries the next load will never see.
+ */
+export function saveStore(doc) {
+  // A frozen entry may only carry `pinnedAt` from an older writer; keep it ahead
+  // of truly stale entries when pruning.
+  const recency = entry => Math.max(entry.updatedAt ?? 0, entry.pinnedAt ?? 0)
+  const entries = Object.entries(doc.sessions ?? {})
+    .sort(([, a], [, b]) => recency(b) - recency(a))
+    .slice(0, MAX_PERSISTED_SESSIONS)
+  const payload = persistedDocument(doc, entries)
+  writeDocumentAtomic(preferenceFilePath(), payload)
   return Object.fromEntries(entries)
 }
 
