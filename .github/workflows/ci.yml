@@ -16,11 +16,19 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
         node-version: ['22', '24']
     steps:
+      # Keep CRLF fixtures byte-stable on Windows; the regression suite also
+      # checks that CRLF content fingerprints deterministically.
+      - name: Disable CRLF conversion on Windows
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+
       - uses: actions/checkout@v6
 
       - uses: actions/setup-node@v6

@@ -5,10 +5,11 @@
 ```bash
 git clone https://github.com/fuyu1993/dsh-orchestrator-mode.git
 cd dsh-orchestrator-mode
-npm test          # test/orchestrator.test.mjs、test/ui.test.mjs、test/client.test.mjs
+npm test          # 运行时、UI、客户端、场景回放、文档一致性与跨平台回归测试
 ```
 
 插件没有运行时依赖，测试只用 Node 内置模块，不需要 `npm install`。
+修改 `client/*.js` 源码后先运行 `npm run build:client` 重新生成 `client.js`；`npm test` 会校验产物与源码一致。
 装到本机 profile 调试：
 
 ```bash

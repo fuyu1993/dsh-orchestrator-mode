@@ -21,7 +21,7 @@
 | 顺序 | 版本 | 批次主题 | 条目 | 状态 |
 | --- | --- | --- | --- | --- |
 | 1 | `v0.7.2` | 兼容批次 · 适配 DSH 0.4.* | C1–C4 | `[x]` 已发布 |
-| 2 | `v0.8.0` | 第一批 · P0 安全加固与工程地基 | 1–5 | `[ ]` 计划中 |
+| 2 | `v0.8.0` | 第一批 · P0 安全加固与工程地基 | 1–5 | `[x]` 已完成（待发布） |
 | 3 | `v0.8.1` | 第二批 · P1 审查质量增强 | 6–10 | `[ ]` 计划中 |
 | 4 | `v0.9.0` | 第三批 · P1/P2 成本可视与预算控制 | 11–14 | `[ ]` 计划中 |
 | 5 | `v0.9.1` | 第四批 · P2 协同与扩展能力 | 15–19 | `[ ]` 计划中 |
@@ -132,7 +132,7 @@ flowchart LR
 
 ## 第一批（`v0.8.0`）· P0 安全加固与工程地基
 
-### 1. [ ] 送审证据敏感信息防护（敏感文件拒读 + 内容脱敏）
+### 1. [x] 送审证据敏感信息防护（敏感文件拒读 + 内容脱敏）
 
 - **位置**：`evidence.js`（`readContextExcerpts`、`readUntrackedEvidence`、`prioritizeDiff`、`UNTRACKED_NOISE_RE`）、`index.js`（`collectRepositoryEvidence`、`orchestrator_review` 证据组装）
 - **现状问题**：
@@ -147,7 +147,7 @@ flowchart LR
   - diff 中包含 `const key = "sk-abcdef…"` 时，送审文本里是 `«redacted:openai-key»`，工具结果显示脱敏计数。
   - 设置 `redactSecrets: false` 后行为与 `v0.7.1` 一致。
 
-### 2. [ ] 跨平台 CI 矩阵与 Windows 路径回归
+### 2. [x] 跨平台 CI 矩阵与 Windows 路径回归
 
 - **位置**：`.github/workflows/ci.yml`、`test/orchestrator.test.mjs`
 - **现状问题**：
@@ -157,7 +157,7 @@ flowchart LR
   2. 补充回归用例：Windows 下的 `relative()` 结果归一化、CRLF 文件的指纹稳定性、`pwsh` 作为 Shell 工具名时的前后指纹比对、大小写不敏感文件系统下的 `realpathSync` 越界判断。
 - **验收标准**：6 个矩阵任务全部通过；任何一个平台失败时 PR 被挡住。
 
-### 3. [ ] 场景级回放测试夹具（假 `llm.prepareCall`）
+### 3. [x] 场景级回放测试夹具（假 `llm.prepareCall`）
 
 - **位置**：新增 `test/fixtures/fake-host.mjs`、`test/scenarios.test.mjs`
 - **现状问题**：
@@ -168,7 +168,7 @@ flowchart LR
   3. 第 6–19 项的新功能都要求在这个夹具里附带至少一个场景用例。
 - **验收标准**：3 个基础剧本稳定通过（同一机器连续跑 20 次 0 失败），且单次 `npm test` 总耗时增加不超过 10s。
 
-### 4. [ ] 文档漂移收口与文档一致性检查
+### 4. [x] 文档漂移收口与文档一致性检查
 
 - **位置**：`README.md`（「文档」小节）、`docs/使用手册.md`（§9 配置项、§12 版本变化速览）、`docs/DETAIL.md`
 - **现状问题**：
@@ -178,7 +178,7 @@ flowchart LR
   2. 后续文档改动按该测试的报错收口；新版本发布前同步手册版本表与 README 链接。
 - **验收标准**：故意删掉 README 配置表中的一行时，`npm test` 失败并指出缺少的键。
 
-### 5. [ ] 超大单文件继续拆分
+### 5. [x] 超大单文件继续拆分
 
 - **位置**：`client.js`（约 167 KB）、`index.js`（约 142 KB）、`package.json`（`files` / `exports`）
 - **现状问题**：

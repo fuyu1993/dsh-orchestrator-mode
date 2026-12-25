@@ -28,6 +28,7 @@
 - **共用系统提示前缀**：规划、决策、审查使用同一段系统提示前缀，按用途追加各自的角色段，减少不同调用间的提示差异。
 - **用量里直接显示缓存**：`orchestrator_plan` / `decide` / `review` 的工具结果会显示本次调用 `N in / M out (P% cached)`。
 - **按需补上下文**：`orchestrator_review` 新增 `fullDiff: true`（本轮强制发送完整 diff）与 `contextFiles: ["path", "path:2-40"]`（只读、带行号的摘录，独立 8000 字预算，仓库外/二进制/忽略目录会被拒绝并注明），让没有文件系统工具的审查者也能核对跨文件约定。
+- **送审前脱敏**：`redactSecrets` 默认开启，`.env*`、私钥、凭据文件等敏感路径在 diff、未跟踪文件和 `contextFiles` 三条路径上统一拒读并标注 `(sensitive path, withheld)`；常见 API Key、Token、私钥块和引号内的密钥赋值会替换成 `«redacted:<kind>»`，证据头部与工具结果会注明「已脱敏 N 处」。`sensitivePaths` 可追加 glob；设为 `redactSecrets: false` 可回到 0.7.1 行为。
 - **截图真的能「看」**：`orchestrator_review` 的 `screenshots` 会把工作区内的 PNG / JPEG / WebP / GIF 经 DSH 附件服务转为**真实图片附件**交给 Orchestrator；模型不支持图像或宿主缺少附件服务时自动退化为路径说明，绝不阻断审查。
 - **连续报错自动介入**：同一任务连续 2 次工具失败时，`agent/pre-step` 会触发 Orchestrator 轻量诊断（无异常输出 `NO_CONCERNS` 静默放行，有偏航则给出具体排查指令）。
 - **只读命令不误判脏状态**：Shell 工具通过 Git 仓库指纹（`status` + `HEAD` + 脏文件内容，不再跑全量 `git diff`）比对前后变更，`ls` / `git status` / 跑单测不会误触发交付审查；已存在的未跟踪文件被改写也能识别。
@@ -76,6 +77,8 @@
 | `advanced` | 未设置 | 运行时参数覆盖：`maxReviewRounds` / `maxCallsPerTask` / `diffMaxChars` / `reviewThread` / `incrementalReview` / `timeoutSeconds`，保存后立即生效 |
 | `reviewThread` | `'auto'` | 复核是否复用同一审查会话：`'auto'`（默认，前缀缓存可达时复用）、`'always'`、`'off'` |
 | `incrementalReview` | `true` | 复核时只发送自上次审查以来变化的文件；`false` 则每轮发送完整 diff |
+| `redactSecrets` | `true` | 送审前拒读敏感路径并把常见密钥替换为 `«redacted:<kind>»`；设为 `false` 恢复 0.7.1 行为 |
+| `sensitivePaths` | 未设置 | 追加的敏感路径 glob 列表（如 `["**/*.vault"]`），与内置规则一起生效 |
 
 设置弹窗顶部还提供 **双模型搭配预设**：把当前 Orchestrator + 执行器 + 阶段强度存为命名预设，一键应用到当前对话（只影响这一段对话），或删除预设；`/orchestrator` 命令同样能搜索并应用已保存的搭配。对话框底部折叠的 **高级设置** 可直接调整审查节奏与预算（逐项边界校验，越界由宿主以 `400` 拒绝），保存后下一轮即生效，无需改 YAML 重启。
 
@@ -102,6 +105,8 @@
 ```bash
 npm test                 # 单元与契约测试
 npm run compat:check     # 对照本机安装的 DSH 自检预设清单与 engines.dsh
+npm run build:client     # 从 client/*.js 重新生成 client.js（改动客户端源码后执行）
+npm run check:client     # 校验 client.js 与 client/*.js 源码一致
 ```
 
 ## License

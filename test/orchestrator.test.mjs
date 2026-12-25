@@ -6,6 +6,18 @@ import { join } from 'node:path'
 
 process.env.DSH_HOME = mkdtempSync(join(tmpdir(), 'orch-mode-test-'))
 
+// Symlink creation needs extra privileges on some Windows runners. Skip only
+// the affected assertion there; all other platforms still fail loudly.
+function symlinkForTest(target, path, type) {
+  try {
+    symlinkSync(target, path, type)
+    return true
+  } catch (error) {
+    if (process.platform === 'win32' && (error?.code === 'EPERM' || error?.code === 'EACCES')) return false
+    throw error
+  }
+}
+
 const { apply, inject: rootInject, parseReviewVerdict, formatCallUsage, unquoteGitPath, diffChunkPath, prioritizeDiff } = await import('../index.js')
 const {
   cacheHitRate,
@@ -563,17 +575,18 @@ assert.ok(screenshotBody.includes('outside the working directory'))
 // outside it must not bypass the directory boundary.
 const outsideShotDir = mkdtempSync(join(tmpdir(), 'orch-outside-shot-'))
 writeFileSync(join(outsideShotDir, 'external.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 9, 8, 7]))
-symlinkSync(join(outsideShotDir, 'external.png'), join(repoDir, 'linked-shot.png'))
-nextLlmResponse = JSON.stringify({ verdict: 'pass', summary: 'Symlink refused.', findings: [] })
-await tools.get('orchestrator_review').execute({
-  summary: 'Symlinked shot',
-  verification: 'render check',
-  screenshots: ['linked-shot.png'],
-}, { agent })
-const symlinkReview = lastStreamOptions.messages.at(-1)
-const symlinkText = symlinkReview.content[0].text
-assert.ok(symlinkText.includes('linked-shot.png (outside the working directory)'), 'a symlink escaping the workspace is refused')
-assert.equal(symlinkReview.content.some(part => part.type === 'image'), false, 'no image from outside the workspace is attached')
+if (symlinkForTest(join(outsideShotDir, 'external.png'), join(repoDir, 'linked-shot.png'))) {
+  nextLlmResponse = JSON.stringify({ verdict: 'pass', summary: 'Symlink refused.', findings: [] })
+  await tools.get('orchestrator_review').execute({
+    summary: 'Symlinked shot',
+    verification: 'render check',
+    screenshots: ['linked-shot.png'],
+  }, { agent })
+  const symlinkReview = lastStreamOptions.messages.at(-1)
+  const symlinkText = symlinkReview.content[0].text
+  assert.ok(symlinkText.includes('linked-shot.png (outside the working directory)'), 'a symlink escaping the workspace is refused')
+  assert.equal(symlinkReview.content.some(part => part.type === 'image'), false, 'no image from outside the workspace is attached')
+}
 
 // 17. A new user message resets the per-turn review budget
 const turnMessages = [{ role: 'user', content: [{ type: 'text', text: 'First task' }] }]
@@ -1913,17 +1926,18 @@ assert.ok(
   mkdirSync(join(canonicalRoot, 'packages/web/src'), { recursive: true })
   const linkParent = mkdtempSync(join(tmpdir(), 'orch-link-'))
   const linkedCwd = join(linkParent, 'web-link')
-  symlinkSync(join(canonicalRoot, 'packages/web'), linkedCwd)
-  assert.equal(
-    evidence.repoRelativePath(linkedCwd, canonicalRoot, 'src/app.js'),
-    'packages/web/src/app.js',
-    'a symlinked cwd still resolves against the canonical repository root',
-  )
-  assert.equal(
-    evidence.repoRelativePath(linkedCwd, canonicalRoot, 'src/not-written-yet.js'),
-    'packages/web/src/not-written-yet.js',
-    'a file that does not exist yet is normalized through its canonical parent',
-  )
+  if (symlinkForTest(join(canonicalRoot, 'packages/web'), linkedCwd, process.platform === 'win32' ? 'junction' : 'dir')) {
+    assert.equal(
+      evidence.repoRelativePath(linkedCwd, canonicalRoot, 'src/app.js'),
+      'packages/web/src/app.js',
+      'a symlinked cwd still resolves against the canonical repository root',
+    )
+    assert.equal(
+      evidence.repoRelativePath(linkedCwd, canonicalRoot, 'src/not-written-yet.js'),
+      'packages/web/src/not-written-yet.js',
+      'a file that does not exist yet is normalized through its canonical parent',
+    )
+  }
 }
 
 // 40. v0.6.4 #2: git paths are resolved against the repository root, so a
@@ -2646,7 +2660,7 @@ assert.ok(
   writeFileSync(join(rulesRepo, 'logo.png'), 'not-really-a-png', 'utf8')
   // A plain .txt symlink that resolves into `.git`: the raw path looks fine, the
   // real location must still be filtered.
-  symlinkSync(join(rulesRepo, '.git', 'config'), join(rulesRepo, 'git-link.txt'))
+  const gitLinkAvailable = symlinkForTest(join(rulesRepo, '.git', 'config'), join(rulesRepo, 'git-link.txt'))
 
   const rulesAgent = {
     id: 'session-rules',
@@ -2686,7 +2700,7 @@ assert.ok(
   await tools.get('orchestrator_review').execute({
     summary: 'fourth',
     verification: 'none',
-    contextFiles: ['lib.js:2-3', outsideSpec, 'missing.js', 'logo.png', 'git-link.txt'],
+    contextFiles: ['lib.js:2-3', outsideSpec, 'missing.js', 'logo.png', ...(gitLinkAvailable ? ['git-link.txt'] : [])],
   }, { agent: rulesAgent })
   const fourthBody = lastStreamOptions.messages.at(-1).content[0].text
   assert.ok(fourthBody.includes('[requested code context'), 'the context block is attached')
@@ -2695,10 +2709,12 @@ assert.ok(
   assert.ok(fourthBody.includes('outside the repository'), 'a path outside the repository is refused')
   assert.ok(fourthBody.includes('not found'), 'a missing path is reported instead of failing the review')
   assert.ok(fourthBody.includes('logo.png (binary or ignored path)'), 'a binary extension is skipped')
-  assert.ok(
-    fourthBody.includes('git-link.txt (binary or ignored path)'),
-    'a symlink resolving into an ignored directory is skipped',
-  )
+  if (gitLinkAvailable) {
+    assert.ok(
+      fourthBody.includes('git-link.txt (binary or ignored path)'),
+      'a symlink resolving into an ignored directory is skipped',
+    )
+  }
 }
 
 // 54. v0.7.0 #15: preset-config role defaults are not shadowed by an empty store

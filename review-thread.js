@@ -1,0 +1,727 @@
+/*
+ * Orchestrator mode — review-thread.js lifecycle wiring extracted from index.js.
+ */
+
+export function registerReviewTool(runtime) {
+  const { ADVANCED_BOUNDS, MAX_FORWARDED_IMAGES, MAX_THREAD_ROUNDS, ORCHESTRATOR_REVIEW_PROMPT, admitScreenshotCandidates, appendSessionOrchestrationEntry, cacheHitRate, clip, collectRepositoryEvidence, conversationUserMessageCount, ctx, diffEvidenceSince, effectiveFor, estimateMessagesTokens, extractConversationDigest, fallbackFor, fallbackNote, formatCallUsage, getSessionOrchestration, limitsFor, mergeCallUsage, objectSchema, orchestratorSessionId, parseReviewVerdict, patchSessionOrchestration, priorityPathsFor, readContextExcerpts, readReviewRules, readScreenshotCandidates, redactSecretsEnabled, repairReviewJson, repoRelativePath, requirementsSignature, resolveContextBudget, resolveGitRoot, reviewRulesFile, routeKeyOf, runOrchestrator, selectionForKind, sensitivePaths, shellCheckLines, stateOf, summarizeRequirementChecks, syncReviewTurn, text, totalInputTokens, usageLine } = runtime
+  return   ctx.tools.register({
+      name: 'orchestrator_review',
+      description: 'Submit the completed work to the Orchestrator model for final quality gate review against the user requirements. Automatically attaches ground-truth git diff / workspace snapshot plus your verification commands and outputs. Returns structured verdict (pass | pass_with_notes | fail) and severity-ranked findings.',
+      parameters: objectSchema({
+        verification: {
+          type: 'string',
+          description: 'Exact build, test, lint, or visual checks you actually ran and their observed output. Never claim unrun checks.',
+        },
+        summary: {
+          type: 'string',
+          description: 'Brief summary of what was implemented or changed.',
+        },
+        focus: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Specific risk areas to inspect closely.',
+        },
+        screenshots: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Paths (relative to the session working directory) to rendered screenshots or visual artifacts inspected for UI/HTML/SVG deliverables. The runtime turns supported PNG/JPEG/WebP/GIF files into real image attachments for the Orchestrator model.',
+        },
+        fullDiff: {
+          type: 'boolean',
+          description: 'Send the complete repository diff this round instead of only what changed since the previous review.',
+        },
+        contextFiles: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Read-only excerpts to attach for cross-file context: "path" or "path:start-end", relative to the workspace. Binary files, ignored paths and anything outside the repository are skipped.',
+        },
+      }),
+      output: {
+        schema: objectSchema({
+          verdict: { type: 'string' },
+          summary: { type: 'string' },
+          provider: { type: 'string' },
+          model: { type: 'string' },
+          round: { type: 'number' },
+          requirementChecks: {
+            type: 'array',
+            items: objectSchema({
+              requirement: { type: 'string' },
+              status: { type: 'string' },
+              evidence: { type: 'string' },
+            }),
+          },
+          requirements: objectSchema({
+            total: { type: 'number' },
+            satisfied: { type: 'number' },
+            issues: {
+              type: 'array',
+              items: objectSchema({
+                requirement: { type: 'string' },
+                status: { type: 'string' },
+                evidence: { type: 'string' },
+              }),
+            },
+          }),
+          findings: {
+            type: 'array',
+            items: objectSchema({
+              severity: { type: 'string' },
+              file: { type: 'string' },
+              line: { type: 'number' },
+              problem: { type: 'string' },
+              fix: { type: 'string' },
+            }),
+          },
+          usage: { type: 'string' },
+          spend: { type: 'string' },
+          unavailable: { type: 'boolean' },
+          interrupted: { type: 'boolean' },
+          fallback: objectSchema({
+            provider: { type: 'string' },
+            model: { type: 'string' },
+            reason: { type: 'string' },
+          }),
+          note: { type: 'string' },
+        }, ['verdict', 'summary', 'provider', 'model']),
+        render: (_args, value) => {
+          const lines = [
+            `Orchestrator Review · ${value.provider} / ${value.model}${value.round === undefined ? '' : ` · round ${value.round}`} · [${String(value.verdict).toUpperCase()}]`,
+            '',
+            value.summary,
+          ]
+          if (Array.isArray(value.findings) && value.findings.length > 0) {
+            lines.push('', 'Findings:')
+            for (const f of value.findings) {
+              const loc = f.file ? `${f.file}${f.line === undefined ? '' : `:${f.line}`} ` : ''
+              lines.push(`- [${f.severity}] ${loc}${f.problem}${f.fix ? ` -> Fix: ${f.fix}` : ''}`)
+            }
+          }
+          const requirements = value.requirements
+          if (requirements !== undefined && requirements !== null && typeof requirements.total === 'number' && requirements.total > 0) {
+            lines.push('', `Requirement checks: ${requirements.satisfied ?? 0}/${requirements.total} satisfied`)
+            for (const item of Array.isArray(requirements.issues) ? requirements.issues : []) {
+              if (typeof item?.requirement !== 'string' || item.requirement.length === 0) continue
+              lines.push(`- [${item.status}] ${item.requirement}${item.evidence ? ` — ${item.evidence}` : ''}`)
+            }
+          }
+          if (value.note) lines.push('', value.note)
+          if (value.usage) lines.push('', `usage: ${value.usage}`)
+          if (value.spend) lines.push('', value.spend)
+          return text(lines.join('\n'))
+        },
+      },
+      // The internal call timeout honours runtime overrides; the Host-level tool
+      // timeout only needs to be an upper bound.
+      timeoutMs: (ADVANCED_BOUNDS.timeoutSeconds.max + 60) * 1000,
+      async execute(args, exec) {
+        if (exec.agent === undefined) throw new Error('orchestrator_review needs a calling agent')
+        const effective = effectiveFor(exec.agent)
+        const selection = selectionForKind(effective, 'review')
+        if (selection === undefined) {
+          throw new Error('No Orchestrator model is chosen. Tell the user to pick one in the model menu Orchestrator row.')
+        }
+        const rootId = effective.rootId
+        const state = stateOf(rootId)
+        // This round's limits honour the session/global runtime overrides, so a
+        // changed review cadence applies immediately without a restart.
+        const limits = limitsFor(effective)
+        const reviewThreadMode = limits.reviewThread
+        const reviewIncremental = limits.incrementalReview
+        const reviewThreading = reviewIncremental && reviewThreadMode !== 'off'
+        if (state.calls >= limits.maxCallsPerTask) {
+          throw new Error(`This task reached the ${limits.maxCallsPerTask}-call Orchestrator limit. Report any unresolved risks directly to the user.`)
+        }
+  
+        syncReviewTurn(state, conversationUserMessageCount(exec.agent), rootId)
+  
+        const budget = await resolveContextBudget(selection, exec.signal)
+        const digest = extractConversationDigest(exec.agent.session.deriveMessages(), budget)
+        const cwd = exec.agent.session.header.cwd
+        const screenshotRead = readScreenshotCandidates(
+          cwd,
+          args.screenshots,
+          Math.max(0, MAX_FORWARDED_IMAGES - digest.images.length),
+        )
+        const routeKey = routeKeyOf(selection)
+        const reqSig = requirementsSignature(digest)
+        // Reset the multi-turn review thread (and incremental diff baseline) if
+        // the Orchestrator model changed, requirements changed, or threading is
+        // disabled, so a fresh reviewer never receives partial diffs.
+        if (
+          (state.reviewRouteKey !== undefined && state.reviewRouteKey !== routeKey)
+          || (state.reviewReqSig !== undefined && state.reviewReqSig !== reqSig)
+          || (state.reviewThread !== undefined && (!reviewThreading || state.reviewThread.routeKey !== routeKey || state.reviewThread.reqSig !== reqSig))
+        ) {
+          state.reviewThread = undefined
+          state.reviewEvidence = undefined
+          state.threadCacheIneffective = false
+          state.reviewEpoch = (state.reviewEpoch ?? 0) + 1
+        }
+        state.reviewRouteKey = routeKey
+        state.reviewReqSig = reqSig
+  
+        const repoRoot = cwd === undefined
+          ? undefined
+          : await resolveGitRoot(cwd, exec.signal).catch(() => undefined)
+        const priority = priorityPathsFor(state, cwd, repoRoot, args.focus)
+        // An edit made while this review is in flight must never be unlocked by
+        // the verdict that was computed before it. The review records the counter
+        // now and re-checks it once the reply arrives.
+        const startedSeq = state.mutationSeq ?? 0
+        let evidence
+        try {
+          evidence = await collectRepositoryEvidence(cwd, exec.signal, limits.diffMaxChars, priority, state.turnBaseHead)
+        } catch {}
+        // A re-review only needs the files that changed since the last round; the
+        // unchanged ones were already judged and are listed by name instead. An
+        // explicit `fullDiff` request wins over the incremental window.
+        const wantFullDiff = args.fullDiff === true
+        const evidenceText = evidence === undefined
+          ? undefined
+          : (reviewIncremental && !wantFullDiff
+              ? (diffEvidenceSince(state.reviewEvidence, evidence, Math.max(2000, limits.diffMaxChars - 4000), priority) ?? evidence.text)
+              : evidence.text)
+  
+        // A single-turn fallback starts a fresh reviewer conversation which never
+        // saw the earlier rounds. Files referenced by unresolved findings (and the
+        // Executor's focus areas) must therefore be sent in full even when their
+        // bytes did not change since the previous round.
+        const forceIncludePaths = new Set()
+        const addForcePath = (raw) => {
+          // Findings quote repository-relative diff paths, while focus entries are
+          // resolved from the session cwd; add both forms so either matches.
+          const value = raw.replace(/\\/g, '/').replace(/^\.\//, '')
+          if (value.length > 0) forceIncludePaths.add(value)
+          const normalized = repoRelativePath(cwd, repoRoot, raw)
+          if (normalized.length > 0) forceIncludePaths.add(normalized)
+        }
+        for (const finding of state.lastFindings ?? []) {
+          if (typeof finding?.file === 'string' && finding.file.trim().length > 0) {
+            addForcePath(finding.file.trim())
+          }
+        }
+        for (const raw of Array.isArray(args.focus) ? args.focus : []) {
+          if (typeof raw === 'string' && raw.trim().length > 0) addForcePath(raw.trim())
+        }
+        const singleTurnEvidenceText = () => {
+          if (evidence === undefined) return undefined
+          if (!reviewIncremental || wantFullDiff) return evidence.text
+          return diffEvidenceSince(
+            state.reviewEvidence,
+            evidence,
+            Math.max(2000, limits.diffMaxChars - 4000),
+            priority,
+            forceIncludePaths,
+          ) ?? evidence.text
+        }
+  
+        // Project red lines and any explicitly requested code excerpts are
+        // read-only context: rules are static (they live in the cached prefix),
+        // excerpts are per-round.
+        const contextRoot = repoRoot ?? cwd
+        const reviewRules = reviewRulesFile === false
+          ? undefined
+          : readReviewRules(contextRoot, reviewRulesFile)
+        const contextExcerpts = readContextExcerpts(
+          contextRoot,
+          Array.isArray(args.contextFiles) ? args.contextFiles.filter(item => typeof item === 'string') : [],
+          undefined,
+          { redactSecrets: redactSecretsEnabled, sensitivePaths, checkIgnored: redactSecretsEnabled },
+        )
+  
+        const round = state.reviewRoundsInTurn + 1
+        const buildUserMessage = (textBody, imageList) => {
+          const content = [{ type: 'text', text: clip(textBody, budget * 3) }]
+          for (const attachment of imageList) {
+            if (attachment !== undefined) content.push({ type: 'image', attachment })
+          }
+          return { role: 'user', content }
+        }
+        const buildSubmissionLines = (attachedImages, extraNotes, unchangedList) => [
+          `Verification commands & real outputs:\n${clip(args.verification ?? '(none provided by Executor)', 6000)}`,
+          ...((() => {
+            const observed = shellCheckLines(state)
+            return observed.length === 0 ? [] : ['', ...observed]
+          })()),
+          ...(Array.isArray(args.screenshots) && args.screenshots.length > 0
+            ? [`Screenshots / visual artifacts:\n${args.screenshots.map(s => `- ${s}`).join('\n')}`]
+            : []),
+          ...(attachedImages.length > 0
+            ? [`Attached ${attachedImages.length} screenshot image(s) from disk for visual review.`]
+            : []),
+          ...(unchangedList.length > 0
+            ? [`Screenshots unchanged since earlier round: ${unchangedList.map(c => c.requested).join(', ')}`]
+            : []),
+          ...(extraNotes.length > 0
+            ? [`Unattached screenshots: ${extraNotes.join('; ')}`]
+            : []),
+          ...(Array.isArray(args.focus) && args.focus.length > 0 ? [`Focus areas: ${args.focus.join(', ')}`] : []),
+        ]
+        // A rebuilt single-turn prompt keeps the convergence context as one line
+        // per earlier round instead of replaying the whole thread.
+        const roundTrail = (getSessionOrchestration(rootId)?.reviews ?? [])
+          .slice(-3)
+          .map(entry => `R${entry?.round ?? '?'} ${String(entry?.verdict ?? '').toUpperCase()}: ${clip(String(entry?.summary ?? ''), 120)}`)
+          .filter(line => line.trim().length > 0)
+  
+        const buildFullReviewMessage = (screenshotImages, screenshotNotes, forceFullEvidence = false) => {
+          const fullEvidence = forceFullEvidence ? evidence?.text : singleTurnEvidenceText()
+          // Static sections first (requirements, plan, decisions, submission header),
+          // dynamic sections last (prior findings, diff evidence) to maximize prefix
+          // cache hits whenever a single-turn fallback runs.
+          const sections = [
+            '[user requirements]',
+            digest.userRequirements,
+            ...(reviewRules === undefined ? [] : ['', '[repository review rules]', reviewRules]),
+            ...(state.plan ? ['', '[accepted plan]', clip(state.plan, 2500)] : []),
+            ...(state.decisions.length > 0
+              ? ['', '[design decisions]', ...state.decisions.slice(-3).map((d, i) => `(${i + 1}) ${d}`)]
+              : []),
+            '',
+            '[final review submission from Executor]',
+            ...(cwd === undefined ? [] : [`Working directory: ${cwd}`]),
+            ...(args.summary ? [`Executor summary:\n${clip(args.summary, 4000)}`] : []),
+            ...buildSubmissionLines(screenshotImages, screenshotNotes, []),
+            ...(roundTrail.length > 0
+              ? ['', '[earlier review rounds of this task]', ...roundTrail]
+              : []),
+            ...(state.lastFindings.length > 0
+              ? [
+                  '',
+                  '[previous round findings — verify whether each was resolved]',
+                  ...state.lastFindings.map(f => `- [${f.severity}] ${f.file ?? ''} ${f.problem}`),
+                ]
+              : []),
+            ...(fullEvidence ? ['', fullEvidence] : []),
+            ...(contextExcerpts === undefined
+              ? []
+              : ['', '[requested code context — read only, for cross-file verification]', contextExcerpts.text]),
+          ]
+          return buildUserMessage(sections.join('\n'), [...digest.images, ...screenshotImages])
+        }
+  
+        let messagesToSend
+        let pendingUserMsg
+        let sentScreenshotCandidates = []
+        // A very long thread is rebuilt from scratch (new sessionId) instead of
+        // being mutated in place: rewriting old turns would break the upstream
+        // prefix cache and any replayState-based deduplication.
+        const longThreadReset = reviewThreading
+          && state.reviewThread !== undefined
+          && state.reviewThread.messages.length >= MAX_THREAD_ROUNDS * 2
+        if (longThreadReset) {
+          state.reviewThread = undefined
+          state.reviewEpoch = (state.reviewEpoch ?? 0) + 1
+        }
+        let activeReviewMode = !reviewThreading
+          ? 'single_config'
+          : (state.threadCacheIneffective
+              ? 'single_auto_no_cache'
+              : longThreadReset
+                ? 'single_long_thread'
+                : 'threaded')
+  
+        const canAttemptFollowUp = reviewThreading
+          && !state.threadCacheIneffective
+          && state.reviewThread !== undefined
+          && state.reviewThread.messages.length >= 2
+  
+        if (canAttemptFollowUp) {
+          const thread = state.reviewThread
+          const sentBefore = thread.sentScreenshots ?? new Map()
+          const freshCandidates = []
+          const unchangedCandidates = []
+          for (const candidate of screenshotRead.candidates) {
+            if (sentBefore.get(candidate.key) === candidate.sha256) unchangedCandidates.push(candidate)
+            else freshCandidates.push(candidate)
+          }
+          const freshAdmitted = await admitScreenshotCandidates(freshCandidates)
+          const followUpNotes = [...screenshotRead.notes, ...freshAdmitted.notes]
+          const followUpSections = [
+            `[re-review round ${round} — incremental update]`,
+            ...(state.plan && state.plan !== thread.planSnapshot
+              ? ['', '[updated accepted plan]', clip(state.plan, 2500)]
+              : []),
+            ...(state.decisions.length > thread.decisionsCount
+              ? [
+                  '',
+                  '[new design decisions since last review]',
+                  ...state.decisions.slice(thread.decisionsCount).slice(-3).map((d, i) => `(${i + 1}) ${d}`),
+                ]
+              : []),
+            ...(args.summary ? ['', `Executor summary:\n${clip(args.summary, 4000)}`] : []),
+            '',
+            ...buildSubmissionLines(freshAdmitted.images, followUpNotes, unchangedCandidates),
+            ...(evidenceText ? ['', evidenceText] : []),
+            ...(contextExcerpts === undefined
+              ? []
+              : ['', '[requested code context — read only, for cross-file verification]', contextExcerpts.text]),
+            '',
+            'Re-check the findings from your earlier review against the updated evidence and verification outputs above, and reply with the updated JSON verdict.',
+          ]
+          const followUpMsg = buildUserMessage(followUpSections.join('\n'), freshAdmitted.images)
+          const candidateMessages = [...thread.messages, followUpMsg]
+          // Calibrate the thread against the last round's measured prompt size plus
+          // this round's increment. A fresh estimate over the whole thread scales
+          // images and code at one ratio, which drifts far from the real usage.
+          const measuredBase = typeof thread.lastPromptTokens === 'number' && thread.lastPromptTokens > 0
+          const candidateTokens = measuredBase
+            ? thread.lastPromptTokens + estimateMessagesTokens('', [thread.messages.at(-1), followUpMsg])
+            : estimateMessagesTokens(ORCHESTRATOR_REVIEW_PROMPT, candidateMessages)
+          if (candidateTokens <= budget) {
+            messagesToSend = candidateMessages
+            pendingUserMsg = followUpMsg
+            sentScreenshotCandidates = freshAdmitted.admittedCandidates
+            activeReviewMode = 'threaded'
+          } else {
+            // Thread grew past the context budget: reset to a fresh single-turn
+            // incremental prompt instead of overflowing the context window,
+            // re-admitting all screenshots so the fresh call sees them all.
+            state.reviewThread = undefined
+            state.reviewEpoch = (state.reviewEpoch ?? 0) + 1
+            const restAdmitted = await admitScreenshotCandidates(unchangedCandidates)
+            const allImages = [...freshAdmitted.images, ...restAdmitted.images]
+            const allNotes = [...screenshotRead.notes, ...freshAdmitted.notes, ...restAdmitted.notes]
+            pendingUserMsg = buildFullReviewMessage(allImages, allNotes)
+            messagesToSend = [pendingUserMsg]
+            sentScreenshotCandidates = [...freshAdmitted.admittedCandidates, ...restAdmitted.admittedCandidates]
+            activeReviewMode = 'single_budget'
+          }
+        } else {
+          const allAdmitted = await admitScreenshotCandidates(screenshotRead.candidates)
+          const allNotes = [...screenshotRead.notes, ...allAdmitted.notes]
+          pendingUserMsg = buildFullReviewMessage(allAdmitted.images, allNotes)
+          messagesToSend = [pendingUserMsg]
+          sentScreenshotCandidates = allAdmitted.admittedCandidates
+        }
+  
+        const reviewSessionId = orchestratorSessionId(
+          rootId,
+          state.turnMarker,
+          state.reviewEpoch > 0 ? `e${state.reviewEpoch}` : undefined,
+        )
+        let res = await runOrchestrator({
+          agent: exec.agent,
+          selection,
+          systemPrompt: ORCHESTRATOR_REVIEW_PROMPT,
+          messages: messagesToSend,
+          sessionId: reviewSessionId,
+          kind: 'review',
+          signal: exec.signal,
+          timeoutSeconds: limits.timeoutSeconds,
+        })
+        let activeSelection = selection
+        let fallback
+        // A backup model must never inherit another model's conversation or an
+        // incremental slice: the retry starts a fresh reviewer with the full diff.
+        if (res.unavailable && !res.interrupted) {
+          const backup = fallbackFor(effective, selection)
+          if (backup !== undefined) {
+            state.reviewThread = undefined
+            state.reviewEpoch = (state.reviewEpoch ?? 0) + 1
+            const fallbackAdmitted = await admitScreenshotCandidates(screenshotRead.candidates)
+            const fallbackNotes = [...screenshotRead.notes, ...fallbackAdmitted.notes]
+            const fallbackMessage = buildFullReviewMessage(fallbackAdmitted.images, fallbackNotes, true)
+            const retried = await runOrchestrator({
+              agent: exec.agent,
+              selection: backup,
+              systemPrompt: ORCHESTRATOR_REVIEW_PROMPT,
+              messages: [fallbackMessage],
+              sessionId: orchestratorSessionId(rootId, state.turnMarker, `fb${state.reviewEpoch}`),
+              kind: 'review',
+              signal: exec.signal,
+              timeoutSeconds: limits.timeoutSeconds,
+            })
+            if (!retried.unavailable || retried.interrupted) {
+              if (!retried.interrupted) fallback = { from: selection, to: backup, reason: res.failure }
+              activeSelection = backup
+              res = retried
+              pendingUserMsg = fallbackMessage
+              messagesToSend = [fallbackMessage]
+              sentScreenshotCandidates = fallbackAdmitted.admittedCandidates
+              state.reviewRouteKey = routeKeyOf(activeSelection)
+              // The primary attempt may have marked the review path unavailable;
+              // the backup answered, so the gate is usable again.
+              state.reviewUnavailable = false
+              // The incremental baseline is only advanced after the verdict parses
+              // and the workspace is confirmed unchanged (see below).
+            }
+          }
+        }
+  
+        const invalidateReviewSession = () => {
+          state.reviewThread = undefined
+          state.reviewEpoch = (state.reviewEpoch ?? 0) + 1
+        }
+  
+        if (res.interrupted) {
+          invalidateReviewSession()
+          return {
+            verdict: 'interrupted',
+            summary: 'Orchestrator review was interrupted because the user sent a new message.',
+            provider: activeSelection.provider,
+            model: activeSelection.model,
+            round,
+            findings: [],
+            interrupted: true,
+          }
+        }
+  
+        if (res.unavailable) {
+          invalidateReviewSession()
+          appendSessionOrchestrationEntry(rootId, 'reviews', {
+            verdict: 'unavailable',
+            summary: clip(res.failure ?? 'Orchestrator unavailable', 300),
+            findings: [],
+            round,
+            provider: activeSelection.provider,
+            model: activeSelection.model,
+          })
+          patchSessionOrchestration(rootId, {
+            reviewGate: state.reviewGate,
+            reviewMode: activeReviewMode,
+            usage: { ...state.usage },
+          })
+          return {
+            verdict: 'unavailable',
+            summary: `Orchestrator unavailable: ${res.failure}. Proceed with your own verified checks and disclose that Orchestrator review was unavailable.`,
+            provider: activeSelection.provider,
+            model: activeSelection.model,
+            round,
+            findings: [],
+            unavailable: true,
+          }
+        }
+  
+        const redactionCount = res.redactionCount ?? 0
+        const redactionNote = redactionCount === 0
+          ? undefined
+          : `已脱敏 ${redactionCount} 处（secret-like values were replaced with «redacted:<kind>» before sending）`
+        let parsed = parseReviewVerdict(res.text)
+        let recoveredFrom = undefined
+        let reviewUsage = res.usage
+        if (!parsed.ok && state.calls < limits.maxCallsPerTask) {
+          const repaired = await repairReviewJson(exec.agent, activeSelection, res.text, exec.signal, budget, limits.timeoutSeconds)
+          if (repaired !== undefined) {
+            recoveredFrom = parsed.error
+            parsed = repaired.parsed
+            // The repair call is a real Orchestrator call: its tokens belong in
+            // the usage line shown for this round.
+            reviewUsage = mergeCallUsage(res.usage, repaired.usage)
+          }
+        }
+        if (!parsed.ok) {
+          invalidateReviewSession()
+          state.reviewGate = 'failed'
+          state.reviewRoundsInTurn = round
+          state.dirty = false
+          state.nudges = 0
+          state.lastFindings = [{ severity: 'major', problem: parsed.error, fix: 'Re-run orchestrator_review.' }]
+          appendSessionOrchestrationEntry(rootId, 'reviews', {
+            verdict: 'fail',
+            summary: clip(parsed.error, 300),
+            findings: state.lastFindings.map(f => ({
+              severity: f.severity,
+              problem: clip(f.problem, 200),
+              ...(typeof f.fix === 'string' ? { fix: clip(f.fix, 200) } : {}),
+            })),
+            round,
+            provider: activeSelection.provider,
+            model: activeSelection.model,
+            ...(fallback === undefined
+              ? {}
+              : {
+                  fallback: {
+                    provider: fallback.to.provider,
+                    model: fallback.to.model,
+                    reason: clip(String(fallback.reason ?? ''), 160),
+                  },
+                }),
+          })
+          patchSessionOrchestration(rootId, {
+            reviewGate: state.reviewGate,
+            reviewMode: activeReviewMode,
+            usage: { ...state.usage },
+          })
+          res.publishLive?.({ status: 'review_fail', verdict: 'fail', summary: parsed.error })
+          const failNotes = [
+            ...(fallback === undefined ? [] : [fallbackNote(fallback.from, fallback.to, fallback.reason)]),
+            ...(redactionNote === undefined ? [] : [redactionNote]),
+            ...(parsed.raw ? [`Raw response excerpt:\n${parsed.raw}`] : []),
+          ]
+          return {
+            verdict: 'fail',
+            summary: parsed.error,
+            provider: activeSelection.provider,
+            model: activeSelection.model,
+            round,
+            findings: state.lastFindings,
+            ...(fallback === undefined
+              ? {}
+              : {
+                  fallback: {
+                    provider: fallback.to.provider,
+                    model: fallback.to.model,
+                    reason: clip(String(fallback.reason ?? ''), 160),
+                  },
+                }),
+            ...(failNotes.length === 0 ? {} : { note: failNotes.join(' ') }),
+          }
+        }
+  
+        // The workspace moved while this review was in flight. A pass computed on
+        // the old evidence must not unlock the gate: keep the incremental baseline
+        // at the previous round so the next review sends the new changes too.
+        const staleDuringReview = (state.mutationSeq ?? 0) !== startedSeq
+  
+        // This round saw and parsed the current evidence; the next round diffs against
+        // it and continues the immutable [u1, a1, ...] prefix when caching is effective.
+        if (!staleDuringReview && evidence !== undefined && reviewIncremental) {
+          state.reviewEvidence = { chunks: evidence.chunks, untracked: evidence.untracked, withheld: evidence.withheld ?? [] }
+        }
+  
+        const measuredPromptTokens = totalInputTokens(res.usage)
+        const roundPromptTokens = measuredPromptTokens > 0
+          ? measuredPromptTokens
+          : estimateMessagesTokens(ORCHESTRATOR_REVIEW_PROMPT, messagesToSend)
+        const prevPromptTokens = state.reviewThread?.lastPromptTokens ?? 0
+        const explicitZeroCache = typeof res.usage?.cacheReadTokens === 'number' && res.usage.cacheReadTokens === 0
+        const noCacheOnFollowUp = reviewThreadMode === 'auto'
+          && messagesToSend.length >= 3
+          && explicitZeroCache
+          && prevPromptTokens >= 1500
+  
+        if (noCacheOnFollowUp) {
+          state.threadCacheIneffective = true
+          state.reviewThread = undefined
+          state.reviewEpoch = (state.reviewEpoch ?? 0) + 1
+          activeReviewMode = 'single_auto_no_cache'
+        } else if (recoveredFrom !== undefined) {
+          // The assistant reply is a rewritten version of a malformed draft, so it
+          // cannot be bound to the draft's `replayState`. Move the next round to a
+          // clean session instead of poisoning the thread.
+          state.reviewThread = undefined
+          state.reviewEpoch = (state.reviewEpoch ?? 0) + 1
+        } else if (reviewThreading && !state.threadCacheIneffective) {
+          const sentUserMsg = res.sentMessages?.at(-1) ?? pendingUserMsg
+          const assistantMsg = {
+            role: 'assistant',
+            content: [{ type: 'text', text: res.text }],
+            ...(res.replayState === undefined
+              ? {}
+              : { source: { provider: activeSelection.provider, replayState: res.replayState } }),
+          }
+          const baseMessages = state.reviewThread !== undefined ? state.reviewThread.messages : []
+          const sentScreenshots = new Map(state.reviewThread?.sentScreenshots ?? [])
+          if (sentUserMsg?.content?.some(block => block?.type === 'image') === true) {
+            for (const candidate of sentScreenshotCandidates) {
+              sentScreenshots.set(candidate.key, candidate.sha256)
+            }
+          }
+          state.reviewThread = {
+            routeKey: routeKeyOf(activeSelection),
+            reqSig,
+            planSnapshot: state.plan,
+            decisionsCount: state.decisions.length,
+            messages: [...baseMessages, sentUserMsg, assistantMsg],
+            sentScreenshots,
+            lastPromptTokens: roundPromptTokens,
+          }
+        }
+  
+        state.nudges = 0
+        state.errorStreak = 0
+        state.shellFailStreak = 0
+        state.reviewRoundsInTurn = round
+        state.lastFindings = parsed.findings
+        if (staleDuringReview) {
+          state.dirty = true
+          // A failed verdict still locks the gate; a pass only means "needs one
+          // more look" because the reviewed bytes are already stale.
+          state.reviewGate = parsed.verdict === 'fail' ? 'failed' : 'needs_review'
+        } else {
+          state.dirty = false
+          state.reviewGate = parsed.verdict === 'fail' ? 'failed' : 'passed'
+        }
+        const requirements = summarizeRequirementChecks(parsed.requirementChecks)
+        const reviewCacheHitRate = cacheHitRate(res.usage)
+        appendSessionOrchestrationEntry(rootId, 'reviews', {
+          verdict: parsed.verdict,
+          summary: clip(parsed.summary, 300),
+          findings: parsed.findings.slice(0, 6).map(f => ({
+            severity: f.severity,
+            ...(f.file === undefined ? {} : { file: f.file }),
+            ...(f.line === undefined ? {} : { line: f.line }),
+            problem: clip(f.problem, 200),
+            ...(f.fix === undefined ? {} : { fix: clip(f.fix, 200) }),
+          })),
+          ...(requirements === undefined ? {} : { requirements }),
+          ...(reviewCacheHitRate === undefined ? {} : { cacheHitRate: reviewCacheHitRate }),
+          round,
+          provider: activeSelection.provider,
+          model: activeSelection.model,
+          ...(fallback === undefined
+            ? {}
+            : {
+                fallback: {
+                  provider: fallback.to.provider,
+                  model: fallback.to.model,
+                  reason: clip(String(fallback.reason ?? ''), 160),
+                },
+              }),
+        })
+        patchSessionOrchestration(rootId, {
+          reviewGate: state.reviewGate,
+          reviewMode: activeReviewMode,
+          usage: { ...state.usage },
+        })
+  
+        res.publishLive?.({
+          status: parsed.verdict === 'fail' ? 'review_fail' : 'review_pass',
+          verdict: parsed.verdict,
+          findingsCount: parsed.findings.length,
+          summary: clip(parsed.summary, 120),
+        })
+  
+        const usage = formatCallUsage(reviewUsage)
+        const spend = usageLine(state.usage)
+        const notes = []
+        if (staleDuringReview) {
+          notes.push('The workspace changed while this review was running; the new changes still need a follow-up review before delivery.')
+        }
+        if (recoveredFrom !== undefined) {
+          notes.push('Recovered from a malformed review response; the verdict JSON was repaired once.')
+        }
+        if (fallback !== undefined) {
+          notes.push(fallbackNote(fallback.from, fallback.to, fallback.reason))
+        }
+        if (redactionNote !== undefined) notes.push(redactionNote)
+        if (recoveredFrom === undefined && res.truncated) {
+          notes.push('Truncated at Orchestrator max output tokens.')
+        }
+        return {
+          verdict: parsed.verdict,
+          summary: parsed.summary,
+          provider: activeSelection.provider,
+          model: activeSelection.model,
+          round,
+          ...(fallback === undefined
+            ? {}
+            : {
+                fallback: {
+                  provider: fallback.to.provider,
+                  model: fallback.to.model,
+                  reason: clip(String(fallback.reason ?? ''), 160),
+                },
+              }),
+          requirementChecks: parsed.requirementChecks,
+          ...(requirements === undefined ? {} : { requirements }),
+          findings: parsed.findings,
+          ...(usage === undefined ? {} : { usage }),
+          ...(spend === undefined ? {} : { spend }),
+          ...(notes.length === 0 ? {} : { note: notes.join(' ') }),
+        }
+      },
+    })
+}

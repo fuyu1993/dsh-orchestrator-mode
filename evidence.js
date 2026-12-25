@@ -10,8 +10,16 @@
  * @module dsh-orchestrator-mode/evidence
  */
 
+import { execFileSync } from 'node:child_process'
 import { readFileSync, realpathSync, statSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
+
+// `realpathSync` keeps the caller's letter case on case-insensitive filesystems;
+// the native variant returns the on-disk spelling so both sides of a boundary
+// comparison agree (macOS and Windows).
+function canonicalRealpath(path) {
+  return typeof realpathSync.native === 'function' ? realpathSync.native(path) : realpathSync(path)
+}
 
 export const UNTRACKED_MAX_FILES = 12
 export const UNTRACKED_FILE_MAX_BYTES = 24 * 1024
@@ -38,6 +46,103 @@ export const BINARY_FILE_RE = /\.(?:png|jpe?g|gif|webp|ico|bmp|tiff?|psd|pdf|zip
 export const LOW_PRIORITY_DIFF_RE = /(?:^|\/)(?:package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|Cargo\.lock|poetry\.lock|Gemfile\.lock|composer\.lock|go\.sum)$|\.(?:min\.js|min\.css|map|snap)$/i
 export const UNTRACKED_NOISE_RE = /(?:^|\/)(?:\.git|\.idea|\.vscode|\.DS_Store|node_modules|coverage|\.nyc_output|dist|build|out|target|__pycache__|\.pytest_cache|\.mypy_cache|\.ruff_cache|\.turbo|\.parcel-cache|\.next|\.nuxt)(?:\/|$)/i
 
+// Files whose contents must never leave the workspace inside review evidence:
+// dotenv files, private keys, credential stores and common service-account files.
+export const SENSITIVE_PATH_RE = /(?:^|\/)(?:\.env[^/]*|(?:\.ssh|\.aws|\.gnupg|\.azure|\.kube)(?:\/.*)?|.*\.(?:pem|key|p12|pfx|jks|keystore|kdbx)|id_(?:rsa|dsa|ecdsa|ed25519)[^/]*|\.npmrc|\.netrc|\.git-credentials|\.htpasswd|credentials[^/]*|.*secret[^/]*\.(?:json|ya?ml|toml|ini|conf|txt)|.*\.(?:secret|secrets))$/i
+
+// Glob patterns in `sensitivePaths` are matched against the normalized
+// repository-relative path. Compiled patterns are cached because every diff
+// chunk and every requested context file goes through this check.
+const SENSITIVE_GLOB_CACHE = new Map()
+
+function globToRegExp(pattern) {
+  const normalized = String(pattern).replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '')
+  let source = ''
+  for (let index = 0; index < normalized.length; index += 1) {
+    const char = normalized[index]
+    if (char === '*') {
+      if (normalized[index + 1] === '*') {
+        index += 1
+        if (normalized[index + 1] === '/') {
+          index += 1
+          source += '(?:.*/)?'
+        } else {
+          source += '.*'
+        }
+      } else {
+        source += '[^/]*'
+      }
+    } else if (char === '?') {
+      source += '[^/]'
+    } else {
+      source += /[\\^$+?.()|[\]{}]/.test(char) ? `\\${char}` : char
+    }
+  }
+  return new RegExp(`^${source}$`, 'i')
+}
+
+/** Whether a repository-relative path is sensitive by built-in rule or extra glob. */
+export function isSensitivePath(path, extraPatterns = []) {
+  const normalized = String(path ?? '').replace(/\\/g, '/').replace(/^\.\//, '')
+  if (normalized.length === 0) return false
+  if (SENSITIVE_PATH_RE.test(normalized)) return true
+  if (!Array.isArray(extraPatterns)) return false
+  for (const raw of extraPatterns) {
+    if (typeof raw !== 'string' || raw.trim().length === 0) continue
+    const pattern = raw.trim().replace(/\\/g, '/')
+    let compiled = SENSITIVE_GLOB_CACHE.get(pattern)
+    if (compiled === undefined) {
+      // A glob without a slash matches the basename at any depth, like .gitignore.
+      const scoped = pattern.includes('/') ? pattern : `**/${pattern}`
+      compiled = globToRegExp(scoped)
+      SENSITIVE_GLOB_CACHE.set(pattern, compiled)
+    }
+    if (compiled.test(normalized)) return true
+  }
+  return false
+}
+
+/**
+ * Replace credential-shaped text with `«redacted:<kind>»`.
+ *
+ * The rules deliberately err on the side of caution for provider-issued keys,
+ * PEM blocks and quoted assignments to secret-like names. The return value is
+ * `{ text, count }`; callers decide whether to disclose the count.
+ */
+export function redactSecrets(input) {
+  let text = typeof input === 'string' ? input : String(input ?? '')
+  let count = 0
+  const rules = [
+    ['private-key', /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g],
+    // A truncated key (for example a diff cut before the END line) still has
+    // its base64 body on the following lines; consume those lines too.
+    ['private-key', /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:\r?\n[+\- ]?[A-Za-z0-9+/=]{16,})*/g],
+    ['anthropic-key', /\bsk-ant-[A-Za-z0-9_-]{16,}\b/g],
+    ['openai-key', /\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{16,}\b/g],
+    ['aws-access-key', /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g],
+    ['github-token', /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g],
+    ['slack-token', /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g],
+    ['google-api-key', /\bAIza[0-9A-Za-z_-]{35}\b/g],
+    ['stripe-key', /\b(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{10,}\b/g],
+    ['jwt', /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g],
+    ['bearer-token', /\bBearer\s+[A-Za-z0-9._~+/=-]{20,}/g],
+  ]
+  for (const [kind, pattern] of rules) {
+    text = text.replace(pattern, () => {
+      count += 1
+      return `«redacted:${kind}»`
+    })
+  }
+  // Accept prefixed variable names (`DB_PASSWORD`, `MY_SECRET`) and a quoted
+  // JSON key (`"api_key": "..."`) before the colon.
+  const assignment = /([A-Za-z0-9_.-]*(?:secret|token|password|passwd|api[_-]?key|access[_-]?key|client[_-]?secret|auth[_-]?token)['"]?\s*[:=]\s*)(['"])(?!«redacted:)([^'"]{16,})\2/gi
+  text = text.replace(assignment, (match, prefix, quote, value) => {
+    count += 1
+    return `${prefix}${quote}«redacted:secret-assignment»${quote}`
+  })
+  return { text, count }
+}
+
 /**
  * Whether a `path.relative(base, target)` result stays inside `base`.
  *
@@ -58,10 +163,10 @@ export function isInsideRelative(rel) {
  */
 function canonicalPathOf(path) {
   try {
-    return realpathSync(path)
+    return canonicalRealpath(path)
   } catch {
     try {
-      return join(realpathSync(dirname(path)), basename(path))
+      return join(canonicalRealpath(dirname(path)), basename(path))
     } catch {
       return path
     }
@@ -229,13 +334,36 @@ export function diffChunkPath(chunk) {
  * kept so the reviewer sees what the Executor was working on, while the file
  * stays in `omittedPaths` (so the next incremental round treats it as unreviewed).
  */
-export function prioritizeDiff(diffText, charBudget, priority) {
-  if (diffText.length <= charBudget) return { diff: diffText, omitted: [], omittedPaths: new Set() }
+export function prioritizeDiff(diffText, charBudget, priority, options = {}) {
   const chunks = diffText.split(/^(?=diff --git )/m).filter(chunk => chunk.length > 0)
+  const withheld = []
+  let allowed = chunks
+  if (options.redactSecrets !== false) {
+    allowed = []
+    for (const chunk of chunks) {
+      const path = diffChunkPath(chunk)
+      if (path.length > 0 && isSensitivePath(path, options.sensitivePaths)) withheld.push(path)
+      else allowed.push(chunk)
+    }
+  }
+  const withheldPaths = new Set(withheld)
+  const withheldNote = withheld.length === 0
+    ? ''
+    : `\n…[sensitive path withheld: ${clip(withheld.map(path => `${path} (sensitive path, withheld)`).join(', '), 500)}]`
+  const allowedText = allowed.join('')
+  if (allowedText.length <= charBudget) {
+    return {
+      diff: `${allowedText}${withheldNote}`,
+      omitted: [],
+      omittedPaths: new Set(),
+      withheld,
+      withheldPaths,
+    }
+  }
   const urgent = []
   const primary = []
   const secondary = []
-  for (const chunk of chunks) {
+  for (const chunk of allowed) {
     const path = diffChunkPath(chunk)
     if (pathMatchesPriority(path, priority)) urgent.push(chunk)
     else if (LOW_PRIORITY_DIFF_RE.test(path)) secondary.push(chunk)
@@ -276,7 +404,7 @@ export function prioritizeDiff(diffText, charBudget, priority) {
     if (path.length > 0) omittedPaths.add(path)
   }
   const suffix = omitted.length === 0 ? '' : `\n…[diff clipped to budget; omitted: ${clip(omitted.join(', '), 500)}]`
-  return { diff: `${kept.join('')}${suffix}`, omitted, omittedPaths }
+  return { diff: `${kept.join('')}${suffix}${withheldNote}`, omitted, omittedPaths, withheld, withheldPaths }
 }
 
 /**
@@ -366,18 +494,23 @@ export function mixFileFingerprint(hash, cwd, path) {
  * files (bounded in count, size and remaining character budget) and hand it
  * over as one synthetic diff section.
  */
-export function readUntrackedEvidence(cwd, status, charBudget, priority) {
+export function readUntrackedEvidence(cwd, status, charBudget, priority, options = {}) {
   if (charBudget <= 0) return undefined
   const paths = []
+  const sensitive = []
   for (const line of status.split('\n')) {
     if (!/^\?\?\s/.test(line)) continue
     const path = unquoteGitPath(line.slice(3))
     if (path.length === 0) continue
     if (UNTRACKED_NOISE_RE.test(path)) continue
     if (BINARY_FILE_RE.test(path)) continue
+    if (options.redactSecrets !== false && isSensitivePath(path, options.sensitivePaths)) {
+      sensitive.push(path)
+      continue
+    }
     paths.push(path)
   }
-  if (paths.length === 0) return undefined
+  if (paths.length === 0 && sensitive.length === 0) return undefined
   // Review focus areas and files edited this turn go first even when untracked.
   if (priority !== undefined && priority.size > 0) {
     const rank = path => (pathMatchesPriority(path, priority) ? 0 : 1)
@@ -412,18 +545,22 @@ export function readUntrackedEvidence(cwd, status, charBudget, priority) {
     used += block.length + 1
     if (used >= charBudget) break
   }
-  if (blocks.size === 0 && tooLarge.length === 0) return undefined
+  if (blocks.size === 0 && tooLarge.length === 0 && sensitive.length === 0) return undefined
   const omitted = Math.max(0, paths.length - blocks.size - tooLarge.length)
   const notes = [
     ...(tooLarge.length === 0
       ? []
       : [`…[${tooLarge.length} untracked file(s) skipped (too large): ${clip(tooLarge.join(', '), 500)}]`]),
     ...(omitted > 0 ? [`…[${omitted} more untracked file(s) omitted]`] : []),
+    ...(sensitive.length === 0
+      ? []
+      : [`…[sensitive path withheld: ${clip(sensitive.map(path => `${path} (sensitive path, withheld)`).join(', '), 500)}]`]),
   ]
   return {
     text: `${[...blocks.values()].join('\n')}${notes.length === 0 ? '' : `${blocks.size === 0 ? '' : '\n'}${notes.join('\n')}`}`,
     blocks,
     tooLarge,
+    withheld: sensitive,
   }
 }
 
@@ -464,9 +601,10 @@ export function diffEvidenceSince(previous, current, charBudget, priority, force
     }
   }
   const removedUntracked = [...previous.untracked.keys()].filter(path => !current.untracked.has(path))
+  const currentWithheld = Array.isArray(current.withheld) ? current.withheld : []
 
   if (changed.length === 0 && added.length === 0 && removed.length === 0
-    && changedUntracked.length === 0 && removedUntracked.length === 0) {
+    && changedUntracked.length === 0 && removedUntracked.length === 0 && currentWithheld.length === 0) {
     return [
       '[repository evidence for this re-review]',
       'The working-tree diff is byte-identical to the previous review round; nothing changed since then.',
@@ -475,6 +613,11 @@ export function diffEvidenceSince(previous, current, charBudget, priority, force
   }
 
   const sections = ['[repository evidence since the previous review round]']
+  if (currentWithheld.length > 0) {
+    sections.push(
+      `Sensitive paths withheld from content (not included in diff evidence; review their changes manually): ${clip(currentWithheld.map(path => `${path} (sensitive path, withheld)`).join(', '), 1500)}`,
+    )
+  }
   if (unchanged.length > 0) {
     sections.push(`Unchanged since the previous review (already judged; do not review again): ${clip(unchanged.slice(0, 60).join(', '), 1500)}${unchanged.length > 60 ? ` …(+${unchanged.length - 60})` : ''}`)
   }
@@ -519,8 +662,8 @@ export function readReviewRules(rootDir, relativePath = '.dsh/orchestrator-revie
   if (rootDir === undefined || rootDir === null) return undefined
   if (relativePath === false || typeof relativePath !== 'string' || relativePath.length === 0) return undefined
   try {
-    const rootReal = realpathSync(rootDir)
-    const fileReal = realpathSync(resolve(rootReal, relativePath))
+    const rootReal = canonicalRealpath(rootDir)
+    const fileReal = canonicalRealpath(resolve(rootReal, relativePath))
     if (!isInsideRelative(relative(rootReal, fileReal))) return undefined
     const stats = statSync(fileReal)
     if (!stats.isFile() || stats.size === 0) return undefined
@@ -547,6 +690,20 @@ export function parseContextSpec(raw) {
   return { path: ranged[1], start, end }
 }
 
+/** Ask Git whether a normalized repository-relative path is ignored. */
+function isGitIgnored(rootReal, relPath) {
+  try {
+    execFileSync('git', ['-c', 'core.quotepath=false', 'check-ignore', '--quiet', '--', relPath], {
+      cwd: rootReal,
+      stdio: 'ignore',
+      timeout: 5000,
+    })
+    return true
+  } catch {
+    return false
+  }
+}
+
 /**
  * Read only the requested files (`contextFiles`) as numbered-line excerpts.
  *
@@ -555,9 +712,10 @@ export function parseContextSpec(raw) {
  * Paths are realpath-checked against the repository root, binary/ignored files
  * are skipped, and the whole block shares one character budget.
  */
-export function readContextExcerpts(rootDir, specs, charBudget = CONTEXT_EXCERPT_MAX_CHARS) {
+export function readContextExcerpts(rootDir, specs, charBudget = CONTEXT_EXCERPT_MAX_CHARS, options = {}) {
   if (rootDir === undefined || rootDir === null || charBudget <= 0) return undefined
   if (!Array.isArray(specs) || specs.length === 0) return undefined
+  const protect = options.redactSecrets !== false
   const blocks = []
   const included = []
   const skipped = []
@@ -572,10 +730,14 @@ export function readContextExcerpts(rootDir, specs, charBudget = CONTEXT_EXCERPT
       skipped.push(`${spec.path} (binary or ignored path)`)
       continue
     }
+    if (protect && isSensitivePath(spec.path, options.sensitivePaths)) {
+      skipped.push(`${spec.path} (sensitive path, withheld)`)
+      continue
+    }
     let lines
     try {
-      const rootReal = realpathSync(rootDir)
-      const fileReal = realpathSync(resolve(rootReal, spec.path))
+      const rootReal = canonicalRealpath(rootDir)
+      const fileReal = canonicalRealpath(resolve(rootReal, spec.path))
       const rel = relative(rootReal, fileReal)
       if (!isInsideRelative(rel)) {
         skipped.push(`${spec.path} (outside the repository)`)
@@ -587,6 +749,14 @@ export function readContextExcerpts(rootDir, specs, charBudget = CONTEXT_EXCERPT
       const normalizedRel = rel.replace(/\\/g, '/')
       if (BINARY_FILE_RE.test(normalizedRel) || UNTRACKED_NOISE_RE.test(normalizedRel)) {
         skipped.push(`${spec.path} (binary or ignored path)`)
+        continue
+      }
+      if (protect && isSensitivePath(normalizedRel, options.sensitivePaths)) {
+        skipped.push(`${spec.path} (sensitive path, withheld)`)
+        continue
+      }
+      if (protect && options.checkIgnored !== false && isGitIgnored(rootReal, normalizedRel)) {
+        skipped.push(`${spec.path} (git-ignored, withheld)`)
         continue
       }
       const stats = statSync(fileReal)
